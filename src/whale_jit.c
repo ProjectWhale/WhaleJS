@@ -4511,6 +4511,45 @@ static void fold_materialize(int k)
    both edges already read that same name, and renaming it was a copy per trip
    (sieve 65 -> 79ms). Slots that carry a value (object, array, struct) have no
    expression and are skipped. */
+/* When local_materialize(d) turns a pending range into `L<d> = <range>`, a
+   *stack slot* that holds the same range is now stale: the value lives in
+   L<d>, and re-emitting the range recomputes the whole statement. That is the
+   `var v = <expr>; if (v < lo)` shape, where the statement and the test each
+   carried a full copy of `<expr>` (minmax: 16M times).
+
+   These two record the last range materialised and the local it went into, so
+   the operand emitter can name the variable instead. One entry is enough: a
+   fused compare only ever looks at the operands of the statement that just
+   ended, and a flush runs immediately before it. */
+static int whale_mat_off = -1;
+static int whale_mat_len = 0;
+static int whale_mat_loc = -1;
+/* The same, recorded by a deferred `set_loc`: the value is on the stack *and*
+   is the local's pending expression, so the stack slot may name the local. */
+static int whale_setloc_off = -1;
+static int whale_setloc_len = 0;
+static int whale_setloc_loc = -1;
+
+/* Local whose value slot k already holds, or -1.
+
+   Set where a stack slot is known to duplicate a local (`set_loc` leaves the
+   value on the stack *and* records it as the local's pending expression), and
+   where the flush has just written a range into a local. The fused compare
+   reads it so the operand names `L<idx>` instead of re-emitting the tokens -
+   `var v = <expr>; if (v < lo)` otherwise computes `<expr>` twice. */
+static int whale_slot_local[WHALE_STACK_SLOTS];   /* -1 = none; zeroed to 0 is
+                                                     wrong, see whale_jit_gen */
+
+/* Local whose variable holds exactly the range [off, off+len), or -1. */
+static int whale_range_local(int off, int len)
+{
+    if (len <= 0)
+        return -1;
+    if (whale_mat_loc >= 0 && off == whale_mat_off && len == whale_mat_len)
+        return whale_mat_loc;
+    return -1;
+}
+
 static void fold_materialize_live(int n, const uint8_t *cur, int var_count)
 {
     int k;
@@ -4575,6 +4614,18 @@ static void local_materialize(int d)
     fold_commit(mark);
     whale_comma_open = 1;
     whale_comma_len = *whale_out_len - whale_comma_base;
+    /* Remember which range now lives in this variable, so a stack slot still
+       holding the same range can name the variable instead of recomputing it
+       (see whale_range_local). The mirror case stores into I<d>, so the range
+       is not in L<d> and the record is skipped. */
+    if (whale_int_ok && d >= 0 && d < WHALE_JIT_MAX_SLOTS &&
+        whale_int_mirror[d] && whale_loop_depth > 0) {
+        whale_mat_loc = -1;
+    } else {
+        whale_mat_off = m->expr.off;
+        whale_mat_len = m->expr.len;
+        whale_mat_loc = d;
+    }
     m->live = 0;
     m->used = 0;
 }
@@ -6782,6 +6833,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     memset(whale_lo_c, 0, sizeof(whale_lo_c));
     memset(whale_lo_cv, 0, sizeof(whale_lo_cv));
     memset(whale_loc_obj, 0, sizeof(whale_loc_obj));
+    for (i = 0; i < WHALE_STACK_SLOTS; i++)
+        whale_slot_local[i] = -1;
+    whale_mat_loc = -1;
+    whale_mat_off = -1;
+    whale_mat_len = 0;
     whale_obj_pending = 0;
     whale_ret_obj_g = 0;
     /* the file-level struct-layout state: one compilation owns it at a time.
@@ -8576,6 +8632,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         }
 
     /* --- peephole 1: <load> <load> <binop> [put_loc] -> one assignment --- */
+    /* A deferred local is not a "load" (whale_load_analyze refuses to read a
+       pending expression as L<idx>), so `var v = <expr>; if (v < lo)` resolved
+       neither operand and the comparison re-emitted the whole expression
+       instead of reading the variable the statement had just stored. Flushing
+       first makes both operands real loads - and it is a win on its own, since
+       the expression was being computed twice (once for `v`, once for the
+       test). minmax's inner loop is exactly this shape, 16M times. */
+    if (op == OP_lt || op == OP_lte || op == OP_gt || op == OP_gte ||
+        op == OP_eq || op == OP_neq || op == OP_strict_eq ||
+        op == OP_strict_neq)
+        local_flush_all(var_count);
     ok1 = whale_load_analyze(info, pc, pos, cur, var_count, whale_lo_c, whale_lo_cv, &l1, &t1, &k1, &i1, &cv1);
 
         if (ok1) {
@@ -11375,6 +11442,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 local_set(idx, fm, whale_vexpr[sp - 1].inv);
                 cur[idx] = (uint8_t)t;
                 whale_lo_c[idx] = 0;
+                /* A set_loc leaves the value on the stack *and* records it as
+                   the local's pending expression. Both describe the same value,
+                   so a later read of this stack slot can name L<idx> instead of
+                   re-emitting the tokens - which is what the fused compare
+                   needs (`var v = <expr>; if (v < lo)`: without this the whole
+                   `<expr>` appears twice). */
+                if (sp - 1 >= 0 && sp - 1 < WHALE_STACK_SLOTS)
+                    whale_slot_local[sp - 1] = idx;
                 /* sp unchanged */
             }
             break;
@@ -12319,6 +12394,40 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int inva, invb;
 
                         local_flush_all(var_count);
+                        /* An operand that is already a local's value must read
+                           the *local*. `set_loc` leaves the value on the stack
+                           and records it as the local's pending expression, so
+                           the slot's tokens and `L<idx>` are the same value -
+                           but inlining the tokens recomputes the statement.
+                           minmax emitted `L4 = (i*3 + j*7 - 11);` and then
+                           `if ((i*3 + j*7 - 11) < L0)`: the same arithmetic
+                           twice, 16M times. This has to run BEFORE
+                           fold_materialize_live, or that turns the slot into a
+                           `_wsv[]` temporary and the copy is back. */
+                        {
+                            int kk;
+
+                            for (kk = sp - 2; kk <= sp - 1; kk++) {
+                                int ml = -1;
+
+                                if (kk >= 0 && kk < WHALE_STACK_SLOTS)
+                                    ml = whale_slot_local[kk];
+                                if (ml < 0)
+                                    ml = whale_range_local(whale_vexpr[kk].off,
+                                                           whale_vexpr[kk].len);
+                                if (ml >= 0 && ml < var_count) {
+                                    /* Replace the operand's pending range with
+                                       just the local's name. `wt_vname` takes a
+                                       *name number*, not a local index, so the
+                                       name has to be emitted as a token and
+                                       recorded as the slot's range. */
+                                    int nm = fold_mark();
+
+                                    wt_slot("L", ml);
+                                    fold_set_nocap(kk, nm, 0);
+                                }
+                            }
+                        }
                         /* the two operands are consumed by the fused compare;
                            anything below them crosses the branch, so it needs the
                            canonical slot name (see fold_materialize_live) */
