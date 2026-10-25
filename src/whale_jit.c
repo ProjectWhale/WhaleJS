@@ -4539,6 +4539,11 @@ static int whale_setloc_loc = -1;
    `var v = <expr>; if (v < lo)` otherwise computes `<expr>` twice. */
 static int whale_slot_local[WHALE_STACK_SLOTS];   /* -1 = none; zeroed to 0 is
                                                      wrong, see whale_jit_gen */
+/* The token range that mapping was recorded for. A local can be written again
+   later, so the mapping alone is not proof that the slot still equals the
+   local - the slot's range has to be the very one the set_loc recorded. */
+static int whale_slot_local_off[WHALE_STACK_SLOTS];
+static int whale_slot_local_len[WHALE_STACK_SLOTS];
 
 /* Local whose variable holds exactly the range [off, off+len), or -1. */
 static int whale_range_local(int off, int len)
@@ -6833,8 +6838,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     memset(whale_lo_c, 0, sizeof(whale_lo_c));
     memset(whale_lo_cv, 0, sizeof(whale_lo_cv));
     memset(whale_loc_obj, 0, sizeof(whale_loc_obj));
-    for (i = 0; i < WHALE_STACK_SLOTS; i++)
+    for (i = 0; i < WHALE_STACK_SLOTS; i++) {
         whale_slot_local[i] = -1;
+        whale_slot_local_off[i] = -1;
+        whale_slot_local_len[i] = 0;
+    }
     whale_mat_loc = -1;
     whale_mat_off = -1;
     whale_mat_len = 0;
@@ -11448,8 +11456,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    re-emitting the tokens - which is what the fused compare
                    needs (`var v = <expr>; if (v < lo)`: without this the whole
                    `<expr>` appears twice). */
-                if (sp - 1 >= 0 && sp - 1 < WHALE_STACK_SLOTS)
+                if (sp - 1 >= 0 && sp - 1 < WHALE_STACK_SLOTS) {
                     whale_slot_local[sp - 1] = idx;
+                    whale_slot_local_off[sp - 1] = whale_vexpr[sp - 1].off;
+                    whale_slot_local_len[sp - 1] = whale_vexpr[sp - 1].len;
+                }
                 /* sp unchanged */
             }
             break;
@@ -12403,14 +12414,24 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            `if ((i*3 + j*7 - 11) < L0)`: the same arithmetic
                            twice, 16M times. This has to run BEFORE
                            fold_materialize_live, or that turns the slot into a
-                           `_wsv[]` temporary and the copy is back. */
+                           `_wsv[]` temporary and the copy is back.
+
+                           `whale_slot_local` is only a *hint* that some earlier
+                           set_loc left this slot and that local equal; the local
+                           may have been written again since. The token range is
+                           what proves it: it was recorded by that same set_loc,
+                           and if the slot still carries that very range, the
+                           slot and the local are still the same value. */
                         {
                             int kk;
 
                             for (kk = sp - 2; kk <= sp - 1; kk++) {
                                 int ml = -1;
 
-                                if (kk >= 0 && kk < WHALE_STACK_SLOTS)
+                                if (kk >= 0 && kk < WHALE_STACK_SLOTS &&
+                                    whale_slot_local[kk] >= 0 &&
+                                    whale_slot_local_off[kk] == whale_vexpr[kk].off &&
+                                    whale_slot_local_len[kk] == whale_vexpr[kk].len)
                                     ml = whale_slot_local[kk];
                                 if (ml < 0)
                                     ml = whale_range_local(whale_vexpr[kk].off,
