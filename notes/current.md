@@ -7518,3 +7518,68 @@ L19 : return ( L1 ) ;
    内存访问，而合并的全部意义就是省掉它。
 
 见 current.md <157>
+
+
+# <158>: WHALE_NO_COMMA 工作区建议本身引发的错值（nested -76.214）
+
+SOLVED
+
+## 现象
+
+WhaleNode 报 `CHECK MISMATCH nested: node=-35.857142857142854
+whalejs=-76.21428571428571`，且 `nested` 慢到 233ms（正常 11ms）。
+
+## 根因：是 WhaleNode 自己设的 `WHALE_NO_COMMA=1`
+
+`-76.214 = -35.857 - 40.357`，而 `40.357 = x*b`（`x` 是括号内引擎的子表达式），
+即该项被**算了两次**。只需一行复现：
+
+```js
+function deep(n){var a=1.5,b=2.5,c=3.5,d=4.5,e=5.5,s=0;
+  for(var i=0;i<n;i++)s=(((a+b)*c-d)/(e+a)+(b*c-d*e)-a)*b+c-d+e;return s;}
+for (var w=0;w<200;w++) deep(6);
+deep(6);   // -74.953125（正确 -35.857142857142854）
+```
+
+开关对照（同一份二进制）：
+
+| 环境 | 结果 | 耗时 |
+|---|---|---|
+| 默认（逗号融合开） | -35.857 | 11 ms |
+| `WHALE_NO_COMMA=1` | **-76.214** | 233 ms |
+
+`WHALE_NO_COMMA` 只在 `fold_materialize`（以及 `local_materialize`）里分岔：关掉逗号融合后，
+循环不变量的存储走另一条路：存储立即 `fold_commit`，而后面的“循环不变量外提”又把
+同一段 token 从 sink 重发一次（`founded` 判断靠的是逗号序列状态，该状态在这条路上不成立）。
+
+**这是既有 BUG，与 <157> 无关**：`f9ba23f` 上同样复现（字节一样）。
+之所以现在才暴露，是因为 WhaleNode 一直强制设 `WHALE_NO_COMMA=1` 来绕过
+第 3 条（逗号重发）——那条在 <157> 修好了，所以这个绕路现在只剩下害处。
+
+## 修法
+
+WhaleNode `src/main.c: wn_engine_workarounds()` 不再设 `WHALE_NO_COMMA`。
+（WhaleJS 侧未改动：`f9ba23f` 就已如此，不属于本轮引入的回归。）
+
+## 验证
+
+- `whalenode.exe` 跑 `perftest`：25/25 全对、零 mismatch，`nested` 12ms（修前 233ms）。
+- `whalenode.exe tests/run-all.js`：**366/366**。
+- `whale_test` / `whale_promise_test` / `whale_wasm_test`（两条路径）全 ok；九个 JS 探针全过。
+- 两仓库各自提交：WhaleJS `5294992`（未改）、WhaleNode
+  `d07048d`（去掉绕路）+ `21b0bb7`（重同步库）。
+
+## 教训
+
+1. **调试开关会自己成为回归面**。`WHALE_NO_COMMA` 是为避开一个已修问题而设
+   的，它把存储路径切到了另一条没人测试的分支上。修复后必须
+   **同步撒销所有围绕它的 workaround**，否则就是拿一个已知好的路径去换一个未知的。
+2. **失败不在源码里就不要在源码里找**。这轮浪费很多时间在读 `deep` 的生成 C——
+   而那份 C 一直是对的（我一度读到的“重复”是因为 `temp/build-dbg` 被删后
+   dump 脚本静默复用了旧文件）。先用一个环境变量把时机对切开（这里是
+   `WHALE_JIT_SKIP=deep`），确认“编译后才错”之后再去看代码。
+3. **dump 必须先确认新鲜**。`WHALE_JIT_SRC` 只写最后一个单元，而脚本手动删过
+   一次目标路径后失败会保留旧内容。每次都先 `del` 再跑，并用文件里
+   一个只能来自本次编译的符号校验。
+
+见 current.md <158>
