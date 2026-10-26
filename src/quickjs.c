@@ -3740,6 +3740,18 @@ void JS_WhaleDeoptWhy(JSContext *ctx, int code)
         fprintf(stderr, "[deopt-why] code=%d (0=guard 1=shape 2=tag)\n", code);
 }
 
+/* Diagnostic: a generated core calls this with the value it is about to return,
+   so the value can be read without inferring it from the program's output.
+   `tag` identifies the call site (the generator puts a unique number in).
+   Always available - a diagnostic that silently does nothing in a release
+   build is how a whole day went into reading the wrong artefact. */
+void JS_WhaleCoreRet(JSContext *ctx, int tag, double v)
+{
+    (void)ctx;
+    if (getenv("WHALE_CORE_RET"))
+        fprintf(stderr, "[core-ret] tag=%d v=%.17g\n", tag, v);
+}
+
 /* ---- JIT object slots -----------------------------------------------------
  *
  * The generated code is an ordinary C function: no JSStackFrame, and GC does

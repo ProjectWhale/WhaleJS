@@ -23,6 +23,12 @@
 /* WhaleJS (ELS): invalidates pinned registers before a real call (defined in
    tccgen.c, same translation unit). */
 void JS_WhalePinInvalidate(void);
+/* WhaleJS (ELS): is this a live pin - a register whose content is a pinned
+   local's value and must not be written to? Also in tccgen.c. */
+int JS_WhalePinLive(int reg);
+/* Drop a pin's validity bit so its register may be overwritten (the home slot
+   is authoritative - pins are write-through). Also in tccgen.c. */
+void JS_WhalePinDrop(int reg);
 
 #ifdef TARGET_DEFS_ONLY
 
@@ -2183,12 +2189,39 @@ static void gen_vex_prefix(int vvvv, int ext, int pp)
  * gen_vex_prefix above is the encoding entry point for that work - vaddpd and
  * vmulpd are the same C4 form with a different prefix and opcode.
  * ------------------------------------------------------------------------- */
+/* WhaleJS (ELS): return a register holding the same value as `reg` that is
+   safe to use as the destination of an operation. A live pin is not: its value
+   belongs to a variable that will be read again, and gv() will not reload it
+   while the validity bit is set - so writing the operation's result there
+   replaces the variable. That is how a loop's `s = (L0 + L1) * 2.5` fed its
+   own output back on the next trip (nested: the `* b` term applied twice,
+   -76.214 for -35.857). Copy the value out to a scratch register and hand that
+   back; the pin keeps its own copy and the caller computes in the scratch.
+
+   When the float pool is too full for the copy, drop the pin's validity bit
+   instead: pins are write-through, so the home slot holds the same value and
+   the next read reloads from it (gv()'s reload path). */
+static int whale_unpin_dest(int reg, int t)
+{
+    int nr;
+
+    if (reg < VT_CONST && JS_WhalePinLive(reg)) {
+        nr = get_reg(RC_FLOAT);
+        if (nr >= 0 && nr != reg) {
+            move_reg(nr, reg, t);
+            return nr;
+        }
+        JS_WhalePinDrop(reg);
+    }
+    return reg;
+}
+
 /* generate a floating point operation 'v = t1 op t2' instruction. The
    two operands are guaranteed to have the same floating point type */
 /* XXX: need to use ST1 too */
 void gen_opf(int op)
 {
-    int a, ft, fc, swapped, r;
+    int a, ft, fc, swapped, r, dr;
     int float_type =
         (vtop->type.t & VT_BTYPE) == VT_LDOUBLE ? RC_ST0 : RC_FLOAT;
     /* convert constants to memory references */
@@ -2356,7 +2389,13 @@ void gen_opf(int op)
                 gv(RC_FLOAT);
                 vswap();
             }
-            
+
+            /* WhaleJS (ELS): the result goes into the first operand's
+               register, which must not be a live pin - see whale_unpin_dest
+               above (nested: -76.214 for -35.857). */
+            dr = whale_unpin_dest(vtop[-1].r & VT_VALMASK, vtop[-1].type.t);
+            vtop[-1].r = (vtop[-1].r & ~VT_VALMASK) | dr;
+
             if (tcc_state->isa_bits & WHALE_ISA_AVX2) {
                 /* Three-operand form: the destination is named separately, so
                    no copy is needed when it differs from the first source. */
@@ -2365,7 +2404,7 @@ void gen_opf(int op)
             } else {
                 gen_sse_prefix(0x58 + a, (ft & VT_BTYPE) == VT_DOUBLE, 1);
             }
-            gen_sse_modrm(vtop[-1].r, vtop->r, r, vtop->sym, fc);
+            gen_sse_modrm(dr, vtop->r, r, vtop->sym, fc);
 
             vtop--;
         }
@@ -2423,9 +2462,10 @@ void gen_cvt_ftof(int t)
     ft = vtop->type.t;
     bt = ft & VT_BTYPE;
     tbt = t & VT_BTYPE;
-    
+
     if (bt == VT_FLOAT) {
         gv(RC_FLOAT);
+        vtop->r = (vtop->r & ~VT_VALMASK) | whale_unpin_dest(vtop->r & VT_VALMASK, vtop->type.t);
         if (tbt == VT_DOUBLE) {
             o(0x140f); /* unpcklps */
             o(0xc0 + REG_VALUE(vtop->r)*9);
@@ -2442,6 +2482,7 @@ void gen_cvt_ftof(int t)
         }
     } else if (bt == VT_DOUBLE) {
         gv(RC_FLOAT);
+        vtop->r = (vtop->r & ~VT_VALMASK) | whale_unpin_dest(vtop->r & VT_VALMASK, vtop->type.t);
         if (tbt == VT_FLOAT) {
             o(0x140f66); /* unpcklpd */
             o(0xc0 + REG_VALUE(vtop->r)*9);

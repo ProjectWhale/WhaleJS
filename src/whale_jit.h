@@ -221,6 +221,8 @@ int JS_WhaleVarRefGetObj(JSContext *ctx, void *var_refs, int idx, int slot);
 int JS_WhaleCheckStack(JSContext *ctx);
 void JS_WhaleDeoptNote(JSContext *ctx, int flag);   /* WHALE_DEOPT_DBG: did this call really run compiled? */
 void JS_WhaleDeoptWhy(JSContext *ctx, int code);    /* deopt census: 0=guard 1=shape 2=tag */
+/* Diagnostic: a generated core reports the value it is about to return. */
+void JS_WhaleCoreRet(JSContext *ctx, int tag, double v);
 int JS_WhaleOpSize(int op);   /* bytecode operand size, from the interpreter table */
 
 /* ---- mixed compilation: the single-instruction fallback ----

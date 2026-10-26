@@ -7522,6 +7522,8 @@ L19 : return ( L1 ) ;
 
 # <158>: WHALE_NO_COMMA 工作区建议本身引发的错值（nested -76.214）
 
+**结论已被 <159> 推翻**：真正的根因是 TCC 的 ELS pin 被当作运算目的地，`WHALE_NO_COMMA` 只是改变了寄存器分配，恰好让那条路径没命中。本节保留原样，作为“现象已解释但解释错了”的记录——两条教训仍然有效，第一条要读成“开关会改变寄存器分配，从而改变一个潜伏 bug 是否现形”。
+
 SOLVED
 
 ## 现象
@@ -7583,3 +7585,99 @@ WhaleNode `src/main.c: wn_engine_workarounds()` 不再设 `WHALE_NO_COMMA`。
    一个只能来自本次编译的符号校验。
 
 见 current.md <158>
+
+# <159>: ELS pin 被当成运算目的地（nested 的真正根因，后端）
+
+SOLVED
+
+## 现象
+
+`deep(6)` 预热 200 次后返回 `-74.953125`（正确 `-35.857142857142854`），
+`deep(20000000)` 返回 `-76.21428571428571`。<158> 把它归到
+`WHALE_NO_COMMA` 这条路上，但用户指出 `WHALE_NO_COMMA` 早已排除，
+且这是修 Svelte/React 那轮之后才出现的——所以 <158> 的解释不成立。
+
+## 定位过程（关键是别在源码里找不在源码里的错）
+
+1. 生成 C（`WHALE_JIT_SRC`）**正确**：`_wv1 = ((((_wv0 - 1.5) * 2.5) + 3.5) - 4.5) + 5.5`。
+2. 把那份 C 抽出来编译：`gcc -O2` → 正确；**stock TCC 0.9.27** → 正确。
+   ⇒ 文本对、上游 TCC 也对，问题在**本仓库改过的 TCC**。
+3. 把生成 C 用**本仓库的 libtcc**（自己写了个 `tcc_compile_string` + `tcc_relocate`
+   小工具）编译 → 仍然正确。⇒ 说明 dump 出来的文本不是 TCC 真正看到的东西。
+4. 差异就是 `register`：渲染器为了 gcc 把 `TOK_REGISTER` 丢掉了。
+   把 `register` 补回去再编 → **复现**。缩到最小：
+
+```c
+double f(double n) {
+    register double L0 = 1.5;      /* pin 到 xmm7 */
+    double L1 = 2.5, s = 0; int i;
+    for (i = 0; i < n; i++) s = (L0 + L1) * 2.5;
+    return s;
+}
+```
+本仓库 TCC：`f(6) = 1379.296875`、`f(20000000) = inf`；gcc 与去掉 `register`：`10`。
+
+5. 反汇编（`objdump -d`，用 `tcc_output_file` 写 COFF）给出机制：
+
+```
+77: vaddsd -0x18(%rbp),%xmm7,%xmm7   ; xmm7 装着 pin 的 L0，结果写回 xmm7
+85: vmulsd 2.5,%xmm7,%xmm7           ; 再写一次
+8a: movq   %xmm7,-0x20(%rbp)         ; s = 结果；xmm7 的 pin 位仍是“有效”
+```
+
+即：**pin 的寄存器被当成运算目的地**。因为 pin 是 write-through 且
+`gv()` 在有效位置位时不重载，下一轮读 `L0` 读到的是上一轮的运算结果——
+这就是“`* b` 项被算了两次”，`-74.953`/`-76.214` 都能从它精确推出来。
+
+为什么 <158> 的开关会“影响”它：`WHALE_NO_COMMA` 改变前端生成的语句形状，
+进而改变寄存器分配顺序，决定 pin 的寄存器是否恰好被选作目的地。开关不是根因。
+
+## 修法
+
+`gen_opf` 的两操作数形式把结果写进第一个操作数的寄存器；当那是活跃 pin 时，
+先把值拷到临时寄存器再算。新增两个 TCC 侧入口（`tccgen.c`）：
+
+- `JS_WhalePinLive(reg)`：这个寄存器是不是活跃 pin。
+- `JS_WhalePinDrop(reg)`：清有效位（pin 是 write-through，home slot 仍有效，
+  下次读会重载）。用于浮点池已满、无法拷贝时。
+
+`x86_64-gen.c` 里加 `whale_unpin_dest(reg, t)`，在**三处**就地写结果的地方调用：
+`gen_opf` 的算术目的地、`gen_cvt_ftof` 的 float 分支和 double 分支
+（`unpcklps`/`cvtpsd2ps` 都是就地写）。比较路径（`comisd`/`ucomisd`）只读不写，
+不需要处理。
+
+## 回归测试
+
+`tests/whale/jit-pin-dest.js`：四种形状（长链、单累加器、两个 pin 互相喂、
+自乘）都预热到 JIT 生效后与解释器结果比对，外加 `deep(20000000)`。
+
+在**修前**的二进制上（配 `WHALE_NO_COMMA=1` 复现原始寄存器分配）：
+```
+pin-dest deep 9: got -76.056640625 want -35.857142857142854 FAIL
+pin-dest deep(20000000): got -76.21428571428571 want -35.857142857142854 FAIL
+```
+修后：`pin-dest test: ok`。
+
+## 验证
+
+- `perftest` 25/25，零 mismatch；`nested` **11–18ms**、`-35.857`，
+  且 `WHALE_NO_COMMA` / `WHALE_NO_PIN` / `WHALE_NO_UNROLL` / `WHALE_NO_UNROLL4`
+  全部组合同样正确（修前只有默认路径对）。
+- `whale_test`（含 `[let]`/`[const]`/`[try]` 编译计数）、`whale_promise_test`、
+  `whale_wasm_test` 全 ok；十个 JS 探针全过。
+
+## 教训
+
+1. **“生成 C 对”不等于“跑的对”，也不等于“TCC 编的对”**。必须把
+   渲染文本、TCC 实际消费的 token 流、以及上游 TCC 三者分开验证——
+   这轮三者都给过“正确”的假象，差异只在渲染器丢掉的 `register`。
+2. **渲染器丢弃的信息可能是 load-bearing**。`WHALE_JIT_SRC` 为 gcc 去掉
+   `register` 是有意的（gcc 有自己的分配器），但这让 dump 不再是
+   “TCC 看到的东西”。诊断一个后端 bug 时，dump 必须能还原关键字。
+3. **数值反推比读代码快**。`-76.214 = x*b + ...`、`f(6)=1379.296875`
+   让“目的地被写坏”这个假设变得可证；纯读 700KB 的 `whale_jit.c`
+   方向完全错了。
+4. **“开关触发的 bug”通常是寄存器分配/时序差异**，不是开关本身。
+   先问“它改变了什么顺序”，再问“哪条路径没被覆盖”。
+
+见 current.md <159>

@@ -7698,6 +7698,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wt_id("void"); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("flag"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_VOID); wt_id("JS_WhaleDeoptWhy"); wt('(');
     wt_id("void"); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("code"); wt(')'); wt(';');
+    /* Only declared when it will be called. This diagnostic earned its keep -
+       it is what proved the compiled core itself returned the wrong value
+       rather than the boxing wrapper - but a symbol the generated code never
+       references is a token per unit and a lookup per compile. */
+    if (getenv("WHALE_CORE_RET")) {
+        wk(JS_WK_EXTERN); wk(JS_WK_VOID); wt_id("JS_WhaleCoreRet"); wt('(');
+        wt_id("void"); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("tag"); wt(',');
+        wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    }
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefGetNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
         wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
@@ -13335,10 +13344,21 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            and passing it costs one register - the entry itself still does no
            frame setup, no unboxing and no boxing, which is the whole point. */
         wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(')'); wt('{');
+        if (getenv("WHALE_CORE_RET")) {
+            wk(JS_WK_DOUBLE); wt_id("_wcr"); wt(';');
+            wt_id("_wcr"); wt('='); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
+            wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
+            wt(','); wt_id("var_refs"); wt(')'); wt(';');
+            wt_id("JS_WhaleCoreRet"); wt('('); wt_id("ctx"); wt(',');
+            wt_int(whale_jit_seq); wt(','); wt_id("_wcr"); wt(')'); wt(';');
+            wk(JS_WK_RETURN); wt_id("_wcr"); wt(';');
+        } else {
         wk(JS_WK_RETURN); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
         wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
         wt(','); wt_id("var_refs");
-        wt(')'); wt(';'); wt('}');
+        wt(')'); wt(';');
+        }
+        wt('}');
     }
     /* engine entry: unbox the arguments once, run core, box the result */
     wt_id("JSValue"); wt_id(whale_entry_name); wt('('); wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wt_id("JSValue"); wt('*'); wt_id("args"); wt(','); wt_id("JSValue"); wt('*'); wt_id("var_buf"); wt(','); wk(JS_WK_INT); wt('*'); wt_id("deopt"); wt(','); wt_id("JSValue"); wt_id("whale_self"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("whale_entry"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("whale_var_refs"); wt(')'); wt('{');
@@ -13403,6 +13423,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        means the caller drops this result and interprets the frame, so a function
        that always reports one is compiled but never run - see JS_WhaleDeoptNote. */
     wt_id("JS_WhaleDeoptNote"); wt('('); wt_id("ctx"); wt(','); wt('*'); wt_id("deopt"); wt(')'); wt(';');
+    if (getenv("WHALE_CORE_RET")) {
+        /* The value the core produced, before any deopt or boxing decision. */
+        wt_id("JS_WhaleCoreRet"); wt('('); wt_id("ctx"); wt(',');
+        wt_int(whale_jit_seq); wt(','); wt_id("_r"); wt(')'); wt(';');
+    }
     /* *deopt == 2 is not "reinterpret this frame", it is "a host call inside
        the compiled body threw". The exception is already pending in ctx and the
        callee must not run a second time - it is exactly the kind of thing (a
@@ -13573,6 +13598,7 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleToInt32),
     WHALE_HOST_SYM(JS_WhaleDeoptNote),
     WHALE_HOST_SYM(JS_WhaleDeoptWhy),
+    WHALE_HOST_SYM(JS_WhaleCoreRet),
     WHALE_HOST_SYM(JS_WhaleGetGlobalNum),
     WHALE_HOST_SYM(JS_WhaleObjSlot),
     WHALE_HOST_SYM(JS_WhaleObjGet),

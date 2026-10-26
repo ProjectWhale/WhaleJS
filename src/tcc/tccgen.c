@@ -1106,6 +1106,33 @@ static int whale_pin_find(int loc)
     return -1;
 }
 
+/* Is `reg` a live pin - a register whose content is a pinned local's current
+   value? The backend asks before using a register as the destination of an
+   operation. gv() skips the reload while the pin's validity bit is set, so a
+   register clobbered behind that bit's back makes the next read of the pinned
+   local return whatever the clobbering instruction left there. Not
+   hypothetical: `v = a op b` writes into the first operand's register, and
+   when that operand was a pin the loop's next trip read the previous
+   arithmetic result as if it were the variable (nested: the `* b` term applied
+   twice, -76.214 instead of -35.857). Every in-place destination in the
+   backend goes through this test - see the destination checks in
+   x86_64-gen.c. */
+int JS_WhalePinLive(int reg)
+{
+    return reg >= 0 && reg < 32 && (whale_pinned_regs & (1u << reg)) != 0;
+}
+
+/* Drop a pin's validity bit, making its register safe to overwrite.
+   Pins are write-through, so the home slot already holds the same value and
+   the next read reloads from it (gv()'s reload path) instead of trusting a
+   register that is about to be clobbered. Used by the backend when the float
+   pool is too full to copy the value out to a scratch register first. */
+void JS_WhalePinDrop(int reg)
+{
+    if (reg >= 0 && reg < 32)
+        whale_pinned_regs &= ~(1u << reg);
+}
+
 /* A real call destroys every caller-saved xmm. Drop those pins' validity
    bits: the registers are dead, and the home slots are authoritative
    (write-through stores them on every write, so no writeback is needed -
