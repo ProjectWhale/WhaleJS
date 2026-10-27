@@ -116,8 +116,11 @@ local engine_sources = {
 }
 -- x86-64 直发机器码后端（route B）：只在 x86_64 编译，与 TCC 后端共存
 -- （wrapper 仍走 TCC，只有 numeric core 走这里）。
+--   whale_wwx64.c  —— 新后端：单遍字节码走一遍建成语句缓存，def/use 位置直接
+--                     来自它，再做扩展线性扫描分配寄存器，直接发机器码。
 if is_arch("x86_64") then
     table.insert(engine_sources, SRC .. "/whale_emit_x64.c")
+    table.insert(engine_sources, SRC .. "/whale_wwx64.c")
 end
 
 -- Windows/MinGW 链接参数对齐 quickjs-ng 的 cmake MINGW 分支。

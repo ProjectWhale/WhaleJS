@@ -476,6 +476,33 @@ static char whale_core_name[40];
 static char whale_entry_name[40];
 /* The numeric-leaf entry's name, filled when one is emitted (see whale_gen_nat). */
 static char whale_nat_name[40];
+
+/* The x86-64 direct emitter (whale_wwx64.c). It produces the numeric core as
+   machine code, straight from the bytecode - no C tokens, no TinyCC. The
+   wrapper still comes from the generator, so the two halves have to agree on
+   how the core is reached: `whale_wwx64_call(id, ...)` is a host function the
+   wrapper calls, and it dispatches to the emitted core. A tcc_add_symbol'd
+   pointer cannot be used for that - TCC re-bases added symbols it considers
+   section-bound on the next relocate, which corrupts the pointer.
+
+   When the emitter declines (a shape outside the numeric subset), the whole
+   function goes through TinyCC as before. Correctness never depends on it. */
+int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out);
+int whale_wwx64_last_id(void);
+int whale_wwx64_enabled(void);
+double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
+                        int *deopt, JSValue *ret_obj, void *var_refs);
+/* Set when the current compile produced its core through whale_wwx64: the
+   wrapper then calls the dispatcher instead of naming whale_jit_core_<n>. */
+static int whale_core_is_native;
+static int whale_core_native_id;
+/* The emitted core, kept only until the token stream is finished: the wrapper
+   text needs nothing from it. */
+static void *whale_core_native;
+/* Output position where the core's text starts, so it can be dropped as one
+   unit when the direct emitter produced the core instead (see the truncation
+   at the end of the core). */
+static int core_out_save;
 /* Set by the generator when the function it just lowered has the numeric-leaf
    shape: every argument a number, every return a number, no object work, no
    calls, no closure state. Such a function can be entered without a JSValue
@@ -6490,6 +6517,45 @@ static int whale_sites_freq(const int *sites, int nsites)
     return 1;
 }
 
+/* Emit `whale_jit_core_<n>(a0..a5)` - or, when the direct emitter produced this
+   core as machine code, `whale_wwx64_call(id, a0..a5)`.
+
+   The call sites do not care which: both take the same six arguments in the
+   same order, which is the whole reason the two halves share one ABI. The
+   dispatcher is a host function (registered like every other helper), so TinyCC
+   resolves it the ordinary way - a direct function pointer registered with
+   tcc_add_symbol() is not an option, because TCC re-bases added symbols whose
+   value looks section-bound on the next relocate (measured: +0x1000, the
+   buffer-move delta), which turns a live pointer into a stale one.
+
+   `addr_mask` says which of the six are passed by address: bit 0 is a0. The
+   two call sites differ here - the self-recursive one passes `&_dd`/`&_cref`,
+   the engine entry passes `deopt` (already a pointer) and `&_ret` - so the
+   shape cannot be baked into the helper. */
+static void wt_core_call(const char *a0, const char *a1, const char *a2,
+                         const char *a3, const char *a4, const char *a5,
+                         unsigned addr_mask)
+{
+    const char *args[6];
+    int i;
+
+    args[0] = a0; args[1] = a1; args[2] = a2;
+    args[3] = a3; args[4] = a4; args[5] = a5;
+    if (whale_core_is_native) {
+        wt_id("whale_wwx64_call"); wt('('); wt_int(whale_core_native_id); wt(',');
+    } else {
+        wt_id(whale_core_name); wt('(');
+    }
+    for (i = 0; i < 6; i++) {
+        if (i)
+            wt(',');
+        if (addr_mask & (1u << i))
+            wt('&');
+        wt_id(args[i]);
+    }
+    wt(')');
+}
+
 static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 {
     whale_prof_now = info->prof;
@@ -6590,6 +6656,32 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 info->arg_count, info->var_count, info->byte_code_len, info->prof);
     whale_gen_self_ref = 0;
     whale_gen_nat = 0;          /* decided once the body has been lowered */
+    whale_core_is_native = 0;
+
+    /* The x86-64 direct emitter gets first refusal on the numeric core. It
+       produces that half as machine code straight from the bytecode; the
+       wrapper below still goes through TinyCC. When it declines (a shape
+       outside the numeric subset) the generator emits the core as before and
+       everything is on the old path - correctness never depends on it.
+
+       The gate here is deliberately narrower than the emitter's own walk.
+       That walk accepts closure-cell reads (WN_CREF), but a function whose
+       cells can hold anything other than the recursive self-reference has
+       failed under it: `jit-fclosure-return.js` returned "function" where a
+       number belonged, and `jit-many-closures.js` faulted outright. Until
+       those are fixed the emitter is only trusted for functions with no
+       closure traffic at all, which is the shape it was written for and the
+       shape every perftest case has. */
+    if (whale_wwx64_enabled() && !info->prefer_gcc
+        && !whale_generic_mode
+        && !info->var_ref_count && !info->closure_var_count
+        && whale_wwx64_try(info, &whale_core_native)) {
+        whale_core_is_native = 1;
+        whale_core_native_id = whale_wwx64_last_id();
+        if (whale_dbg_env("WHALE_JIT_DUMP"))
+            fprintf(stderr, "[wwx64] core #%d taken over, wrapper stays TinyCC\n",
+                    whale_core_native_id);
+    }
     whale_last_atom_slot = -1;  /* reset per compile: slots are reused */
     whale_last_atom = -1;
     whale_const_kind = WHALE_CONST_NONE;
@@ -7998,10 +8090,32 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleGetGlobalNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("atom"); wt(',');
         wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
+    /* (The `whale_wwx64_call` declaration the wrapper needs when the direct
+       emitter produced the core cannot live here: this whole preamble sits in
+       the fold sink until the core's first commit, so it lands at or after
+       `core_out_save` and would be discarded with the core. It is emitted
+       after the truncation instead - see wt_core_decl.) */
 
     /* whale_jit_core_<n> works purely in doubles: every number is unboxed at the
        boundary. Self-recursion calls it directly, so the recursive fast path
-       costs no boxing at all - only the engine entry does that. */
+       costs no boxing at all - only the engine entry does that.
+
+       When the direct emitter already produced this core as machine code, the
+       whole function (this signature, the declarations, the body and its
+       epilogue) is emitted as usual and then thrown away in one truncation at
+       `core_out_save` - see the note there. Emitting it anyway is deliberate:
+       the walk that produces it is also what fills in the facts the wrapper
+       needs (ret_is_bool, whale_ret_obj, args_obj, var_ref_used), so it has to
+       run regardless. What is saved is TCC's parse of it, not ours.
+
+       The preamble above is committed first: it is structural and belongs to
+       the unit either way, and leaving it in the sink would put it *after*
+       core_out_save and discard it along with the core. */
+    if (whale_core_is_native) {
+        fold_commit(0);
+        JS_WhaleTokSinkTruncate(0);
+    }
+    core_out_save = go_len;
     wk(JS_WK_STATIC); wk(JS_WK_DOUBLE); wt_id(whale_core_name); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
         wt_id("JSValue"); wt('*'); wt_id("args"); wt(',');
@@ -12329,7 +12443,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 for (k = 0; k < argc; k++) {
                     wt_id("_an"); wt('['); wt_int(k); wt(']'); wt('='); fold_inline(sp - argc + k); wt(';');
                 }
-                wt_id("_r"); wt('='); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_id("args"); wt(','); wt_id("_an"); wt(','); wt('&'); wt_id("_dd"); wt(','); wt('&'); wt_id("_cref"); wt(','); wt_id("var_refs"); wt(')'); wt(';');
+                wt_id("_r"); wt('='); wt_core_call("ctx", "args", "_an", "_dd", "_cref", "var_refs", (1u << 3) | (1u << 4)); wt(';');
                 wk(JS_WK_IF); wt('('); wt_id("_dd"); wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                 {
                     /* `_r` is a local of THIS block, so it cannot be named by a
@@ -13330,6 +13444,43 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     tail_mark = fold_mark();
     wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_int(0); wt(';');
     wt('}');
+    /* The core's text is complete here. When the direct emitter produced it as
+       machine code, TCC has nothing to compile for it - drop the whole
+       function, signature and all. It ran anyway because the same walk is what
+       fills in every fact the wrapper below is built from.
+
+       Two things have to happen before the output length moves: the comma
+       sequence is closed (it owns a range of `go_tok` that is about to be
+       discarded), and the epilogue sitting in the fold sink is truncated away
+       (it was emitted just above, and would otherwise be committed in front of
+       the wrapper as a stray `*deopt = 1;`). tail_mark restarts the sink so the
+       wrapper builds from an empty workspace. */
+    if (whale_core_is_native) {
+        whale_comma_close();
+        JS_WhaleTokSinkTruncate(tail_mark);
+        go_len = core_out_save;
+        whale_out_tok = go_tok;
+        whale_out_num = go_num;
+        whale_out_len = &go_len;
+        whale_vserial = 0;
+        whale_vpin_next = 0;
+        memset(whale_vname, 0, sizeof(whale_vname));
+        memset(whale_vmat, 0, sizeof(whale_vmat));
+        tail_mark = fold_mark();
+        /* Declare the dispatcher now, in the wrapper's part of the stream.
+           The prototype has to precede its use, and everything above this
+           point was discarded with the core. */
+        wk(JS_WK_EXTERN); wk(JS_WK_DOUBLE); wt_id("whale_wwx64_call"); wt('(');
+            wk(JS_WK_INT); wt_id("id"); wt(',');
+            wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
+            wt_id("JSValue"); wt('*'); wt_id("args"); wt(',');
+            wk(JS_WK_DOUBLE); wt('*'); wt_id("An"); wt(',');
+            wk(JS_WK_INT); wt('*'); wt_id("deopt"); wt(',');
+            wt_id("JSValue"); wt('*'); wt_id("ret_obj"); wt(',');
+            wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(')'); wt(';');
+        fold_commit(tail_mark);
+        tail_mark = fold_mark();
+    }
     /* Numeric-leaf entry ("no-stack" ABI): a function whose arguments and result
        are all plain numbers needs neither a JSValue frame nor the boxing wrapper.
        The caller hands it a double array and gets a double back, with one flag
@@ -13346,17 +13497,32 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(')'); wt('{');
         if (getenv("WHALE_CORE_RET")) {
             wk(JS_WK_DOUBLE); wt_id("_wcr"); wt(';');
-            wt_id("_wcr"); wt('='); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
-            wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
-            wt(','); wt_id("var_refs"); wt(')'); wt(';');
+            wt_id("_wcr"); wt('=');
+            if (whale_core_is_native) {
+                wt_id("whale_wwx64_call"); wt('('); wt_int(whale_core_native_id);
+                wt(','); wt_id("ctx"); wt(','); wt_int(0); wt(','); wt_id("An"); wt(',');
+                wt_id("deopt"); wt(','); wt_int(0); wt(','); wt_id("var_refs"); wt(')');
+            } else {
+                wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
+                wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
+                wt(','); wt_id("var_refs"); wt(')');
+            }
+            wt(';');
             wt_id("JS_WhaleCoreRet"); wt('('); wt_id("ctx"); wt(',');
             wt_int(whale_jit_seq); wt(','); wt_id("_wcr"); wt(')'); wt(';');
             wk(JS_WK_RETURN); wt_id("_wcr"); wt(';');
         } else {
-        wk(JS_WK_RETURN); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
-        wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
-        wt(','); wt_id("var_refs");
-        wt(')'); wt(';');
+        wk(JS_WK_RETURN);
+        if (whale_core_is_native) {
+            wt_id("whale_wwx64_call"); wt('('); wt_int(whale_core_native_id);
+            wt(','); wt_id("ctx"); wt(','); wt_int(0); wt(','); wt_id("An"); wt(',');
+            wt_id("deopt"); wt(','); wt_int(0); wt(','); wt_id("var_refs"); wt(')');
+        } else {
+            wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_int(0);
+            wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt_int(0);
+            wt(','); wt_id("var_refs"); wt(')');
+        }
+        wt(';');
         }
         wt('}');
     }
@@ -13418,7 +13584,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefIsSelf"); wt('('); wt_id("ctx"); wt(','); wt_id("whale_var_refs"); wt(','); wt_int(i); wt(','); wt_id("whale_self"); wt(')'); wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(3); wt(';'); wk(JS_WK_RETURN); wt_id("whale_jit_box_num"); wt('('); wt_id("ctx"); wt(','); wt_int(0); wt(')'); wt(';'); wt('}');
         }
     }
-    wt_id("_r"); wt('='); wt_id(whale_core_name); wt('('); wt_id("ctx"); wt(','); wt_id("args"); wt(','); wt_id("An"); wt(','); wt_id("deopt"); wt(','); wt('&'); wt_id("_ret"); wt(','); wt_id("whale_var_refs"); wt(')'); wt(';');
+    wt_id("_r"); wt('='); wt_core_call("ctx", "args", "An", "deopt", "_ret", "whale_var_refs", 1u << 4); wt(';');
     /* Report how the call ended, before the flag is acted on. A non-zero flag here
        means the caller drops this result and interprets the frame, so a function
        that always reports one is compiled but never run - see JS_WhaleDeoptNote. */
@@ -13599,6 +13765,11 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleDeoptNote),
     WHALE_HOST_SYM(JS_WhaleDeoptWhy),
     WHALE_HOST_SYM(JS_WhaleCoreRet),
+    /* The x86-64 direct emitter's core dispatcher. Only referenced when that
+       emitter produced the core, but registering it unconditionally is free
+       and keeps the table the one place that lists what generated code may
+       call. */
+    WHALE_HOST_SYM(whale_wwx64_call),
     WHALE_HOST_SYM(JS_WhaleGetGlobalNum),
     WHALE_HOST_SYM(JS_WhaleObjSlot),
     WHALE_HOST_SYM(JS_WhaleObjGet),
