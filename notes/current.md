@@ -7681,3 +7681,82 @@ pin-dest deep(20000000): got -76.21428571428571 want -35.857142857142854 FAIL
    先问“它改变了什么顺序”，再问“哪条路径没被覆盖”。
 
 见 current.md <159>
+
+# <160>: wwx64 直发后端接入 + 三处代码质量修复
+
+IN PROGRESS（opt-in，默认仍走 TCC）
+
+## 接入形态
+
+新文件 `src/whale_wwx64.c`（单遍字节码走一遍建语句缓存 → def/use → 扩展线性扫描
+分配寄存器 → 直接发 x86-64 机器码），只负责 **numeric core**；wrapper 仍然由生成器
+经 TinyCC 生成。两侧共用同一个六参数 ABI，所以调用点不关心 core 从哪来。
+
+接法上的两个要点：
+
+1. **core 的 token 照常发射，然后一次性丢弃**。那次 walk 同时填了 wrapper 需要的
+   every fact（ret_is_bool / whale_ret_obj / args_obj / var_ref_used），所以必须跑；
+   省掉的是 TinyCC 对它的解析，不是我们的分析。截断点 `core_out_save` 必须在
+   preamble 提交**之后**取——先前取在 fold sink 还没提交时，`go_len` 还是 0，
+   截断把整个 preamble（JSValue typedef、全部 extern）也删了，报
+   `whale_jit.c:1: error: invalid type`。
+2. **wrapper 通过 `whale_wwx64_call(id, ...)` 进 core**，不是 tcc_add_symbol 一个
+   函数指针。TCC 在下一次 relocate 时会 rebase 它认为 section-bound 的 added
+   symbol（实测 +0x1000，buffer-move delta），指针随即失效。调度器本身是宿主函数，
+   走正常的符号解析。
+
+## 门禁（为什么是 opt-in）
+
+`WHALE_WWX64=1` 才启用，且生成器侧额外要求 `closure_var_count == 0` 且
+`var_ref_count == 0`。原因不是保守：emitter 自己的 walk 接受闭包 cell 读取
+（WN_CREF），但带闭包流量的函数在它手上是**错的**——
+
+- `jit-fclosure-return.js` 把 `100` 返回成 `"function"`；
+- `jit-many-closures.js` 直接 0xC0000005。
+
+两个探针都在 TCC 路径下正常，所以这是 emitter 的缺口，不是生成器的。perftest 的
+25 个 case 全部满足这个门禁。
+
+## 三处代码质量修复
+
+1. **代数恒等式在 node 构建期折叠**（`x*1`、`x/1`、`x-0`）。raw bytecode 里
+   `s = s * 1.0` 是一次真实的乘法，而 `ident.js` 每轮四个全是这个。
+   **故意不折**：`x+0`（-0+0 是 +0）和 `x*0`（NaN*0 是 NaN）。
+2. **ToInt32 溢出哨兵初始化太晚**。`em_toi32` 在 body 发射过程中才设 `n_toi`，
+   而 prologue 早已据此决定 r12 不需要——于是 `cmp %eax,%r12d` 比的是残留内容，
+   命中就把每一轮都送进 `JS_WhaleToInt32`。现在 prologue 之前先扫一遍 node。
+3. **读一个已住在寄存器里的 local 不再拷贝**。`em_dbl` 总是 alloc + copy（这样
+   调用方可以无条件 free 结果），在循环测试里就是每轮一条
+   `vmovsd %xmm8,%xmm8,%xmm0`。新增 `em_dbl_ro()` 允许借用 group 自己的寄存器
+   （`*owned = 0`），比较-分支融合处使用。
+
+## 性能（node / TCC / wwx64，ms）
+
+| case | node | TCC | wwx64 | 说明 |
+|---|---|---|---|---|
+| fib | 32 | 95 | **74** | numeric-leaf entry |
+| arith | 65 | 106 | **61** | |
+| nested | 18 | 12 | 11 | |
+| floatlit | 63 | 101 | **63** | |
+| mixed | 56 | 200 | **121** | |
+| cmp 微基准 | 78 | | **35** | 修复 3 之后 |
+| bitc 微基准 | 71 | | **24** | 修复 3 之后 |
+| ident | 7 | 13 | 127 | **仍慢** |
+| branch | 28 | 57 | 171 | **仍慢** |
+| loop_sum | 20 | 50 | 89 | **仍慢** |
+
+**整数循环慢的根因已量化**：TCC 那 3 倍来自生成器的 **4x 循环展开** + **int-region
+镜像**，emitter 两者都没做。关掉 TCC 侧的展开器后同一微基准 76ms→200ms，说明展开
+占了大头；剩下的是循环计数器每轮在 double 里往返而不是留在 GPR。
+
+## 教训
+
+1. **截断的位置就是正确性**。core 的 token 区间边界依赖"preamble 已提交"这个前提，
+   而 preamble 一直待在 fold sink 里——`go_len` 读到 0 的时候没有任何报错，
+   只在 TinyCC 报 `invalid type` 时才暴露。
+2. **opt-in 门禁要按"已证实正确的形状"划，不是按"emitter 声称支持的形状"划**。
+   闭包那条正是后者的反例：walk 收了，跑起来错。
+3. **反汇编是量化的前提**。`ident` 慢 10 倍这件事，读代码只能猜到"可能没折叠"；
+   看到 `vmovsd %xmm8,%xmm8,%xmm0` 和每轮一个 `movabs` 才知道是两条具体指令。
+
+见 current.md <160>

@@ -2719,6 +2719,33 @@ static int em_toi32(WWEmit *e, int xmm_val)
 static int em_dbl(WWEmit *e, int node);
 static int em_int(WWEmit *e, int node);
 
+/* Like em_dbl, but allowed to hand back a register the caller must NOT free.
+
+   A local that already lives in a pool register needs no copy to be *read*:
+   `i < n` can compare the group's own register against the loaded n directly.
+   em_dbl always allocates a scratch and copies into it - that is what lets
+   every caller free its result unconditionally - and in a loop test that copy
+   is one instruction on every trip, visible in the disassembly as
+   `vmovsd %xmm8,%xmm8,%xmm0` immediately before the `ucomisd`.
+
+   Sets *owned: 1 means the caller frees it, 0 means it is the group's own
+   register and must be left alone. */
+static int em_dbl_ro(WWEmit *e, int node, int *owned)
+{
+    WNode *n = &e->w->nodes[node];
+
+    *owned = 1;
+    if (n->op == WN_LOC) {
+        int reg = e->an->node_reg[node];
+
+        if (reg >= WW_POOL_FIRST && reg < WW_POOL_FIRST + WW_POOL_REGS) {
+            *owned = 0;
+            return reg;
+        }
+    }
+    return em_dbl(e, node);
+}
+
 /* the self-call: evaluate arguments into the frame area, reset the deopt
    flag, call this very core (rel32, patched after commit), check the flag */
 static int em_selfcall(WWEmit *e, int node)
@@ -3433,6 +3460,7 @@ static int ww_emit_stmts(WWEmit *e)
             if (n->op == WN_BIN && WB_IS_CMP(n->wb)) {
                 /* compare-branch fusion: no 0/1 materialisation at all */
                 int ra, rb, spilled = 0, cc_true, cc_false, swap, parity = 0;
+                int ra_owned = 1;
 
                 switch (n->wb) {
                 case WB_LT: cc_true = CC_A;  cc_false = CC_BE; swap = 1; break;
@@ -3444,29 +3472,43 @@ static int ww_emit_stmts(WWEmit *e)
                 default:    cc_true = CC_NE; cc_false = CC_E;  swap = 0;
                             parity = 1; break;                  /* WB_NE */
                 }
-                ra = em_dbl(e, n->a);
+                ra = em_dbl_ro(e, n->a, &ra_owned);
                 if (ra < 0)
                     return 0;
                 if (w->nodes[n->b].has_call) {
-                    if (!ww_movsd_rsp(c, ra, n->spill_off, 1)) {
-                        em_xmm_free(e, ra);
+                    /* the call would clobber the pool: read through a copy */
+                    int c2 = em_dbl(e, n->a);
+
+                    if (c2 < 0)
+                        return 0;
+                    if (!ww_movsd_rsp(c, c2, n->spill_off, 1)) {
+                        em_xmm_free(e, c2);
                         return 0;
                     }
-                    em_xmm_free(e, ra);
+                    em_xmm_free(e, c2);
+                    if (!ra_owned && ra != c2)
+                        ;               /* nothing to free: ra is the group's */
                     spilled = 1;
                 }
                 rb = em_dbl(e, n->b);
                 if (rb < 0) {
-                    em_xmm_free(e, ra);
+                    if (ra_owned)
+                        em_xmm_free(e, ra);
                     return 0;
                 }
                 if (spilled) {
-                    ra = em_xmm_alloc(e);
-                    if (ra < 0 || !ww_movsd_rsp(c, ra, n->spill_off, 0))
+                    int nr = em_xmm_alloc(e);
+
+                    if (nr < 0 || !ww_movsd_rsp(c, nr, n->spill_off, 0)) {
+                        em_xmm_free(e, rb);
                         return 0;
+                    }
+                    ra = nr;
+                    ra_owned = 1;
                 }
                 if (!ww_ucomis(c, swap ? rb : ra, swap ? ra : rb)) {
-                    em_xmm_free(e, ra);
+                    if (ra_owned)
+                        em_xmm_free(e, ra);
                     em_xmm_free(e, rb);
                     return 0;
                 }
@@ -3477,26 +3519,30 @@ static int ww_emit_stmts(WWEmit *e)
                     if (sense) {
                         if (!ww_jp_over6(c)
                             || !ww_jcc_label(c, cc_true, tgt)) {
-                            em_xmm_free(e, ra);
+                            if (ra_owned)
+                                em_xmm_free(e, ra);
                             em_xmm_free(e, rb);
                             return 0;
                         }
                     } else {
                         if (!ww_jcc_label(c, CC_P, tgt)
                             || !ww_jcc_label(c, cc_false, tgt)) {
-                            em_xmm_free(e, ra);
+                            if (ra_owned)
+                                em_xmm_free(e, ra);
                             em_xmm_free(e, rb);
                             return 0;
                         }
                     }
                 } else {
                     if (!ww_jcc_label(c, sense ? cc_true : cc_false, tgt)) {
-                        em_xmm_free(e, ra);
+                        if (ra_owned)
+                            em_xmm_free(e, ra);
                         em_xmm_free(e, rb);
                         return 0;
                     }
                 }
-                em_xmm_free(e, ra);
+                if (ra_owned)
+                    em_xmm_free(e, ra);
                 em_xmm_free(e, rb);
             } else if (n->is_int) {
                 int g = em_int(e, s->a);
