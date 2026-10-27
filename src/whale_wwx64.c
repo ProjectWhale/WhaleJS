@@ -4191,10 +4191,15 @@ int whale_wwx64_enabled(void)
 
     if (!wwx64_isa_ready)
         wwx64_isa_detect();
-    /* Opt-in while the remaining crash is open: single-call shapes verified
-       correct (fib, arithmetic chains at any n, bitwise domains), but a
-       second call with different arguments still faults on some machines
-       paths. WHALE_WWX64=1 opts in; the TinyCC path is the default. */
+    /* Opt-in, because the emitter is still behind the TinyCC path on the
+       integer-loop shapes (ident / branch / loop_sum): those become fast under
+       TCC because the generator unrolls their loops 4x and mirrors the counter
+       into a GPR, and this emitter does neither yet. Everything else it does is
+       either at parity or ahead - see notes <160>.
+
+       WHALE_WWX64=1 opts in; the TinyCC path stays the default until the
+       integer-loop gap is closed, so a perftest run cannot regress by
+       accident. */
     s = getenv("WHALE_WWX64");
     return s && *s && *s != '0';
 }
