@@ -2989,6 +2989,23 @@ static int em_mod(WWEmit *e, int node)
 #undef WW_MOD_GUARD
 }
 
+/* Does a call need the value in `reg` spilled to the frame before it?
+
+   Only if `reg` is volatile across calls. On Windows x64 every pool register
+   (xmm6-xmm15) is callee-saved, so a call cannot touch it and the spill is
+   pure waste - it shows up in the disassembly as a `movsd` out and a `movsd`
+   back around the ToInt32 cold path, per loop trip. The scratch registers
+   xmm0-xmm5 are volatile and do need it. On SysV the whole pool is volatile,
+   which is what ww_pool_save exists for. */
+static int ww_needs_spill(int reg)
+{
+#if WWABI_WIN
+    return reg < WW_POOL_FIRST;
+#else
+    return 1;
+#endif
+}
+
 /* the right-hand side of `k = <lhs-chain involving k> op <rest>`: the
    left spine re-uses the local's own register as the destination, so the
    whole chain costs one load of the non-local operands and no write-back.
@@ -3008,13 +3025,12 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
     if (left->op == WN_LOC && left->aux == (int32_t)k
         && e->an->node_reg[n->a] == hint) {
         /* the base case: the chain bottoms out at the stored local itself */
-        /* The sibling's call would clobber the local's register, so the
-           partial result goes to the frame first. NOTE the order: this has to
-           be decided BEFORE the right side is evaluated. Checking afterwards
-           (which this did) spills and immediately reloads with the operand
-           already in hand - a store-load pair with nothing between it, on
-           every trip of the loop. */
-        spilled = w->nodes[n->b].has_call;
+        /* The sibling's call would clobber the destination - but only if it
+           is volatile. Deciding this BEFORE the right side is evaluated also
+           matters: checking afterwards spills and immediately reloads with
+           the operand already in hand, a store-load pair with nothing between
+           it, on every trip of the loop. */
+        spilled = w->nodes[n->b].has_call && ww_needs_spill(hint);
         if (spilled
             && !ww_movsd_rsp(c, hint, n->spill_off, 1))
             return -1;
@@ -3044,9 +3060,8 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
         lv = em_store_rhs(e, n->a, hint, k);
         if (lv < 0)
             return -1;
-        /* same order rule as above: spill before the call-bearing operand is
-           evaluated, not after. */
-        spilled = w->nodes[n->b].has_call;
+        /* same rule as above: spill only what a call can actually clobber */
+        spilled = w->nodes[n->b].has_call && ww_needs_spill(lv);
         if (spilled && !ww_movsd_rsp(c, lv, n->spill_off, 1))
             return -1;
         rb = em_dbl(e, n->b);
@@ -3178,7 +3193,7 @@ static int em_dbl(WWEmit *e, int node)
         ra = em_dbl(e, n->a);
         if (ra < 0)
             return -1;
-        if (w->nodes[n->b].has_call) {
+        if (w->nodes[n->b].has_call && ww_needs_spill(ra)) {
             if (!ww_movsd_rsp(c, ra, n->spill_off, 1)) {
                 em_xmm_free(e, ra);
                 return -1;
