@@ -2934,6 +2934,9 @@ static int whale_out_line;
     do {                                                                   \
         if (whale_step_emit(op, pos, &sp, cur, var_count, stack_size))      \
             goto whale_next_op;                                             \
+        if (whale_dbg_env("WHALE_JIT_DUMP"))                                \
+            fprintf(stderr, "[bail-step] pos=%d op=%d (%s) sp=%d line=%d\n",\
+                    pos, op, whale_op_name(op), sp, __LINE__);              \
         whale_out_line = __LINE__;                                          \
         goto out;                                                           \
     } while (0)
@@ -6856,10 +6859,41 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        whole function away. That is exactly what happened to immutable_update. */
     int whale_str_obj_slot = -1;
 
+    /* The is_normal gate used to be absolute, which cost every top-level
+       module script: a module's `<eval>` is `func_kind = JS_FUNC_ASYNC`
+       (quickjs.c:42807) even when it contains no `await` at all, so all 26
+       perftest scripts were refused and reported as failed compilations.
+
+       The flag is about the *frame*, not about async-ness: what the generator
+       cannot compile is a function whose bytecode is a suspension state
+       machine, because that bytecode jumps into the middle of itself on
+       resume and holds its state in the frame. A script with no suspension
+       opcode is an ordinary straight-line body that happens to end in
+       OP_return_async, and this is exactly the check for that.
+
+       Scanning rather than trusting the kind keeps the refusal precise: any
+       real `await`/`yield` anywhere keeps the function on the interpreter,
+       and so does any opcode whose arity the walk cannot decode. */
     if (!info->is_normal) {
-        if (getenv("WHALE_JIT_DUMP"))
-            fprintf(stderr, "[gen] refused: not a normal function\n");
-        return 0;
+        int q = 0, suspend = 0;
+
+        while (q < info->byte_code_len) {
+            int o = info->byte_code[q];
+            int sz = whale_op_size_of(o);
+
+            if (sz <= 0 || q + sz > info->byte_code_len)
+                { suspend = 1; break; }
+            if (o == OP_await || o == OP_yield || o == OP_yield_star ||
+                o == OP_async_yield_star || o == OP_initial_yield ||
+                o == OP_for_await_of_start)
+                { suspend = 1; break; }
+            q += sz;
+        }
+        if (suspend) {
+            if (getenv("WHALE_JIT_DUMP"))
+                fprintf(stderr, "[gen] refused: not a normal function\n");
+            return 0;
+        }
     }
     if (stack_size < 0 || stack_size > WHALE_JIT_MAX_SLOTS) {
         if (getenv("WHALE_JIT_DUMP"))
@@ -13015,6 +13049,36 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 { WHALE_STEP_INSTEAD_OF_BAILING(); }
             /* the value just disappears; its expression is never inlined and
                the slot is overwritten by the next push */
+            {
+                int dt = cur[var_count + sp - 1];
+
+                /* An object a call result was parked in is dead once it is
+                   dropped, and the slot can go back to the allocator. Without
+                   this the object-slot counter only ever grew, and a script
+                   whose whole body is `console.log(...)` four times - which is
+                   every test script and the top-level <eval> of every perftest
+                   case - ran out at WHALE_CALL_BASE (15) and was refused.
+
+                   Only for a slot the drop actually kills: WHALE_IS_SLOT and
+                   not also named by a local or another stack slot, so nothing
+                   can read it afterwards. Reclaiming is a high-water reset, not
+                   a free list: whale_objs can only go back to the highest slot
+                   still live, which keeps the arithmetic trivially right. */
+                if (WHALE_IS_SLOT(dt)) {
+                    int sl = WHALE_SLOT(dt);
+                    int k2, live = 0;
+
+                    for (k2 = 0; k2 < sp - 1; k2++)
+                        if (WHALE_IS_SLOT(cur[var_count + k2]) &&
+                            WHALE_SLOT(cur[var_count + k2]) == sl)
+                            { live = 1; break; }
+                    for (k2 = 0; k2 < var_count && !live; k2++)
+                        if (WHALE_IS_SLOT(cur[k2]) && WHALE_SLOT(cur[k2]) == sl)
+                            live = 1;
+                    if (!live && sl + 1 == whale_objs)
+                        whale_objs = sl;
+                }
+            }
             sp--;
             break;
         case OP_dup:
@@ -13264,9 +13328,30 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            front-end code never compiled: every `() => {}`, every empty
            lifecycle method, every placeholder handler. */
         case OP_return_undef:
+        case OP_return_async:
             {
                 int fm;
 
+                /* OP_return_async (1 pop, 1 push) is emitted as the last
+                   instruction of any function whose func_kind is not NORMAL -
+                   and the top-level script of a *module* is exactly that
+                   (`fd->func_kind = JS_FUNC_ASYNC` whenever a module is
+                   parsed, quickjs.c:42807). That is why every perftest case's
+                   <eval> was refused: not one of those scripts is async, but
+                   all of them are top-level module code.
+
+                   The interpreter treats it as `done_generator` with
+                   JS_UNDEFINED (quickjs.c:25353), i.e. the same result as
+                   OP_return_undef - except that it pops the value the script
+                   ended with. So: drop that value, then behave exactly like
+                   `return;`.
+
+                   A script that actually suspends cannot be compiled by
+                   mistake: `await` and `yield` are separate opcodes, they land
+                   in the default arm, and the step path refuses to carry
+                   control flow - so the whole function stays interpreted. */
+                if (op == OP_return_async && sp > 0)
+                    sp--;
                 fm = fold_mark();
                 whale_comma_close();
                 if (ret_mixed) {
@@ -14002,6 +14087,14 @@ static int whale_jit_state_ensure(void)
    pass unnoticed. WHALE_JIT_VERBOSE makes every failure print as it happens. */
 static int whale_jit_fail_count;
 static char whale_jit_fail_first[3][40];
+/* Marks the compiles that are allowed to fail (see whale_jit_fail_note). Set
+   by quickjs.c around a speculative attempt; cleared again by the caller. */
+static int whale_jit_speculative;
+
+void JS_WhaleJitSpeculative(int on)
+{
+    whale_jit_speculative = on;
+}
 
 static void whale_jit_fail_report(void)
 {
@@ -14018,6 +14111,15 @@ static void whale_jit_fail_note(const char *name)
 {
     static int registered;
 
+    /* A *speculative* compile is allowed to fail - that is the whole point of
+       trying it. quickjs.c compiles the same function twice under the two
+       readings of a closure-slot call (self-recursion, and a captured helper),
+       keeps whichever worked, and warns about neither. Counting those here
+       reported "3 compilation(s) failed" for fib, a function whose JIT entry
+       was installed and running: one real unit and two throwaways. The flag is
+       set around the speculative attempt by JS_WhaleJitSpeculative(). */
+    if (whale_jit_speculative)
+        return;
     if (whale_jit_fail_count < 3)
         snprintf(whale_jit_fail_first[whale_jit_fail_count],
                  sizeof(whale_jit_fail_first[0]), "%s", name);

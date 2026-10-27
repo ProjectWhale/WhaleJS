@@ -5606,6 +5606,12 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                    a shape change costs a slow call, never a cliff to the
                    interpreter. Pure-numeric functions skip it (no shapes to
                    diversify, one version suffices). */
+                /* Speculative: either reading may be useless for a given
+                   function (a caller of a captured helper has no meaningful
+                   self reading; a recursive one has no arithmetic closure
+                   reading). Kicking off the alternative compile below and
+                   failing is expected behaviour, not a defect to report. */
+                JS_WhaleJitSpeculative(1);
                 if (objs1 > 0 && !b->whale_ver_gen_entry) {
                     void *gentry = NULL, *ghandle = NULL;
 
@@ -5616,9 +5622,11 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                     }
                     info.generic = 0;
                 }
+                JS_WhaleJitSpeculative(0);
             }
             if (!b->whale_jit_entry || selfref) {
                 whale_assume_self = 0;
+                JS_WhaleJitSpeculative(1);
                 if (JS_WhaleJitCompileFunction(ctx, &info, &entry2, &handle2)) {
                     if (b->whale_jit_entry) {
                         b->whale_jit_entry2 = entry2;
@@ -5633,6 +5641,42 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                     if (whale_gen_objs > 0)
                         objs1 = 1;
                 }
+                JS_WhaleJitSpeculative(0);
+            }
+            /* Neither reading compiled. Before giving up, try the generic
+               shape: every speculation summary forced down, so the generator
+               makes no assumption about shapes, argument types or loops and
+               only has to lower the opcodes.
+
+               This is the point the user's rule asks for - "a function that
+               cannot be specialised still gets a compiled version" - and it is
+               what the top-level module script needs: `<eval>` allocates more
+               than WHALE_CALL_BASE object slots for its `console.log` calls,
+               which the specialised pass refuses, while the generic pass (with
+               the IC forced to full resolve and the object columns gone) gets
+               through. Without this attempt the function that most needs the
+               JIT - the script that drives everything else - never compiles. */
+            if (!b->whale_jit_entry) {
+                void *gentry = NULL, *ghandle = NULL;
+                int pure_g = 0, objs_g = 0;
+
+                info.generic = 1;
+                JS_WhaleJitSpeculative(1);
+                if (JS_WhaleJitCompileFunction(ctx, &info, &gentry, &ghandle)) {
+                    b->whale_jit_entry = gentry;
+                    b->whale_jit_tcc = ghandle;
+                    b->whale_ver_gen_entry = gentry;
+                    b->whale_ver_gen_tcc = ghandle;
+                    b->whale_nat_entry = JS_WhaleJitLastNatEntry();
+                    pure_g = whale_gen_pure;
+                    objs_g = whale_gen_objs;
+                    pure1 = pure_g;
+                    objs1 = objs_g;
+                    if (whale_dbg_env("WHALE_JIT_DUMP"))
+                        fprintf(stderr, "whale jit: generic fallback compiled it\n");
+                }
+                JS_WhaleJitSpeculative(0);
+                info.generic = 0;
             }
             if (!b->whale_jit_entry) {
                 JS_WhaleNoteJitResult(ctx, 0, 0);
@@ -69636,11 +69680,15 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
 #define WHALE_STEP_COVERED(op)                          \
     ((op) == OP_push_empty_string ||                    \
      (op) == OP_push_atom_value ||                      \
+     (op) == OP_push_this ||                            \
      (op) == OP_get_field ||                            \
      (op) == OP_get_length ||                           \
      (op) == OP_put_field ||                            \
      (op) == OP_get_array_el ||                         \
-     (op) == OP_put_array_el)
+     (op) == OP_put_array_el ||                         \
+     (op) == OP_put_var_ref ||                          \
+     (op) >= OP_put_var_ref0 && (op) <= OP_put_var_ref3 || \
+     (op) >= OP_set_var_ref0 && (op) <= OP_set_var_ref3)
 
 int JS_WhaleStepCovers(int op)
 {
@@ -69838,6 +69886,41 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
     case OP_push_atom_value:
         stack[0] = JS_AtomToValue(ctx, get_u32(pc));
         break;
+    case OP_push_this:
+        /* Only a top-level script reaches this through the step path: a normal
+           function's `this` is already in var_buf, and the generator lowers it
+           there. The value is read out of the same frame the interpreter would
+           use - `this` is var_buf[0] whenever the parser created a this
+           variable (add_var_this, quickjs.c:38349), which is exactly the case
+           that emits this opcode (quickjs.c:40326 emits it only when
+           this_var_idx >= 0, right before storing it to that slot).
+
+           The interpreter's sloppy-mode rules apply unchanged: a primitive
+           `this` is boxed, null/undefined becomes the global object. Strict
+           mode keeps the value as it is. */
+        {
+            JSValue thisobj = b->var_count > 0 ? sf->var_buf[0] : JS_UNDEFINED;
+            JSValue val;
+
+            if (!b->is_strict_mode) {
+                uint32_t tag = JS_VALUE_GET_TAG(thisobj);
+
+                if (tag == JS_TAG_OBJECT) {
+                    val = js_dup(thisobj);
+                } else if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
+                    val = js_dup(ctx->global_obj);
+                } else {
+                    sf->cur_pc = pc;
+                    val = JS_ToObject(ctx, thisobj);
+                    if (JS_IsException(val))
+                        return 0;
+                }
+            } else {
+                val = js_dup(thisobj);
+            }
+            stack[0] = val;
+        }
+        break;
     case OP_get_field:
         {
             JSAtom atom = get_u32(pc);
@@ -69908,6 +69991,44 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             JS_FreeValue(ctx, stack[0]);
             if (ret < 0)
                 return 0;
+        }
+        break;
+    case OP_put_var_ref0:
+    case OP_put_var_ref1:
+    case OP_put_var_ref2:
+    case OP_put_var_ref3:
+    case OP_put_var_ref:
+    case OP_set_var_ref0:
+    case OP_set_var_ref1:
+    case OP_set_var_ref2:
+    case OP_set_var_ref3:
+        /* Writing an enclosing closure's variable. The generator lowers this
+           only when the stored value is a number - the cell's old value is
+           reclaimed without a JS_FreeValue, which is sound exactly because a
+           number is a non-refcounted JSValue. Storing anything else (a closure
+           into an enclosing slot, which is what a module's top-level script
+           does with every `function f(){}`) has to go through set_value().
+
+           `put_*` consumes the value (sp[-1] here, since the operand stack
+           cells are the same memory the interpreter would use); `set_*` leaves
+           it, hence the dup. Both match the interpreter's own arms
+           (quickjs.c:23448). */
+        {
+            int idx = (op == OP_put_var_ref) ? (int)get_u16(pc)
+                                             : (int)(op - OP_put_var_ref0);
+            JSValue *cell;
+
+            if (op == OP_set_var_ref0 || op == OP_set_var_ref1 ||
+                op == OP_set_var_ref2 || op == OP_set_var_ref3)
+                idx = op - OP_set_var_ref0;
+            if (!sf->var_refs || idx < 0 || idx >= sf->var_ref_count || !sf->var_refs[idx])
+                return 0;
+            cell = sf->var_refs[idx]->pvalue;
+            if (op == OP_put_var_ref || (op >= OP_put_var_ref0 && op <= OP_put_var_ref3)) {
+                set_value(ctx, cell, stack[0]);
+            } else {
+                set_value(ctx, cell, js_dup(stack[0]));
+            }
         }
         break;
     default:

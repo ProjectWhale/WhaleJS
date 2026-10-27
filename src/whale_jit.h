@@ -188,6 +188,17 @@ int  JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
                                 void **entry_out, void **handle_out);
 void JS_WhaleJitRelease(void *handle);
 
+/* Mark the compile(s) that follow as speculative: they may legitimately find
+   nothing to compile, and a failure must not be reported as a JIT defect.
+
+   quickjs.c compiles some functions more than once to cover a reading the
+   bytecode alone cannot decide - the two meanings of a closure-slot call
+   (self-recursion vs. a captured helper), and the generic no-assumption
+   fallback. The summary that exists to catch *silent fallbacks* was counting
+   those attempts: `fib` reported "3 compilation(s) failed" while its JIT
+   entry was installed and running. */
+void JS_WhaleJitSpeculative(int on);
+
 /* The numeric-leaf entry of the function compiled by the most recent
    JS_WhaleJitCompileFunction call, or NULL.
 
