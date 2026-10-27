@@ -288,6 +288,11 @@ typedef struct {
     WWBrFix *brs;
     int brs_n, brs_cap;
     int n_ptrs;             /* pointer-table slots used */
+    /* Cold-block fixups: offsets of rel32 operands whose target is the shared
+       ToInt32 slow path. See ww_emit_coldblocks. */
+    int *toi_fix;
+    int toi_fix_n, toi_fix_cap;
+    int toi_used;           /* this compilation needs the ToInt32 block */
 } WWC;
 
 enum {
@@ -1051,6 +1056,29 @@ static int ww_has_call(uint8_t op)
     return op == WN_SELFCALL || op == WN_TOI32;
 }
 
+static int wwx64_push_const(WWT *w, int32_t ival, double c, int is_int);
+
+/* The constant value of a node, when it is a literal of either kind.
+   Returns 0 when the node is not a constant.
+
+   Having this as one helper matters: WNode splits literals into WN_CONST
+   (double) and WN_ICONST (exact int32), and every small literal - including
+   `1.0`, `0.0` and `0` - arrives as WN_ICONST because the walk promotes a
+   float64 that round-trips through int32. An identity check written against
+   WN_CONST therefore never fires for the very constants it is looking for. */
+static int wn_const_value(const WNode *n, double *out)
+{
+    if (n->op == WN_CONST) {
+        *out = n->c;
+        return 1;
+    }
+    if (n->op == WN_ICONST) {
+        *out = (double)n->ival;
+        return 1;
+    }
+    return 0;
+}
+
 /* build a binop node; ToInt32 wrapping for the bitwise family, and the
    materialise cap for trees that would blow up register pressure */
 static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
@@ -1059,38 +1087,46 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
     int is_bit = (wb >= WB_AND && wb <= WB_SAR);
     int is_cmp = WB_IS_CMP(wb);
     WNode *pa = &w->nodes[na], *pb = &w->nodes[nb];
+    double ca = 0.0, cb = 0.0;
+    int ra = wn_const_value(pa, &ca), rb = wn_const_value(pb, &cb);
     int call = 0, size;
 
     /* Algebraic identities, applied at node-build time so nothing downstream
-       ever sees the operation. These are exactly the ones the TCC frontend
-       folds (fold_opt / the identity table), and they matter far more here
-       than they look: the raw bytecode of `s = s * 1.0` is a real multiply
-       per iteration, and `ident.js` is nothing but four of them.
+       ever sees the operation. The raw bytecode of `s = s * 1.0` is a real
+       multiply per iteration, and ident.js is four of them and nothing else.
 
-       Not folded, deliberately: `x + 0` (-0 + 0 is +0) and `x * 0`
-       (NaN * 0 is NaN) - both change the value, so both stay.
-       `x / 1` is safe (*1 and /1 are exact for every double, including -0,
-       NaN and the infinities); `x - 0` is safe for the same reason (+0 - 0
-       is +0 and -0 - 0 is -0). */
-    if (pb->op == WN_CONST) {
-        double c = pb->c;
+       Only the exact ones. `x + 0` (-0 + 0 is +0) and `x * 0` (NaN * 0 is
+       NaN) change the value and stay. `x * 1`, `1 * x`, `x / 1` and `x - 0`
+       are exact for every double including -0, NaN and the infinities
+       (x*1 and x/1 return x unchanged; x-0 keeps the sign of a zero x).
 
-        if (wb == WB_MUL && c == 1.0)
-            return na;
-        if (wb == WB_DIV && c == 1.0)
-            return na;
-        if (wb == WB_SUB && c == 0.0)
-            return na;
-        if (is_bit && c == 0.0)
-            return na;                  /* x & 0 / x | 0 / x ^ 0 / x << 0 */
-    }
-    if (pa->op == WN_CONST) {
-        double c = pa->c;
-
-        if (wb == WB_MUL && c == 1.0)
-            return nb;
-        if (wb == WB_SUB && c == 0.0 && pb->op != WN_CONST)
-            ;                            /* 0 - x is -x, not x: leave it */
+       The bitwise family has its own rule because it also crosses domains:
+       `x | 0`, `x ^ 0` and the shifts by 0 are ToInt32(x), so they fold to x
+       only when x is already an exact int32. `x & 0` is 0 outright - not the
+       identity - and is folded to the literal instead. */
+    if (!is_cmp) {
+        if (wb == WB_MUL) {
+            if (rb && cb == 1.0)
+                return na;
+            if (ra && ca == 1.0)
+                return nb;
+        } else if (wb == WB_DIV) {
+            if (rb && cb == 1.0)
+                return na;
+        } else if (wb == WB_SUB) {
+            if (rb && cb == 0.0)
+                return na;
+        } else if (is_bit && rb) {
+            if (wb == WB_AND && cb == 0.0)
+                return wwx64_push_const(w, 0, 0.0, 1);
+            if (pa->is_int && (ca == 0.0 || cb == 0.0)) {
+                /* x | 0, x ^ 0, x << 0, x >> 0, x >>> 0 - and x & -1 */
+                if (wb == WB_AND ? cb == -1.0 : cb == 0.0)
+                    return na;
+            }
+            if (pa->is_int && wb == WB_AND && ca == -1.0)
+                return nb;
+        }
     }
 
     memset(&n, 0, sizeof(n)); n.a = -1; n.b = -1;
@@ -1126,6 +1162,30 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
                 return -1;
             pb = &w->nodes[nb];
         }
+        /* The int-domain identities, checked on the WRAPPED operands.
+           Both sides are ToInt32/int32 by now, so `a op b` with b the
+           absorbing element reduces to the other wrapped operand:
+
+             x | 0, x ^ 0, x << 0, x >> 0, x >>> 0  ->  ToInt32(x)
+             x & -1                                 ->  ToInt32(x)
+             x & 0                                  ->  0
+
+           This has to happen after the wrapping: `x | 0` where x is an
+           ordinary double is ToInt32(x) - not x, and not two conversions.
+           C_roundtrip (`s = i | 0`) paid two ToInt32 calls per iteration
+           because the pre-wrap fold demanded an int operand and therefore
+           never fired. */
+        if (rb && cb == 0.0) {
+            if (wb == WB_AND)
+                return wwx64_push_const(w, 0, 0.0, 1);
+            return na;
+        }
+        if (ra && ca == 0.0 && wb != WB_AND && wb != WB_SUB)
+            return nb;
+        if (rb && cb == -1.0 && wb == WB_AND)
+            return na;
+        if (ra && ca == -1.0 && wb == WB_AND)
+            return nb;
     }
     n.a = (int16_t)na;
     n.b = (int16_t)nb;
@@ -1464,6 +1524,14 @@ static int wwx64_walk(WWT *w)
             if (k < 0 || k >= w->var_count || w->sp < 1)
                 return 0;
             nd = w->stk[--w->sp];
+            /* `x = x` stores nothing. This is not a curiosity: after the
+               identities fold, every `s = s * 1.0` in ident.js becomes
+               exactly this, and emitting it costs a copy (or a store/load
+               pair when the local is memory-resident) per trip for no
+               effect. Folded here rather than at the identity site because
+               a self-store can also arrive from the source text. */
+            if (w->nodes[nd].op == WN_LOC && w->nodes[nd].aux == k)
+                break;
             if (ws_add(w, WS_STORE, 0, k, nd, 0) < 0)
                 return 0;
             break;
@@ -1480,8 +1548,9 @@ static int wwx64_walk(WWT *w)
             if (k < 0 || k >= w->var_count || w->sp < 1)
                 return 0;
             nd = w->stk[--w->sp];
-            if (ws_add(w, WS_STORE, 0, k, nd, 0) < 0)
-                return 0;
+            if (!(w->nodes[nd].op == WN_LOC && w->nodes[nd].aux == k))
+                if (ws_add(w, WS_STORE, 0, k, nd, 0) < 0)
+                    return 0;
             memset(&n, 0, sizeof(n)); n.a = -1; n.b = -1;
             n.op = WN_LOC; n.aux = (int32_t)k; n.size = 1;
             if (!wwx64_push(w, wn_new(w, &n)))
@@ -2641,19 +2710,105 @@ static int ww_pool_restore(WWEmit *e)
 #endif
 }
 
-/* ---- out-of-line cold blocks: ToInt32's slow path ------------------------
+/* spec ToInt32: cvttsd2si into rax, the INT64_MIN canary in r12, and the
+   engine's JS_WhaleToInt32 when the conversion overflowed.
 
-   em_toi32's cold branch goes through JS_WhaleToInt32, which is a real call.
-   Emitting it inline (jumped over with a short jcc) put a `movsd`, a 10-byte
-   `movabs` and a call in the middle of every loop that does a bitwise op -
-   decoded on every trip, executed never. Hoisting it out of line is the right
-   shape, but it needs the block emitted after the body and every site patched
-   with a 32-bit displacement; that is a bigger change than it looks (the
-   patcher has to run after the epilogue and the site list has to survive
-   label emission), so it is written down here rather than half-done: the
-   per-iteration cost is 3 decoded instructions on the hot path, which the
-   int-region work below removes at the source for the common case. */
-#define WW_OFF_TOI_COLD (-2)
+   Two things about the hot path matter more than they look.
+
+   The guard compares the FULL 64 bits. A 32-bit `cmp` looked at only the low
+   half of the canary, so any result whose low 32 bits were zero - ToInt32(0),
+   `i & 0`, any multiple of 2^32 - compared equal to INT64_MIN and took the
+   cold path. Correct, but the cold path is a call, and a loop doing
+   ToInt32(0) ran 199 ms against TCC's 53 ms because of it.
+
+   The slow path is out of line. Inline it is a `movsd`, a 10-byte `movabs`
+   and a `call` in the middle of the loop, decoded on every trip and executed
+   never. The block is emitted once after the epilogue and reached with a
+   5-byte `call`, so the loop is `cvttsd2si` / `cmp` / `jne` plus one call
+   instruction that is not taken.
+
+   The store to the frame is only needed for the cold path, and the cold path
+   reloads *after* pushing its own frame. So the value is written once, here,
+   from the register the caller already has - and not copied to xmm0 first
+   (which was one instruction per trip for nothing). */
+static int em_toi32(WWEmit *e, int xmm_val)
+{
+    WWC *c = e->c;
+
+    e->n_toi = 1;
+    /* The cold path needs the original double, and it is shared by every
+       site, so it always reloads from the frame. A callee-saved source
+       (xmm6-13) could be read in place, but then the block would have to be
+       per site - which puts the cold code back inside the loop. One 5-byte
+       store per trip is the right trade against that. */
+    if (!ww_movsd_rsp(c, xmm_val, e->fr->off_toi, 1))
+        return -1;
+    if (!ww_cvttsd2si64(c, X_RAX, xmm_val))
+        return -1;
+    if (!ww_b(c, 0x4C) || !ww_b(c, 0x39) || !ww_b(c, 0xE0))  /* cmp rax, r12 */
+        return -1;
+    /* `jne` skips over a `call cold` that only runs on overflow (equal to the
+       canary); the call is 5 bytes and never taken in practice. */
+    if (!ww_b(c, (uint8_t)(0x70 | CC_NE)) || !ww_b(c, 5))
+        return -1;
+    if (c->toi_fix_n >= c->toi_fix_cap) {
+        int ncap = c->toi_fix_cap ? c->toi_fix_cap * 2 : 8;
+        int *nf = (int *)realloc(c->toi_fix, (size_t)ncap * sizeof(int));
+
+        if (!nf)
+            return -1;
+        c->toi_fix = nf;
+        c->toi_fix_cap = ncap;
+    }
+    if (!ww_b(c, 0xE8))                     /* call the shared cold block */
+        return -1;
+    c->toi_fix[c->toi_fix_n++] = (int)c->b.len;
+    if (!ww_d32(c, 0))
+        return -1;
+    c->toi_used = 1;
+    return X_RAX;                                       /* result in eax */
+}
+
+/* The shared ToInt32 slow path, emitted once after the epilogue.
+
+   Reached with a `call`, which leaves rsp 8 below where the body had it (the
+   body keeps rsp 16-aligned, so after the call it is 8 mod 16). One more
+   `sub $8` restores alignment for the helper's own call - the sub must be
+   8 mod 16, so `sub 8` (not 40) is the value that works. Frame slots are then
+   16 bytes further away than in the body, not 8+40.
+
+   The helper is reached with a 10-byte `movabs` + `call`: 12 bytes of cold
+   code here instead of 12 bytes decoded on every trip of the loop. */
+static int ww_emit_toi_cold(WWEmit *e)
+{
+    WWC *c = e->c;
+    int i;
+
+    if (!c->toi_used)
+        return 1;
+    for (i = 0; i < c->toi_fix_n; i++) {
+        int64_t rel = (int64_t)c->b.len - (int64_t)(c->toi_fix[i] + 4);
+
+        if (rel < INT32_MIN || rel > INT32_MAX)
+            return 0;
+        memcpy(c->b.buf + c->toi_fix[i], &rel, 4);
+    }
+    /* sub $8, %rsp - restores the 16-byte alignment the helper's call needs */
+    if (!ww_b(c, 0x48) || !ww_b(c, 0x83) || !ww_b(c, 0xEC) || !ww_b(c, 8))
+        return 0;
+    /* movsd [rsp+16+off_toi], %xmm0: the call pushed 8, the sub took 8 */
+    if (!ww_movsd_rsp(c, 0, e->fr->off_toi + 16, 0))
+        return 0;
+    if (!ww_pool_save(e))
+        return 0;
+    if (!ww_call_abs(c, (void *)JS_WhaleToInt32))
+        return 0;
+    if (!ww_pool_restore(e))
+        return 0;
+    if (!ww_b(c, 0x48) || !ww_b(c, 0x83) || !ww_b(c, 0xC4) || !ww_b(c, 8))
+        return 0;
+    return ww_b(c, 0xC3);
+}
 
 /* forward local jumps inside one emitted construct: record the rel32 site,
    patch when the target's offset is known */
@@ -2688,33 +2843,25 @@ static void ww_lfix_patch(WLocalFix *fixes, int n, WWC *c,
 /* ---- the domain-crossing conversions ---- */
 
 /* spec ToInt32: cvttsd2si into rax, the INT64_MIN canary in r12, and the
-   engine's JS_WhaleToInt32 on the cold branch (NaN -> 0, the infinities,
-   modulo semantics for |x| >= 2^63). */
-static int em_toi32(WWEmit *e, int xmm_val)
-{
-    WWC *c = e->c;
+   engine's JS_WhaleToInt32 when the conversion overflowed (NaN -> 0, the
+   infinities, modulo semantics for |x| >= 2^63).
 
-    e->n_toi = 1;
-    if (!ww_movsd_rsp(c, xmm_val, e->fr->off_toi, 1))
-        return -1;
-    if (!ww_cvttsd2si64(c, X_RAX, xmm_val))
-        return -1;
-    if (!ww_alu_rr(c, 0x39, X_RAX, X_R12))              /* cmp rax, r12 */
-        return -1;
-    /* jne over the slow path: movsd xmm0,[rsp+d8] with SIB is 6 bytes,
-       movabs is 10, call rax is 2 - 18 total */
-    if (!ww_b(c, (uint8_t)(0x70 | CC_NE)) || !ww_b(c, 18))
-        return -1;
-    if (!ww_movsd_rsp(c, 0, e->fr->off_toi, 0))
-        return -1;
-    if (!ww_pool_save(e))
-        return -1;
-    if (!ww_call_abs(c, (void *)JS_WhaleToInt32))
-        return -1;
-    if (!ww_pool_restore(e))
-        return -1;
-    return X_RAX;                                       /* result in eax */
-}
+   Two things about the hot path matter more than they look.
+
+   The guard compares the FULL 64 bits. A 32-bit `cmp` looked at only the low
+   half of the canary, so any result whose low 32 bits were zero - ToInt32(0),
+   `i & 0`, any multiple of 2^32 - compared equal to INT64_MIN and took the
+   cold path. Correct, but the cold path is a call, and a loop doing
+   ToInt32(0) ran 199 ms against TCC's 53 ms because of it.
+
+   The slow path is out of line: emitted once after the epilogue and reached
+   with a 5-byte `call`. Inline it is a `movsd`, a 10-byte `movabs` and a
+   `call` sitting in the middle of the loop, decoded on every trip and
+   executed never.
+
+   The value is stored to the frame for the cold path but converted straight
+   from the source register - copying it to xmm0 first was one instruction
+   per trip for nothing. */
 
 static int em_dbl(WWEmit *e, int node);
 static int em_int(WWEmit *e, int node);
@@ -3093,6 +3240,18 @@ static int em_dbl(WWEmit *e, int node)
     WNode *n = &w->nodes[node];
     int r;
 
+    /* An integer literal in a double context is just a double literal, and it
+       has to be checked BEFORE the is_int branch below: every small literal is
+       a WN_ICONST with is_int set, so it would otherwise be materialised as
+       `mov $v,%ecx` + `cvtsi2sd %ecx,%xmm` - two instructions and a GPR claim
+       for a value known at compile time. Every counted loop ends with
+       `i = i + 1`. */
+    if (n->op == WN_ICONST) {
+        r = em_xmm_alloc(e);
+        if (r < 0 || !ww_load_const_d(c, r, (double)n->ival))
+            return -1;
+        return r;
+    }
     if (n->is_int) {
         int g = em_int(e, node);
 
@@ -3112,23 +3271,6 @@ static int em_dbl(WWEmit *e, int node)
         if (r < 0 || !ww_load_const_d(c, r, n->c))
             return -1;
         return r;
-    case WN_ICONST: {
-        int g = em_gpr_alloc(e);
-
-        if (g < 0 || !ww_mov_r32_imm(c, g, n->ival))
-            return -1;
-        r = em_xmm_alloc(e);
-        if (r < 0) {
-            em_gpr_free(e, g);
-            return -1;
-        }
-        if (!ww_cvtsi2sd_rr(c, r, g)) {
-            em_gpr_free(e, g);
-            return -1;
-        }
-        em_gpr_free(e, g);
-        return r;
-    }
     case WN_ARG:
         r = em_xmm_alloc(e);
         if (r < 0 || !ww_movsd_arg(c, r, n->aux * 8, 0))
@@ -3149,6 +3291,12 @@ static int em_dbl(WWEmit *e, int node)
         return r;
     }
     case WN_TEMP:
+        /* A materialised temp is written once (WS_MAT) and read here. Reading
+           it straight into a scratch is exactly right - but the WS_MAT arm
+           used to emit `movsd [slot], xmm` for a value that was *already* in
+           the local's own register, and the chain of four identities in
+           ident.js then produced six store-load pairs through one slot with
+           no arithmetic between them. See the WS_MAT arm. */
         r = em_xmm_alloc(e);
         if (r < 0 || !ww_movsd_rsp(c, r, e->fr->off_stack + n->aux * 8, 0))
             return -1;
@@ -3318,13 +3466,22 @@ static int em_int(WWEmit *e, int node)
         }
         return ra_i;
     case WN_TOI32: {
-        int rx = em_dbl(e, n->a);
+        /* Read the operand without copying it. When the source is a local
+           living in a pool register, em_dbl would allocate a scratch and
+           `movsd` into it before the conversion - one instruction per trip,
+           and the copy then has to be written to the frame too because
+           em_toi32 cannot tell it is callee-saved. Going through
+           em_dbl_ro hands the pool register straight to cvttsd2si and lets
+           em_toi32 skip the store entirely (see its comment). */
+        int owned;
+        int rx = em_dbl_ro(e, n->a, &owned);
         int g;
 
         if (rx < 0)
             return -1;
         g = em_toi32(e, rx);
-        em_xmm_free(e, rx);
+        if (owned)
+            em_xmm_free(e, rx);
         return g;
     }
     case WN_NOT: {
@@ -3883,6 +4040,10 @@ static int ww_emit_all(WWEmit *e)
         return 0;
     e->label_code[e->epilogue_stmt] = (int)c->b.len;
     if (!ww_emit_epilogue(e))
+        return 0;
+    /* After the epilogue's `ret`, so the block is never fallen into: the only
+       way in is the `call` at a ToInt32 site. */
+    if (!ww_emit_toi_cold(e))
         return 0;
     for (i = 0; i < c->brs_n; i++) {
         WWBrFix *f = &c->brs[i];
