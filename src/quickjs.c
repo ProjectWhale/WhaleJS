@@ -3600,6 +3600,54 @@ int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out)
     return 0;
 }
 
+/* Defined far below; the JIT's typeof arm and TDZ guard need them here. */
+static JSValue JS_ThrowReferenceErrorUninitialized2(JSContext *ctx,
+                                                    JSFunctionBytecode *b,
+                                                    int idx, bool is_ref);
+static __exception int js_operator_typeof(JSContext *ctx, JSValue op1);
+
+/* Is closure slot `idx` still uninitialised - a `let`/`const` whose TDZ has
+   not ended?
+   This is the guard OP_get_var_ref_check/OP_put_var_ref_check emit. It is a
+   separate call rather than a tag test in the generated code because the
+   uninitialised marker is not a plain tag: JS_IsUninitialized() compares the
+   whole 128-bit JSValue against JS_UNINITIALIZED (tag plus payload), and
+   reproducing that in the token stream would mean two comparisons against
+   constants that live in quickjs.c. One call, only on the read of a captured
+   binding, and it returns 1 (initialised) on every path that is not the
+   marker.
+
+   Returns 0 when there is no such cell at all, which the caller treats as
+   "not uninitialised" - a missing cell is a different error and letting the
+   read deopt handles it. */
+int JS_WhaleVarRefCheck(JSContext *ctx, void *var_refs, int idx)
+{
+    JSVarRef *vr;
+    JSFunctionBytecode *b = NULL;
+
+    if (!var_refs || idx < 0 || idx >= 4)
+        return 1;
+    vr = (JSVarRef *)((void **)var_refs)[idx];
+    if (!vr || !vr->pvalue)
+        return 1;
+    if (JS_IsUninitialized(*vr->pvalue)) {
+        /* The bytecode is needed for the binding's name in the message, and it
+           comes from the running frame - the JIT entry is called from
+           JS_CallInternal, so rt->current_stack_frame is this function's. */
+        JSStackFrame *sf = ctx->rt->current_stack_frame;
+
+        if (sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
+
+            if (fp->class_id == JS_CLASS_BYTECODE_FUNCTION)
+                b = fp->u.func.function_bytecode;
+        }
+        JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+        return 0;
+    }
+    return 1;
+}
+
 /* Store a number into closure slot `idx`. 0 to deopt. The old value is
    released: it may be a reference. */
 int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v)
@@ -3818,6 +3866,56 @@ int JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k)
     if (JS_IsException(v))
         return 0;
     JS_WhaleObjSlot(ctx, k, v);
+    return 1;
+}
+
+/* `typeof` of a value whose kind the generator already proved, parked as the
+   string that kind produces in `out_slot`.
+
+   kind: 0 = number, 1 = boolean, 2 = function, 3 = object. The generated code
+   knows these four and nothing else - the generator holds numbers, booleans,
+   functions it can see through, and objects, so `string`, `symbol`, `bigint`
+   and `undefined` cannot appear here. */
+int JS_WhaleTypeofKind(JSContext *ctx, int kind, int out_slot)
+{
+    JSAtom atom;
+
+    switch (kind) {
+    case 0: atom = JS_ATOM_number; break;
+    case 1: atom = JS_ATOM_boolean; break;
+    case 2: atom = JS_ATOM_function; break;
+    case 3: atom = JS_ATOM_object; break;
+    default: return 0;
+    }
+    if (out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    JS_WhaleObjSlot(ctx, out_slot, JS_AtomToString(ctx, atom));
+    return 1;
+}
+
+/* `typeof` of the value parked in `val_slot`, parked as a string in `out_slot`.
+
+   OP_typeof was the second most common bail in the second WhaleNode report (22
+   of 157) and the most expensive per occurrence: one `typeof x === "function"`
+   check - the shape of every capability probe - sent a whole function to the
+   interpreter, measured at 12x slower.
+
+   The generator folds every operand whose type it already knows (a number, a
+   boolean, an object, a function), so this call only happens for a value that
+   travelled as a JSValue. That is exactly `typeof someGlobal` or
+   `typeof obj.field`, which is where the shape check lives anyway. */
+int JS_WhaleTypeofValue(JSContext *ctx, int val_slot, int out_slot)
+{
+    JSValue v;
+    JSAtom atom;
+
+    if (val_slot < 0 || val_slot >= WHALE_OBJ_SLOTS ||
+        out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    v = js_dup(whale_frame_obj_slots(ctx)[val_slot]);
+    atom = js_operator_typeof(ctx, v);
+    JS_FreeValue(ctx, v);
+    JS_WhaleObjSlot(ctx, out_slot, JS_AtomToString(ctx, atom));
     return 1;
 }
 

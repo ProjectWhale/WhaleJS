@@ -7836,6 +7836,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefGetNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
         wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefCheck"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
+        wk(JS_WK_INT); wt_id("idx"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleTypeofKind"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("kind"); wt(',');
+        wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleTypeofValue"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("val_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefGetObj"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
         wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
@@ -9352,6 +9361,114 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 wt_int(0);
                 fold_set(sp - 1, fm, 1);
                 cur[var_count + sp - 1] = WHALE_T_BOOL;
+            }
+            break;
+
+        /* typeof x.
+
+           The second most common bail in the second WhaleNode report (22 of
+           157) and the costliest per occurrence: one capability probe -
+           `typeof x === "function"` - sent the whole function to the
+           interpreter, measured at 12x slower.
+
+           The result is a *string*, and the generator's operand stack holds
+           numbers and object slots, so the answer is parked in a slot. For
+           every kind the generator knows at compile time the string is a
+           compile-time fact, so one helper call writes a literal; only a
+           parked JSValue (WHALE_T_VAL) needs the value inspected at run time.
+
+           The atom is chosen by the helper rather than interned here because
+           the generator has no atom table of its own - the four names it can
+           ever produce are `number`, `boolean`, `function` and `object`, and
+           all four are interned already. */
+        case OP_typeof:
+            {
+                int ta = cur[var_count + sp - 1];
+                int kind = -1;
+
+                if (whale_type_is_num(ta) || ta == WHALE_T_I32 || ta == WHALE_T_IBIT)
+                    kind = 0;                       /* "number" */
+                else if (ta == WHALE_T_BOOL)
+                    kind = 1;                       /* "boolean" */
+                else if (ta == WHALE_T_SELF || ta == WHALE_T_FN || WHALE_IS_VRFN(ta))
+                    kind = 2;                       /* "function" */
+                else if (WHALE_IS_OBJLIKE(ta) || WHALE_IS_ARR(ta))
+                    kind = 3;                       /* "object" */
+                if (kind < 0 && WHALE_IS_VAL(ta)) {
+                    /* a parked value: let the engine inspect it */
+                    int os;
+
+                    if (whale_objs >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    os = whale_objs++;
+                    {
+                        int fm = fold_mark();
+
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleTypeofValue");
+                        wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_VAL_SLOT(ta)); wt(',');
+                        wt_int(os); wt(')'); wt(')'); wt('{');
+                        wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(fm);
+                    }
+                    cur[var_count + sp - 1] = WHALE_VAL_T(os);
+                    break;
+                }
+                if (kind < 0)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                {
+                    int os;
+
+                    if (whale_objs >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    os = whale_objs++;
+                    {
+                        int fm = fold_mark();
+
+                        /* JS_WhaleObjSlotAtom with a compile-time atom would
+                           need atom interning here; this helper picks the
+                           atom from the kind instead. */
+                        wt_id("JS_WhaleTypeofKind"); wt('('); wt_id("ctx"); wt(',');
+                        wt_int(kind); wt(','); wt_int(os); wt(')'); wt(';');
+                        fold_commit(fm);
+                    }
+                    cur[var_count + sp - 1] = WHALE_VAL_T(os);
+                }
+            }
+            break;
+
+        /* typeof x === "function" / === undefined, as one opcode. Same folding
+           as OP_typeof, but the answer is a boolean the branch can consume, so
+           a known kind short-circuits to 0 or 1 without any string. */
+        case OP_typeof_is_function:
+        case OP_typeof_is_undefined:
+            {
+                int ta = cur[var_count + sp - 1];
+                int is_fn = (op == OP_typeof_is_function);
+                int known = -1;         /* 0 = false, 1 = true */
+
+                if (whale_type_is_num(ta) || ta == WHALE_T_I32 || ta == WHALE_T_IBIT)
+                    known = is_fn ? 0 : 0;
+                else if (ta == WHALE_T_BOOL)
+                    known = 0;
+                else if (ta == WHALE_T_SELF || ta == WHALE_T_FN || WHALE_IS_VRFN(ta))
+                    known = is_fn ? 1 : 0;
+                else if (WHALE_IS_OBJLIKE(ta) || WHALE_IS_ARR(ta))
+                    known = 0;
+                if (known < 0 && WHALE_IS_VAL(ta)) {
+                    /* the only operand whose typeof is not a compile-time
+                       fact; fall to the engine */
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                }
+                if (known < 0)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                {
+                    int fm = fold_mark();
+
+                    wt_int(known);
+                    fold_commit(fm);
+                    cur[var_count + sp - 1] = WHALE_T_BOOL;
+                }
             }
             break;
 
@@ -11737,13 +11854,33 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            function at run time, i.e. a direct self-recursive reference */
         case OP_get_var_ref0: case OP_get_var_ref1: case OP_get_var_ref2: case OP_get_var_ref3:
         case OP_get_var_ref:
+        case OP_get_var_ref_check:
             {
-                int idx = (op == OP_get_var_ref) ? (int)whale_get_u16(pc + pos + 1) : op - OP_get_var_ref0;
-                /* The closure tables are WHALE_VR_MAX entries wide; a stream that
-                   named a further variable would index past them.
-                   closure_var_count > WHALE_VR_MAX is refused up front, so this is
-                   a belt-and-braces check on a misaligned decode rather than a
-                   live case. */
+                int idx = (op == OP_get_var_ref || op == OP_get_var_ref_check)
+                    ? (int)whale_get_u16(pc + pos + 1)
+                    : op - OP_get_var_ref0;
+                /* OP_get_var_ref_check is the same read plus a TDZ test: the
+                   interpreter throws ReferenceError when the cell still holds
+                   the uninitialised marker. It was the single most common bail
+                   in the report (44 of 157, always at pos 0), because the
+                   parser emits it for every captured `let`/`const` that is read
+                   - so any function touching one lost the JIT entirely.
+
+                   The read itself is already lowered below. What the check
+                   needs is a branch: an uninitialised cell is a tag the numeric
+                   path would reject anyway (it is not int, not float64), so the
+                   existing `else { deopt }` arm would silently produce the
+                   wrong answer - the interpreter throws, this would deopt and
+                   let the interpreter run the frame, which does throw. That is
+                   the same observable result, but it costs a full interpreted
+                   re-run of the frame for something that is a hard error.
+
+                   So the check is emitted: when the cell is not a number, the
+                   interpreter's own helper produces the exception and the frame
+                   returns it. The result is a throw at the same point, with the
+                   same message, without re-running the frame. */
+                int is_check = (op == OP_get_var_ref_check);
+                /* (idx bound checked below, after the call-target test) */
                 if (idx < 0 || idx >= WHALE_VR_MAX)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 /* A slot used as a call target is checked once at the entry to
@@ -11763,6 +11900,20 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        a tag-checked load, no helper. `n = n + 1` in a compiled
                        closure loop costs a load, an add and a store. */
                     fm = fold_mark();
+                    if (is_check) {
+                        /* uninitialised is not a number: let the engine raise
+                           the ReferenceError the interpreter would. deopt = 2
+                           means "an exception is pending, hand it back and do
+                           not re-run the frame" - the same channel a host call
+                           that threw uses. */
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefCheck");
+                        wt('('); wt_id("ctx"); wt(','); wt_id("var_refs"); wt(',');
+                        wt_int(idx); wt(')'); wt(')'); wt('{');
+                        wt('*'); wt_id("deopt"); wt('='); wt_int(2); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(fm);
+                        fm = fold_mark();
+                    }
                     wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
                     wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')'); wt('{');
                     wt_arr("v", nm); wt('='); wt_slot("_p", idx);
@@ -12039,11 +12190,22 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             }
             break;
 
-        /* self-recursive call */
+        /* self-recursive call
+           tail_call is the same instruction shape - `[callee, args...]` - with
+           the extra promise that the call's result is the function's result
+           (the bytecode drops the frame right after, `n_pop=1 n_push=0`).
+           Lowering it as an ordinary call and then returning the value gives
+           identical semantics; the only thing lost is the interpreter's tail
+           position, which the JIT never had (the compiled frame stays on the C
+           stack either way). It was 15 of the 157 bails in the report, always
+           as a function's last statement - a very common shape. */
         case OP_call0: case OP_call1: case OP_call2: case OP_call3:
         case OP_call:
+        case OP_tail_call:
             {
-                int argc = (op == OP_call) ? (int)whale_get_u16(pc + pos + 1) : op - OP_call0;
+                int is_tail = (op == OP_tail_call);
+                int argc = (op == OP_call || is_tail)
+                    ? (int)whale_get_u16(pc + pos + 1) : op - OP_call0;
                 int func_slot = sp - 1 - argc;
                 int k, fm;
 
@@ -12493,6 +12655,30 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 cur[var_count + func_slot] = WHALE_T_NUM;
                 sp = func_slot + 1;
+                /* A tail call has no `return` after it in the bytecode: the
+                   interpreter drops the frame on the call itself. So the arm
+                   has to emit the return, using the value the call produced.
+                   Only the numeric shape is handled here - a parked (object)
+                   result needs the ret_obj channel and the mixed-return
+                   bookkeeping, and falling back to the step path for those
+                   costs one function, not correctness. */
+                if (is_tail) {
+                    if (!whale_type_is_num(cur[var_count + func_slot]))
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    if (whale_ret_obj || ret_is_bool != -1)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    fm = fold_mark();
+                    whale_comma_close();
+                    wk(JS_WK_RETURN);
+                    if (whale_vmat[func_slot])
+                        wt_arr("v", whale_vname[func_slot]);
+                    else
+                        fold_inline(func_slot);
+                    wt(';');
+                    fold_commit(fm);
+                    unreachable = 1;
+                    sp = func_slot;
+                }
             }
             break;
 
@@ -13836,6 +14022,9 @@ typedef struct WhaleHostSym {
 static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleVarRefIsSelf),
     WHALE_HOST_SYM(JS_WhaleVarRefGetNum),
+    WHALE_HOST_SYM(JS_WhaleVarRefCheck),
+    WHALE_HOST_SYM(JS_WhaleTypeofKind),
+    WHALE_HOST_SYM(JS_WhaleTypeofValue),
     WHALE_HOST_SYM(JS_WhaleVarRefSetNum),
     WHALE_HOST_SYM(JS_WhaleVarRefGetObj),
 WHALE_HOST_SYM(JS_WhaleVarRefIsFn),

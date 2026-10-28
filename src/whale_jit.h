@@ -225,6 +225,20 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
    variable stay in the JIT instead of falling back to the interpreter. */
 int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out);
 int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v);
+/* Is closure slot idx initialised? Returns 1 when it is (or when there is no
+   such cell), 0 after raising the ReferenceError the interpreter's
+   OP_get_var_ref_check would - a captured `let`/`const` read before its
+   declaration. That opcode was the most common bail in the second WhaleNode
+   report (44 of 157) because the parser emits it for every captured binding. */
+int JS_WhaleVarRefCheck(JSContext *ctx, void *var_refs, int idx);
+/* `typeof` of a value the generator already typed: parks the resulting string
+   in out_slot. kind 0=number 1=boolean 2=function 3=object. */
+int JS_WhaleTypeofKind(JSContext *ctx, int kind, int out_slot);
+/* `typeof` of a parked value: parks the result string in object slot `slot`
+   and answers 1, or 0 to deopt. A parked value is the only operand whose type
+   is not a compile-time fact - every other kind the generator holds has a
+   known typeof, so those fold without a call. */
+int JS_WhaleTypeofValue(JSContext *ctx, int val_slot, int out_slot);
 /* Park whatever closure slot idx holds in object slot `slot`, whatever kind of
    value it is. Used when the slot feeds a call: the value is either this
    function (self-recursion) or an enclosing closure's function. */
