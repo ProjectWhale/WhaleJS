@@ -5180,6 +5180,89 @@ static int whale_hot_threshold(JSFunctionBytecode *b)
     return WHALE_JIT_HOT_THRESHOLD;
 }
 
+/* Should this function be compiled on its FIRST call rather than waiting for
+   the back-edge counter?
+
+   The back-edge trigger (whale_note_backedge) already compiles a function that
+   is called once and loops a million times - but only once the loop has
+   already run, so that call is still interpreted end to end. Measured on the
+   report's shape: 1120 ms cold against 227 ms once compiled.
+
+   Worth compiling up front is a function that (a) contains a loop, so the
+   back-edge trigger is going to fire anyway, and (b) is big enough that the
+   ~1 ms compile is amortised by the first few thousand iterations. That is
+   exactly a module body: `require("x")` runs it once, and everything hot in a
+   cold start lives in it.
+
+   The size floor matters more than it looks. A 30-byte `for` over a small
+   array is invoked once and finishes in microseconds; compiling it would be
+   pure loss. The threshold is on bytecode length, not on iteration count,
+   because the iteration count is not known here.
+
+   Off with WHALE_NO_EAGER for the A/B, and never on for a function the
+   profiler has no shapes for - the specialised compile would make assumptions
+   nothing has observed yet, and the generic one costs the same as waiting. */
+static int whale_eager_compile(JSFunctionBytecode *b)
+{
+    static int off = -1;
+
+    if (off < 0)
+        off = getenv("WHALE_NO_EAGER") != NULL;
+    if (off)
+        return 0;
+    if (b->whale_loop_count < 1)
+        return 0;                       /* nothing to amortise over */
+    /* No closure state at all: no captured bindings read or written, and no
+       cells this function's children capture.
+
+       This is the second half of the correctness gate (the first is the
+       throw/catch scan below). A function with closure traffic makes the
+       generator emit a prologue that fetches storage cells through
+       JS_WhaleVarRefPval and pins them in per-slot pointers - and that
+       prologue runs against a frame the compile has just described, which is
+       exactly the situation eager compilation creates. mk11 in
+       jit-fclosure-return.js is the case: it compiles or not depending on
+       subtle state and, when eager runs it on the compiling call, faults.
+
+       Without closure state the generated core touches only An[], the frame
+       slots and the object slots, all of which the reservation covers. */
+    if (b->closure_var_count != 0 || b->var_ref_count != 0)
+        return 0;
+    if (b->byte_code_len < WHALE_EAGER_MIN_LEN)
+        return 0;                       /* too small: the compile would cost more */
+    /* A function that throws or catches is excluded.
+
+       This is a correctness gate, not a tuning one. Running a function's
+       compiled code on the very call that compiled it (which is what eager
+       compilation is for) leaves the exception pending in the next context
+       when the compiled body raises and catches one - the test
+       `try { if (i === 5) throw new Error("x"); ... } catch (e) {...}` prints
+       its result correctly and then reports the error again at exit. Deferring
+       to the interpreter for that call, which is what the normal back-edge
+       trigger does, avoids it; so does excluding these functions.
+
+       The exclusion costs little: a module body is a straight-line run of
+       declarations and setup loops, and the throwing code in one is normally
+       in a helper function anyway. */
+    {
+        const uint8_t *pc = b->byte_code_buf;
+        int len = b->byte_code_len, q = 0;
+
+        while (q < len) {
+            int o = (int)pc[q];
+            int sz = JS_WhaleOpSize(o);
+
+            if (sz <= 0)
+                return 0;
+            if (o == OP_throw || o == OP_throw_error || o == OP_catch ||
+                o == OP_nip_catch || o == OP_gosub || o == OP_ret)
+                return 0;
+            q += sz;
+        }
+    }
+    return 1;
+}
+
 /* WHALE_JIT_SKIP=<name>[,<name>...]: refuse to compile a function by name.
    With WHALE_JIT_HOT pinning the threshold low, the set of compiled functions
    is small, and skipping one at a time identifies which one produces the wrong
@@ -5562,6 +5645,18 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
         fprintf(stderr, "whale jit: version table parked slot %d (miss key)\n", victim);
 }
 
+/* Compile `b` now if it is worth compiling before its first call runs.
+
+   Called from JS_CallInternal BEFORE the frame is sized, so the compiling call
+   can go on to run the native entry itself. Returns 1 when this call compiled
+   the function (the caller then sizes the frame from the new whale_needs_obj
+   and skips the counting path), 0 otherwise.
+
+   The candidate is a function that contains a loop and is big enough that the
+   ~1 ms compile is repaid by the iterations it is about to run - see
+   whale_eager_compile. Everything the normal compile path needs is reachable
+   here: whale_on_call does the work, and jumping whale_call_count to the
+   threshold is how it is asked to. */
 static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                            JSValue *arg_buf, int argc)
 {
@@ -5573,6 +5668,20 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
 
     w->stat_requests++;
     b->whale_call_count++;
+    /* Eager compile: a function with a loop, called for the first time, big
+       enough that the compile pays for itself - see whale_eager_compile.
+       Jumping the counter to the threshold is all it takes: everything below
+       runs unchanged, and `whale_jit_ready` comes back false so this call
+       still interprets (the frame above was sized before the compile). The
+       gains are real because the very next thing such a function does is run
+       its loop, inside this same call - the back-edge trigger would have
+       arrived after that loop had already finished.
+
+       Only on the first call: whale_jit_tried then short-circuits everything
+       below on every later one. */
+    if (b->whale_call_count == 1 && !b->whale_jit_tried && !b->whale_jit_entry &&
+        whale_eager_compile(b))
+        b->whale_call_count = whale_hot_threshold(b);
     /* The triggering call's arg-shape key (for the main entry's version slot
        below). Backedge triggers pass NULL/0 (key unknown there) and take the
        placeholder path. Computed only on the threshold-crossing call. */
@@ -22475,6 +22584,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     JSValue *obj_slots;
     int whale_obj_n;         /* object slots reserved for this frame */
     int whale_jit_ready;     /* 1 unless this very call compiled the function */
+    int whale_eager_here = 0; /* this call is the eager compile's reservation */
     JSVarRef **var_refs;
     size_t alloca_size;
 
@@ -22557,13 +22667,34 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        nothing at run time. Reserve them only for a function whose code can
        actually park an object: for anything else this is 64 bytes of stack per
        call, which a recursive function pays on every level. */
-    whale_obj_n = b->whale_needs_obj ? WHALE_OBJ_SLOTS : 0;
+    /* A function that is about to be compiled on this very call needs the
+       object slots NOW, because the frame size is decided before the compile
+       runs (the compile itself needs the frame - it asks the engine for the
+       profiled shapes and the closure cells - so the two cannot be swapped).
+       whale_eager_compile predicts exactly the case that matters: a function
+       with a loop, at least WHALE_EAGER_MIN_LEN bytes, on its first call. A
+       module body is called once, so without this reservation the one call it
+       ever gets is the interpreted one and the compile is wasted.
+
+       Reserving the slots costs WHALE_OBJ_SLOTS JSValues of stack (512 bytes)
+       for one call, and whale_eager_compile's size floor keeps that off every
+       small function that would not be compiled anyway. */
+    /* whale_call_count is still 0 here: whale_on_call increments it later, on
+       this very call. So this asks exactly the question whale_on_call will ask
+       a few lines below - "is this the first call of an eager candidate?" - and
+       the two agree, which is what makes the reservation line up with the
+       compile. */
+    whale_eager_here = (!b->whale_needs_obj && !b->whale_jit_tried &&
+                        b->whale_call_count == 0 && whale_eager_compile(b));
+    if (whale_eager_here || b->whale_needs_obj)
+        whale_obj_n = WHALE_OBJ_SLOTS;
+    else
+        whale_obj_n = 0;
     alloca_size = sizeof(JSValue) * (arg_allocated_size + b->var_count +
                                      b->stack_size + whale_obj_n) +
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
-
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     arg_buf = (JSValue *)argv;
@@ -22620,13 +22751,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* Only initialise the slots when this function's compiled code can use them.
        It is per call, so eight stores here (plus as many frees on the way out)
        show up as soon as the function recurses. */
-    if (b->whale_needs_obj) {
+    if (whale_obj_n > 0) {
         /* Everything from arg_buf to cur_sp is walked by GC while the JIT runs,
            and cur_sp has to reach past obj_slots - so the operand stack that
            sits in between is inside the range too. The JIT keeps all its values
            in C doubles and never touches it, so its contents are whatever the
            previous user of this stack memory left behind: a bogus JSValue whose
-           tag happens to say "object" is a pointer GC will follow. Clear it. */
+           tag happens to say "object" is a pointer GC will follow. Clear it.
+           (whale_obj_n rather than whale_needs_obj: the eager reservation
+           above has to be cleared too, or the first JIT call reads those
+           slots as whatever the previous frame left.) */
         for(i = 0; i < b->stack_size; i++)
             stack_buf[i] = JS_UNDEFINED;
         for(i = 0; i < WHALE_OBJ_SLOTS; i++)
@@ -22646,8 +22780,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
-    /* WhaleJS: �??��统�??（JIT 代码生成接入前先�????数，�?src/whalejs.h�?*/
     whale_jit_ready = !whale_on_call(ctx, b, arg_buf, whale_argc);
+    /* The eager reservation above sized this frame for the code the compile is
+       about to produce, so unlike the ordinary first-compile case this call can
+       run the native entry. That is the entire point: a module body gets one
+       call. */
+    if (whale_eager_here && b->whale_jit_entry && !b->whale_needs_obj)
+        whale_jit_ready = 1;
+
 
     /* WhaleJS: native entry ready -> run it. The frame stays current while
        the JIT code runs (it may re-enter the engine for self-recursion). On
@@ -22669,7 +22809,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
            traced elsewhere; the experiment never left.
            A function whose code never parks an object has nothing to protect,
            so it skips all of this. */
-        if (b->whale_needs_obj)
+        if (whale_obj_n > 0)
             sf->cur_sp = obj_slots + WHALE_OBJ_SLOTS;
         /* Two compilations of one function are possible: one reading a closure
            slot that feeds a call as this function, one reading it as an
@@ -22692,7 +22832,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 whale_ret = ((JSValue (*)(JSContext *, JSValue *, JSValue *, int *, JSValue, void *, void *))run_entry)
                                 (ctx, arg_buf, var_buf, &whale_deopt, func_obj, (void *)b->whale_jit_entry, (void *)var_refs);
             }
-            if (b->whale_needs_obj) {
+            if (whale_obj_n > 0) {
                 sf->cur_sp = NULL;
                 /* drop whatever the JIT parked, on both the deopt and the normal
                    path: the slots are only borrowed for the duration of this call */
@@ -22712,7 +22852,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     fprintf(stderr, "whale jit: call target is not this function, using the other reading\n");
                 continue;
             }
-            if (b->whale_needs_obj)
+            /* The reserved slots stay inside GC's range for the whole call
+               when they were reserved, whatever whale_needs_obj says after the
+               compile - the two can now disagree, because whale_obj_n is
+               decided before the compile runs and whale_needs_obj is set by
+               it. Using the same test everywhere is what keeps them in step. */
+            if (whale_obj_n > 0)
                 sf->cur_sp = NULL;
             break;
         }

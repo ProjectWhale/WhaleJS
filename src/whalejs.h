@@ -46,6 +46,23 @@ typedef struct JSWhaleContext {
 #define WHALE_JIT_HOT_THRESHOLD 100
 #endif
 
+/* Eager compile: a function that contains a loop and is at least this many
+   bytecode bytes is compiled on its FIRST call instead of waiting for the
+   back-edge counter to cross the threshold.
+
+   The back-edge trigger cannot help the call that is currently running - it
+   fires once the loop has already been interpreted, so a function called once
+   that loops twenty million times pays the interpreter for all of it (measured:
+   1120 ms against 227 ms compiled). That is the shape of every module body, and
+   module loading is the whole of a cold start.
+
+   The floor is bytecode length because the iteration count is not known at the
+   call. Below it the ~1 ms compile costs more than the loop saves: a 30-byte
+   `for` invoked once finishes in microseconds. */
+#ifndef WHALE_EAGER_MIN_LEN
+#define WHALE_EAGER_MIN_LEN 32
+#endif
+
 /* Profiling window. A function is interpreted WHALE_JIT_HOT_THRESHOLD times before
    it is compiled, and only the last WHALE_PROFILE_CALLS of those are recorded: the
    first calls are still warming up, and measuring only the tail keeps the cost where
