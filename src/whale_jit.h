@@ -239,6 +239,31 @@ int JS_WhaleTypeofKind(JSContext *ctx, int kind, int out_slot);
    is not a compile-time fact - every other kind the generator holds has a
    known typeof, so those fold without a call. */
 int JS_WhaleTypeofValue(JSContext *ctx, int val_slot, int out_slot);
+/* The prologue initialisations the parser emits as OP_special_object:
+   `this.active_func`, the home object, `arguments`, the var object. Parks the
+   answer in `out_slot`. 0 = this variant needs a JS_CallInternal local the JIT
+   frame does not carry (new.target), so the caller refuses at compile time
+   rather than deopting on every call. */
+int JS_WhaleSpecialObject(JSContext *ctx, int arg, int out_slot);
+/* The OP_special_object argument for `new.target`. It lives in quickjs.c's own
+   enum, and the generator has to name it to know which variant to refuse at
+   compile time rather than deopt on - so the engine hands over the number
+   instead of a second copy of the enum drifting out of step. */
+int JS_WhaleSpecialObjectNewTarget(void);
+/* `this`, with the interpreter's sloppy/strict rules, parked in `out_slot`.
+   The receiver is neither an argument nor a local: the parser emits push_this
+   in the prologue precisely to create the local, so it has to come from the
+   frame. */
+int JS_WhalePushThis(JSContext *ctx, int out_slot);
+/* Write parameter `idx` to the frame's argument slot, for a function that also
+   builds an `arguments` object (which aliases arg_buf). A numeric value and a
+   parked one, because either can be stored. */
+int JS_WhaleArgSetNum(JSContext *ctx, int idx, double v);
+int JS_WhaleArgSetVal(JSContext *ctx, int idx, int val_slot);
+/* Is the value parked in `slot` nil? mode 0 = null or undefined, 1 = undefined,
+   2 = null. The generator's operand types fold this away; only an opaque
+   parked value has to be asked. */
+int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode);
 /* Park whatever closure slot idx holds in object slot `slot`, whatever kind of
    value it is. Used when the slot feeds a call: the value is either this
    function (self-recursion) or an enclosing closure's function. */
@@ -278,6 +303,11 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push);
 int JS_WhaleStepOutIsNum(JSContext *ctx, int i);
 double JS_WhaleStepOutNum(JSContext *ctx, int i);
 int JS_WhaleStepOutSlot(JSContext *ctx, int i, int slot);
+/* Result i as a boolean: whether it is one, and its 0/1 value. A stepped
+   instruction whose result is a boolean (is_null and friends) does not need an
+   object slot for it. */
+int JS_WhaleStepOutIsBool(JSContext *ctx, int i);
+int JS_WhaleStepOutBool(JSContext *ctx, int i);
 /* release the first n operand slots - they are only this instruction's stage */
 void JS_WhaleStepClear(JSContext *ctx, int n);
 

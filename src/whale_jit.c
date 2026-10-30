@@ -4884,6 +4884,12 @@ static int whale_gen_has_wa;
    fell back to the per-instruction step path. One counter, reset per compile. */
 int whale_objs;
 int whale_fields;
+/* Does this function build an `arguments` object? The parser emits
+   OP_special_object with ARGUMENTS / MAPPED_ARGUMENTS for that, and the object
+   aliases the frame's arg_buf - so a write to a parameter has to reach arg_buf,
+   not just the compiled local. Without one, nothing can observe the frame slot
+   and the store is a plain assignment to A<idx>. */
+static int whale_uses_arguments;
 /* The struct layout an inlined callee's object literal is built with: the
    caller sets it before whale_inline_body and clears it after. The fresh
    window lives here too, because the inlined body's define_field/put_field
@@ -6329,6 +6335,39 @@ static int whale_prof_site_ok(unsigned off)
  * as an opaque value. The point of the fallback is to keep the function
  * compiling; a surprising type still belongs to the interpreter.
  * ========================================================================= */
+/* What does the step path get back from this instruction?
+
+   0 = a number - the only thing the early version could carry. Anything else was
+       a run-time deopt, and a deopt retires the entry for good, so an opcode
+       whose result is a string or an object could never be handed over at all;
+   1 = a boolean, which the generator turns into 0/1 in the int domain - what a
+       branch wants anyway, so it costs neither a slot nor a conversion;
+   2 = an arbitrary JSValue, parked in an object slot and carried as WHALE_T_VAL.
+
+   The class has to be decided at *compile* time, from the opcode alone: the
+   generator writes a fixed type into cur[] and a later consumer relies on it.
+   That is safe because every opcode in class 2 produces a non-number on every
+   path - there is no run that returns a number instead. */
+static int whale_step_out_kind(int op)
+{
+    switch (op) {
+    case OP_push_this:
+    case OP_special_object:
+    case OP_undefined:
+    case OP_push_atom_value:
+    case OP_push_empty_string:
+        return 2;
+    case OP_is_undefined:
+    case OP_is_null:
+    case OP_is_undefined_or_null:
+    case OP_typeof_is_function:
+    case OP_typeof_is_undefined:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int whale_step_is_control(int op)
 {
     switch (op) {
@@ -6459,8 +6498,44 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
     wt_id("JS_WhaleStepClear"); wt('('); wt_id("ctx"); wt(','); wt_int(n_pop); wt(')'); wt(';');
     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
     for (i = 0; i < n_push; i++) {
-        int k = sp - n_pop + i, nm;
+        int k = sp - n_pop + i, nm, kind = whale_step_out_kind(op);
 
+        if (kind == 2) {
+            /* Not a number: park it in an object slot and carry it as an opaque
+               value. Requesting the slot can only fail when the function has
+               none left, and then refusing at compile time is the honest
+               answer - a run-time deopt would retire the entry for good. */
+            int os;
+
+            if (whale_objs >= WHALE_CALL_BASE)
+                return 0;
+            os = whale_objs++;
+            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStepOutSlot"); wt('(');
+            wt_id("ctx"); wt(','); wt_int(i); wt(','); wt_int(os); wt(')'); wt(')');
+            wt('{');
+            wt_id("JS_WhaleStepClear"); wt('('); wt_id("ctx"); wt(','); wt_int(n_push); wt(')'); wt(';');
+            wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+            cur[var_count + k] = WHALE_VAL_T(os);
+            whale_vmat[k] = 1;
+            continue;
+        }
+        if (kind == 1) {
+            /* A boolean: 0/1 in the int domain, no slot and nothing to convert. */
+            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStepOutIsBool"); wt('(');
+            wt_id("ctx"); wt(','); wt_int(i); wt(')'); wt(')'); wt('{');
+            wt_id("JS_WhaleStepClear"); wt('('); wt_id("ctx"); wt(','); wt_int(n_push); wt(')'); wt(';');
+            wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+            nm = whale_vserial++;
+            wt_arr("v", nm); wt('='); wt('('); wk(JS_WK_DOUBLE); wt(')');
+            wt_id("JS_WhaleStepOutBool"); wt('('); wt_id("ctx");
+            wt(','); wt_int(i); wt(')'); wt(';');
+            whale_vname[k] = nm;
+            whale_vmat[k] = 1;
+            cur[var_count + k] = WHALE_T_BOOL;
+            continue;
+        }
         wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStepOutIsNum"); wt('(');
         wt_id("ctx"); wt(','); wt_int(i); wt(')'); wt(')'); wt('{');
         wt_id("JS_WhaleStepClear"); wt('('); wt_id("ctx"); wt(','); wt_int(n_push); wt(')'); wt(';');
@@ -6715,6 +6790,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        (fold_begin runs further down) would wipe what it found. */
     memset(whale_loc_fn, 0xff, sizeof(whale_loc_fn));
     memset(whale_slot_fn, 0xff, sizeof(whale_slot_fn));
+    whale_uses_arguments = 0;
     int pos, i, sp, ret = 0, tail_mark;
     uint8_t *targets = NULL, *seen = NULL, *snap = NULL, *cur = NULL, *args_used = NULL;
     uint8_t *args_obj = NULL;   /* per argument: read as the object of a field access */
@@ -7108,6 +7184,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_feeds_numeric(pc, len, pos, sz))
                     args_num[a] = 1;
             }
+        } else if (op == OP_put_arg || op == OP_set_arg ||
+                   (op >= OP_put_arg0 && op <= OP_set_arg3)) {
+            /* A parameter assignment - `a = ...`, or the default-value
+               initialisation the parser emits. The value lands in A<idx>, so
+               the argument has to count as used: otherwise the prologue would
+               not declare its local and the store would name a variable that
+               does not exist.
+
+               These were 429 of the 539 refusals in the Vite census - by far
+               the largest single gap after special_object, and one no deeper
+               work in the generator could reach, because the whole function
+               was thrown away at the first store to a parameter. */
+            int ai = (op == OP_put_arg || op == OP_set_arg)
+                         ? (int)whale_get_u16(pc + pos + 1)
+                         : (int)((op - OP_put_arg0) & 3);
+
+            if (ai >= 0 && ai < arg_count)
+                args_used[ai] = 1;
+        } else if (op == OP_special_object) {
+            /* `arguments` aliases the frame's argument slots - see
+               whale_uses_arguments. */
+            int sarg = (int)pc[pos + 1];
+
+            if (sarg == 0 || sarg == 1)   /* ARGUMENTS, MAPPED_ARGUMENTS */
+                whale_uses_arguments = 1;
         } else if (op == OP_fclosure || op == OP_fclosure8) {
             /* 'fclosure8 M' carries its pool index; the 5-byte 'fclosure'
                form follows a 'push_const M'. Either way this is a function
@@ -7412,7 +7513,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                put_var_ref become tag-checked loads and stores through the
                cell pointer, zero helper calls per access. */
             var_ref_rw[op - OP_get_var_ref0] = 1;
-        } else if (op == OP_get_var_ref) {
+        } else if (op == OP_get_var_ref || op == OP_get_var_ref_check) {
+            /* OP_get_var_ref_check is the same read with a TDZ test in front.
+               Missing it here is not a missed optimisation: the generator emits
+               the tag-checked load through `_p<idx>`, the prologue only fetches
+               a cell for the slots this scan marked, and so the load read an
+               uninitialised pointer. It never showed up before because the
+               opcode had no arm and every function containing it bailed at
+               compile time - the arm is what made an existing hole reachable. */
             int a = (int)whale_get_u16(pc + pos + 1);
 
             if (a >= 0 && a < WHALE_VR_MAX && whale_var_ref_feeds_call(pc, len, pos, sz)) {
@@ -7425,8 +7533,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             }
             if (a >= 0 && a < WHALE_VR_MAX)
                 var_ref_rw[a] = 1;
-        } else if (op == OP_put_var_ref || (op >= OP_put_var_ref0 && op <= OP_put_var_ref3)) {
-            int w = (op == OP_put_var_ref) ? (int)whale_get_u16(pc + pos + 1) : op - OP_put_var_ref0;
+        } else if (op == OP_put_var_ref || (op >= OP_put_var_ref0 && op <= OP_put_var_ref3) ||
+                   op == OP_put_var_ref_check || op == OP_put_var_ref_check_init) {
+            int w = (op == OP_put_var_ref || op == OP_put_var_ref_check ||
+                     op == OP_put_var_ref_check_init)
+                        ? (int)whale_get_u16(pc + pos + 1)
+                        : op - OP_put_var_ref0;
 
             if (w >= 0 && w < WHALE_VR_MAX)
                 var_ref_rw[w] = 1;
@@ -7845,6 +7957,20 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleTypeofValue"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("val_slot"); wt(',');
         wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleSpecialObject"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("sarg"); wt(',');
+        wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArgSetNum"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("idx"); wt(',');
+        wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArgSetVal"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("idx"); wt(',');
+        wk(JS_WK_INT); wt_id("val_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhalePushThis"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjSlotIsNil"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_INT); wt_id("mode"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefGetObj"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
         wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
@@ -7968,6 +8094,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleStepOutSlot"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("i"); wt(',');
         wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleStepOutIsBool"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("i"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleStepOutBool"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("i"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_VOID); wt_id("JS_WhaleStepClear"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("n"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjNew"); wt('(');
@@ -9349,18 +9479,42 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 { WHALE_STEP_INSTEAD_OF_BAILING(); }
             break;
 
-        /* Is the value undefined or null? Every value the JIT can hold is a
-           number, a boolean, this function or an object - never undefined and
-           never null - so the answer is always false. Nothing can reach here
-           holding one: OP_undefined has no case and get_var_undef deopts when
-           the global is missing. */
-        case OP_is_undefined_or_null:
-            {
-                int fm = fold_mark();
+        /* Is the value null / undefined?
 
-                wt_int(0);
-                fold_set(sp - 1, fm, 1);
-                cur[var_count + sp - 1] = WHALE_T_BOOL;
+           This used to be a constant 0, on the theory that nothing the
+           generator can hold is ever nil - the operand types at the time were
+           numbers, booleans, functions and objects. That stopped being true when
+           null, undefined and the catch-slot undefined started travelling as
+           parked values (WHALE_T_VAL), and folding those to "never nil" answers
+           wrongly. A parked value is asked at run time; every other type still
+           folds, because for those the answer really is a compile-time fact. */
+        case OP_is_undefined_or_null:
+        case OP_is_undefined:
+        case OP_is_null:
+            {
+                int tb = cur[var_count + sp - 1];
+                int mode = (op == OP_is_undefined) ? 1
+                         : (op == OP_is_null) ? 2 : 0;
+                int fm;
+
+                if (WHALE_IS_VAL(tb)) {
+                    fm = fold_mark();
+                    wt_id("JS_WhaleObjSlotIsNil"); wt('('); wt_id("ctx"); wt(',');
+                    wt_int(WHALE_VAL_SLOT(tb)); wt(','); wt_int(mode); wt(')');
+                    fold_set(sp - 1, fm, 0);   /* a memory read */
+                    cur[var_count + sp - 1] = WHALE_T_BOOL;
+                    break;
+                }
+                if (whale_type_is_num(tb) || tb == WHALE_T_BOOL ||
+                    tb == WHALE_T_SELF || tb == WHALE_T_FN ||
+                    WHALE_IS_VRFN(tb) || WHALE_IS_OBJLIKE(tb)) {
+                    fm = fold_mark();
+                    wt_int(0);
+                    fold_set(sp - 1, fm, 1);
+                    cur[var_count + sp - 1] = WHALE_T_BOOL;
+                    break;
+                }
+                { WHALE_STEP_INSTEAD_OF_BAILING(); }
             }
             break;
 
@@ -9937,6 +10091,83 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 whale_plain_slots |= 1u << os;
                 cur[var_count + sp] = WHALE_OBJ_T(os);
+                sp++;
+            }
+            break;
+
+        /* The function prologue. The parser emits these to initialise `this`,
+           `this.active_func`, the home object, `arguments` and the var object,
+           and they come first in the bytecode - so a function whose prologue
+           has one lost its JIT before running a single instruction. They were
+           432 of the 548 refusals in the Vite census, 429 of them at position
+           0, and no amount of work deeper in the generator could reach them.
+
+           The engine helper answers every variant from the frame except
+           new.target, which JS_CallInternal keeps in its own locals; that one
+           refuses here, at compile time, rather than deopting on every call. */
+        case OP_push_this:
+            {
+                int os;
+
+                if (whale_objs >= WHALE_CALL_BASE)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                os = whale_objs++;
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhalePushThis");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(os); wt(')'); wt(')');
+                    wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                cur[var_count + sp] = WHALE_VAL_T(os);
+                sp++;
+            }
+            break;
+
+        case OP_special_object:
+            {
+                int sarg = (int)pc[pos + 1];
+                int os;
+
+                if (sarg == JS_WhaleSpecialObjectNewTarget())
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                if (whale_objs >= WHALE_CALL_BASE)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                os = whale_objs++;
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleSpecialObject");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(sarg); wt(',');
+                    wt_int(os); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                cur[var_count + sp] = WHALE_VAL_T(os);
+                sp++;
+            }
+            break;
+
+        /* undefined: a parked value like null below. It had no case at all,
+           which cost 18 refusals in the same census. */
+        case OP_undefined:
+            {
+                int os;
+
+                if (whale_objs >= WHALE_CALL_BASE)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                os = whale_objs++;
+                {
+                    int fm = fold_mark();
+
+                    wt_id("JS_WhaleObjSlotUndef"); wt('('); wt_id("ctx"); wt(',');
+                    wt_int(os); wt(')'); wt(';');
+                    fold_commit(fm);
+                }
+                cur[var_count + sp] = WHALE_VAL_T(os);
                 sp++;
             }
             break;
@@ -12004,6 +12235,70 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             }
             break;
 
+        /* A parameter assignment. The parameter is a compiled local, A<idx>,
+           so a numeric store is one assignment; a non-numeric value is refused
+           here rather than at run time.
+
+           When the body also builds an `arguments` object the store has to
+           reach the frame slot as well - that object aliases arg_buf - and
+           that is a helper call, because writing a JSValue is refcounting, not
+           an assignment. It happens once per store site, not per iteration of
+           anything, so the call is affordable where refusing the function was
+           not. */
+        case OP_put_arg0: case OP_put_arg1: case OP_put_arg2: case OP_put_arg3:
+        case OP_set_arg0: case OP_set_arg1: case OP_set_arg2: case OP_set_arg3:
+        case OP_put_arg: case OP_set_arg:
+            {
+                int is_set = (op == OP_set_arg ||
+                              (op >= OP_set_arg0 && op <= OP_set_arg3));
+                int ai = (op == OP_put_arg || op == OP_set_arg)
+                             ? (int)whale_get_u16(pc + pos + 1)
+                             : (int)((op - OP_put_arg0) & 3);
+                int fm;
+
+                if (ai < 0 || ai >= arg_count || sp < 1)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                /* Only a number: A<idx> is a C double, so a parked value has
+                   nowhere to go and a later read of the parameter would see the
+                   old value. */
+                if (!whale_type_is_num(cur[var_count + sp - 1]))
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                fm = fold_mark();
+                /* A body that builds an `arguments` object can read the frame's
+                   argument slot, so the store has to land there too - a
+                   refcounted write, hence the helper. It is one call per store
+                   *site*, not per iteration, and it keeps the compiled result
+                   identical to the interpreter's. Without an `arguments` object
+                   nothing can observe the slot and the local alone is correct. */
+                if (whale_uses_arguments) {
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArgSetNum");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(ai); wt(',');
+                    fold_inline(sp - 1); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                }
+                wt_slot("A", ai); wt('='); fold_inline(sp - 1); wt(';');
+                if (is_set) {
+                    /* set_arg leaves the value on the stack as well, so it gets a
+                       name of its own: a later read must see the value that was
+                       stored, not a re-evaluation of the expression. It goes in
+                       the same mark/commit range as the store itself - emitting
+                       it after fold_commit left the assignment in the sink, and
+                       the slot then read a variable that had never been written
+                       (`function s1(x) { x = x + 1; return x; }` returned 1e-311
+                       garbage instead of 6). */
+                    int nm = whale_vserial++;
+
+                    wt_arr("v", nm); wt('='); wt_slot("A", ai); wt(';');
+                    whale_vname[sp - 1] = nm;
+                    whale_vmat[sp - 1] = 1;
+                } else {
+                    sp--;
+                }
+                fold_commit(fm);
+            }
+            break;
+
         /* writing an enclosing closure's variable */
         case OP_put_var_ref0: case OP_put_var_ref1: case OP_put_var_ref2: case OP_put_var_ref3:
         case OP_put_var_ref:
@@ -14024,6 +14319,12 @@ static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleVarRefGetNum),
     WHALE_HOST_SYM(JS_WhaleVarRefCheck),
     WHALE_HOST_SYM(JS_WhaleTypeofKind),
+    WHALE_HOST_SYM(JS_WhaleSpecialObject),
+    WHALE_HOST_SYM(JS_WhaleSpecialObjectNewTarget),
+    WHALE_HOST_SYM(JS_WhalePushThis),
+    WHALE_HOST_SYM(JS_WhaleArgSetNum),
+    WHALE_HOST_SYM(JS_WhaleArgSetVal),
+    WHALE_HOST_SYM(JS_WhaleObjSlotIsNil),
     WHALE_HOST_SYM(JS_WhaleTypeofValue),
     WHALE_HOST_SYM(JS_WhaleVarRefSetNum),
     WHALE_HOST_SYM(JS_WhaleVarRefGetObj),
@@ -14108,6 +14409,8 @@ WHALE_HOST_SYM(JS_WhaleCallMethodValue),
     WHALE_HOST_SYM(JS_WhaleStepOutIsNum),
     WHALE_HOST_SYM(JS_WhaleStepOutNum),
     WHALE_HOST_SYM(JS_WhaleStepOutSlot),
+    WHALE_HOST_SYM(JS_WhaleStepOutIsBool),
+    WHALE_HOST_SYM(JS_WhaleStepOutBool),
     WHALE_HOST_SYM(JS_WhaleStepClear),
     /* libc/libm the generated code may call. Registered as host symbols so the
        JIT needs no TCC runtime archive and no CRT .def files at all: the only

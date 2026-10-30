@@ -467,6 +467,27 @@ typedef struct JSStackFrame {
                         instruction after the call */
     uint16_t var_ref_count; /* number of var refs */
     uint16_t arg_count;
+    /* WhaleJS: values JS_CallInternal keeps in its own locals, copied into the
+       frame so a compiled body can reach them. The generated code is called with
+       the frame current (rt->current_stack_frame) and gets no other handle on
+       it, and the opcodes that need these - OP_push_this and the `arguments`
+       variants of OP_special_object - have no other way to see them:
+
+         whale_this  the receiver, which the parser stores into a local with
+                     push_this right at the prologue;
+         whale_argc  the REAL argument count. sf->arg_count is not it: when the
+                     call copies its arguments (or passes fewer than declared) it
+                     is overwritten with b->arg_count, so `arguments.length`
+                     would be wrong;
+         whale_argv  the caller's array, which is not sf->arg_buf either - with
+                     the copy flag arg_buf points at a local copy of only
+                     arg_count entries.
+
+       Only frames that can run compiled code set them, and only compiled code
+       reads them. */
+    JSValue whale_this;
+    JSValue *whale_argv;
+    int whale_argc;
     bool is_strict_mode;
     bool is_constructor; /* true if invoked as a constructor (new) */
     /* only used in generators. Current stack pointer value. NULL if
@@ -4236,6 +4257,9 @@ static int whale_fast_call(JSContext *ctx, JSValue func, int argc,
     sf->is_constructor = 0;
     sf->arg_count = argc;
     sf->cur_func = func;
+    sf->whale_this = JS_UNDEFINED;  /* whale_fast_call is only the plain-call entry */
+    sf->whale_argv = args;
+    sf->whale_argc = argc;
     sf->arg_buf = args;            /* borrowed; the caller's slots keep them alive */
     local_buf = alloca(alloca_size);
     var_buf = local_buf;
@@ -22552,6 +22576,184 @@ typedef enum {
     OP_SPECIAL_OBJECT_NULL_PROTO,
 } OPSpecialObjectEnum;
 
+/* WhaleJS: the prologue initialisations the parser emits as OP_special_object -
+   `this.active_func`, `arguments`, the home object, the var object. The
+   interpreter answers these from locals of JS_CallInternal (argc, argv,
+   new_target) that the JIT entry is never handed; the frame it does have,
+   however, carries the function object, the argument buffer and the home
+   object, so every variant but new.target can be answered here.
+
+   This is the single largest reason a real module's functions never compiled:
+   measured on a Vite project, 432 of 548 refusals were this opcode, 429 of them
+   at position 0 - any function whose prologue touches `this` lost its JIT
+   before it ran a single instruction. */
+/* The value part of OP_special_object, shared by the generator's helper and
+   the single-instruction step path. JS_EXCEPTION on a variant the JIT frames
+   cannot answer (new.target). */
+static JSValue whale_special_object_value(JSContext *ctx, int arg)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSFunctionBytecode *b;
+    JSObject *fp;
+    JSValue v;
+
+    if (!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+        return JS_EXCEPTION;
+    fp = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (fp->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return JS_EXCEPTION;
+    b = fp->u.func.function_bytecode;
+
+    switch (arg) {
+    case OP_SPECIAL_OBJECT_ARGUMENTS:
+        /* sf->whale_argc/whale_argv, not arg_count/arg_buf: `arguments` holds
+           what the caller passed, and arg_buf may be a local copy of only
+           arg_count entries. */
+        v = js_build_arguments(ctx, sf->whale_argc, sf->whale_argv);
+        break;
+    case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
+        v = js_build_mapped_arguments(ctx, sf->whale_argc, sf->whale_argv, sf,
+                                      min_int(sf->whale_argc, b->arg_count));
+        break;
+    case OP_SPECIAL_OBJECT_THIS_FUNC:
+        v = js_dup(sf->cur_func);
+        break;
+    case OP_SPECIAL_OBJECT_HOME_OBJECT:
+        if (!fp->u.func.home_object)
+            v = JS_UNDEFINED;
+        else
+            v = js_dup(JS_MKPTR(JS_TAG_OBJECT, fp->u.func.home_object));
+        break;
+    case OP_SPECIAL_OBJECT_VAR_OBJECT:
+        v = JS_NewObjectProto(ctx, JS_NULL);
+        break;
+    case OP_SPECIAL_OBJECT_IMPORT_META:
+        v = js_import_meta(ctx);
+        break;
+    case OP_SPECIAL_OBJECT_NULL_PROTO:
+        v = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
+        break;
+    default:
+        /* OP_SPECIAL_OBJECT_NEW_TARGET: new.target lives in JS_CallInternal's
+           locals and nowhere in the frame, so there is nothing to answer with.
+           Refusing here leaves the function on the interpreter, which is the
+           old behaviour - and new.target is a rare shape, unlike the rest. */
+        return JS_EXCEPTION;
+    }
+    return v;
+}
+
+int JS_WhaleSpecialObjectNewTarget(void)
+{
+    return OP_SPECIAL_OBJECT_NEW_TARGET;
+}
+
+int JS_WhaleSpecialObject(JSContext *ctx, int arg, int out_slot)
+{
+    JSValue v;
+
+    if (out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    v = whale_special_object_value(ctx, arg);
+    if (JS_IsException(v))
+        return 0;
+    JS_WhaleObjSlot(ctx, out_slot, v);   /* takes over the reference */
+    return 1;
+}
+
+/* `this`, with the interpreter's sloppy-mode rules: a primitive receiver is
+   boxed, null/undefined becomes the global object, strict mode keeps the value
+   as it is. The receiver is not an argument and not a local of the JIT entry,
+   so it is read from the frame (sf->whale_this, set by JS_CallInternal).
+
+   The parser emits OP_push_this once, in the prologue, immediately before
+   storing the result into its `this` local - so this runs once per call and
+   the cost of a helper is irrelevant next to keeping the whole method
+   compiled. */
+int JS_WhalePushThis(JSContext *ctx, int out_slot)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *fp;
+    JSValue v;
+
+    if (out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    if (!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+        return 0;
+    fp = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (fp->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return 0;
+    if (!sf->is_strict_mode) {
+        uint32_t tag = JS_VALUE_GET_TAG(sf->whale_this);
+
+        if (tag == JS_TAG_OBJECT) {
+            v = js_dup(sf->whale_this);
+        } else if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
+            v = js_dup(ctx->global_obj);
+        } else {
+            v = JS_ToObject(ctx, sf->whale_this);
+            if (JS_IsException(v))
+                return 0;
+        }
+    } else {
+        v = js_dup(sf->whale_this);
+    }
+    JS_WhaleObjSlot(ctx, out_slot, v);   /* takes over the reference */
+    return 1;
+}
+
+/* Write a parameter, for a function whose body also builds an `arguments`
+   object. The generated code keeps its parameters in C doubles (A<idx>), so the
+   frame's own argument slot is only written when something can observe it -
+   `arguments`, which aliases arg_buf. Writing it is a refcounted store rather
+   than an assignment, hence a helper.
+
+   Both versions use set_value(), exactly as the interpreter's OP_put_arg does,
+   so a mapped `arguments` object sees the change and the old value is released
+   the same way. */
+int JS_WhaleArgSetNum(JSContext *ctx, int idx, double v)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+
+    if (!sf || !sf->arg_buf || idx < 0 || idx >= sf->arg_count)
+        return 0;
+    set_value(ctx, &sf->arg_buf[idx], whale_box_number(ctx, v));
+    return 1;
+}
+
+int JS_WhaleArgSetVal(JSContext *ctx, int idx, int val_slot)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue v;
+
+    if (!sf || !sf->arg_buf || idx < 0 || idx >= sf->arg_count)
+        return 0;
+    if (val_slot < 0 || val_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    /* the stack keeps its reference; the slot is only borrowed */
+    v = js_dup(whale_frame_obj_slots(ctx)[val_slot]);
+    set_value(ctx, &sf->arg_buf[idx], v);
+    return 1;
+}
+
+/* Is the value parked in `slot` null / undefined? mode 0 = either, 1 =
+   undefined, 2 = null. Used by is_undefined / is_null / is_undefined_or_null
+   once those can see a parked value instead of assuming every value the JIT
+   holds is a number, a boolean or an object. */
+int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode)
+{
+    uint32_t tag;
+
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    tag = JS_VALUE_GET_TAG(whale_frame_obj_slots(ctx)[slot]);
+    if (mode == 1)
+        return tag == JS_TAG_UNDEFINED;
+    if (mode == 2)
+        return tag == JS_TAG_NULL;
+    return tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL;
+}
+
 #define FUNC_RET_AWAIT      0
 #define FUNC_RET_YIELD      1
 #define FUNC_RET_YIELD_STAR 2
@@ -22709,6 +22911,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     whale_argc = arg_allocated_size ? b->arg_count : argc;
     sf->arg_count = argc;
     sf->cur_func = unsafe_unconst(func_obj);
+    /* borrowed for the duration of the call - the caller holds the reference.
+       A JIT body reads these through JS_WhalePushThis / JS_WhaleSpecialObject. */
+    sf->whale_this = this_obj;
+    sf->whale_argv = (JSValue *)argv;
+    sf->whale_argc = argc;
     var_refs = p->u.func.var_refs;
 
     /* Memoised call: the arguments are in hand and nothing has been allocated
@@ -25935,11 +26142,17 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     alloc_size = sizeof(JSValue) * max_int(local_count, 1) +
         sizeof(JSVarRef *) * b->var_ref_count;
     sf->arg_buf = js_malloc(ctx, alloc_size);
+    sf->whale_this = JS_UNDEFINED;  /* arg_buf is not allocated yet */
+    sf->whale_argv = NULL;
+    sf->whale_argc = 0;
     if (!sf->arg_buf)
         return -1;
     sf->cur_func = js_dup(func_obj);
     s->this_val = js_dup(this_obj);
     s->argc = argc;
+    sf->whale_this = s->this_val;
+    sf->whale_argv = sf->arg_buf;
+    sf->whale_argc = argc;
     sf->arg_count = arg_buf_len;
     sf->var_buf = sf->arg_buf + arg_buf_len;
     sf->cur_sp = sf->var_buf + b->var_count;
@@ -69923,7 +70136,12 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
 #define WHALE_STEP_COVERED(op)                          \
     ((op) == OP_push_empty_string ||                    \
      (op) == OP_push_atom_value ||                      \
+     (op) == OP_undefined ||                            \
      (op) == OP_push_this ||                            \
+     (op) == OP_special_object ||                       \
+     (op) == OP_is_undefined ||                         \
+     (op) == OP_is_null ||                              \
+     (op) == OP_is_undefined_or_null ||                 \
      (op) == OP_get_field ||                            \
      (op) == OP_get_length ||                           \
      (op) == OP_put_field ||                            \
@@ -70065,6 +70283,23 @@ int JS_WhaleStepOutSlot(JSContext *ctx, int i, int slot)
     return 1;
 }
 
+/* Is the value this step produced a boolean? The generator turns it into 0/1 in
+   the int domain, which is what a branch wants, so it does not have to park it
+   in an object slot. */
+int JS_WhaleStepOutIsBool(JSContext *ctx, int i)
+{
+    JSValue *cell = whale_step_cell(ctx, i, NULL);
+
+    return cell && JS_VALUE_GET_TAG(*cell) == JS_TAG_BOOL;
+}
+
+int JS_WhaleStepOutBool(JSContext *ctx, int i)
+{
+    JSValue *cell = whale_step_cell(ctx, i, NULL);
+
+    return cell ? JS_VALUE_GET_BOOL(*cell) : 0;
+}
+
 void JS_WhaleStepClear(JSContext *ctx, int n)
 {
     int i;
@@ -70126,6 +70361,35 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
     case OP_push_empty_string:
         stack[0] = js_empty_string(ctx->rt);
         break;
+    case OP_undefined:
+        stack[0] = JS_UNDEFINED;
+        break;
+    case OP_special_object:
+        {
+            JSValue v = whale_special_object_value(ctx, *pc);
+
+            if (JS_IsException(v))
+                return 0;
+            stack[0] = v;
+        }
+        break;
+    case OP_is_undefined:
+    case OP_is_null:
+    case OP_is_undefined_or_null:
+        {
+            uint32_t tag = JS_VALUE_GET_TAG(stack[0]);
+            int r;
+
+            if (op == OP_is_undefined)
+                r = (tag == JS_TAG_UNDEFINED);
+            else if (op == OP_is_null)
+                r = (tag == JS_TAG_NULL);
+            else
+                r = (tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL);
+            JS_FreeValue(ctx, stack[0]);
+            stack[0] = js_bool(r);
+        }
+        break;
     case OP_push_atom_value:
         stack[0] = JS_AtomToValue(ctx, get_u32(pc));
         break;
@@ -70142,7 +70406,10 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
            `this` is boxed, null/undefined becomes the global object. Strict
            mode keeps the value as it is. */
         {
-            JSValue thisobj = b->var_count > 0 ? sf->var_buf[0] : JS_UNDEFINED;
+            /* sf->whale_this, not var_buf[0]: OP_push_this runs in the prologue
+               to *produce* the value that is then stored into the `this` local,
+               so the local does not hold it yet - and it need not be local 0. */
+            JSValue thisobj = sf->whale_this;
             JSValue val;
 
             if (!b->is_strict_mode) {
