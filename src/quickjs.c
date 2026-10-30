@@ -20688,6 +20688,58 @@ int JS_WhaleBinopVal(JSContext *ctx, int op, int a_slot, int b_slot, int out_slo
     return 1;
 }
 
+/* A comparison whose operands are parked values, answered as 0/1 in the double
+   domain instead of as a JSValue.
+
+   OP_eq / OP_neq / OP_strict_eq / OP_strict_neq on a parked side were the
+   largest remaining refusal in the Vite census (426 of 741): they went through
+   JS_WhaleBinopVal, which allocates two operand copies and a result slot, and
+   the functions that hit them had run out of object slots. A comparison needs
+   no result slot at all - the answer is a boolean, which the generator holds as
+   0/1 - so this takes one scratch slot for the second operand, boxes it, and
+   returns the answer. It is the same six engine calls the interpreter's own
+   comparison arms use.
+
+   `out` is a double, not a slot: the caller stores it straight into its numeric
+   domain, so `if (a === b)` costs one call and no parking at all. */
+int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *out)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue v[4];
+    int rc;
+
+    if (!out)
+        return 0;
+    v[2] = js_dup(slots[a_slot]);
+    v[3] = js_dup(slots[b_slot]);
+    switch (op) {
+    case OP_lt: case OP_lte: case OP_gt: case OP_gte:
+        rc = js_relational_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    case OP_neq:
+        rc = js_eq_slow(ctx, v + 4, 1);
+        break;
+    case OP_eq:
+        rc = js_eq_slow(ctx, v + 4, 0);
+        break;
+    case OP_strict_neq:
+        rc = js_strict_eq_slow(ctx, v + 4, 1);
+        break;
+    case OP_strict_eq:
+        rc = js_strict_eq_slow(ctx, v + 4, 0);
+        break;
+    default:
+        JS_FreeValue(ctx, v[2]);
+        JS_FreeValue(ctx, v[3]);
+        return 0;
+    }
+    if (rc)
+        return 0;                       /* exception; the caller deopts */
+    *out = (double)JS_VALUE_GET_BOOL(v[2]);
+    JS_FreeValue(ctx, v[2]);
+    return 1;
+}
+
 /* Truthiness of whatever is parked in slot k, as a double 0/1.
 
    `if_false8` tests a JSValue, and a value that came out of a helper - the
@@ -70143,6 +70195,7 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
      (op) == OP_is_null ||                              \
      (op) == OP_is_undefined_or_null ||                 \
      (op) == OP_get_field ||                            \
+     (op) == OP_get_field2 ||                           \
      (op) == OP_get_length ||                           \
      (op) == OP_put_field ||                            \
      (op) == OP_get_array_el ||                         \
@@ -70442,6 +70495,21 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
                 return 0;
             JS_FreeValue(ctx, stack[0]);
             stack[0] = val;
+        }
+        break;
+    case OP_get_field2:
+        /* `o.x` where the receiver stays on the stack under the value - the
+           shape `o.x += v` and `o.m(...)` compile to. Two results: the receiver
+           (a dup of the input, still owned by the cell) and the value. */
+        {
+            JSAtom atom = get_u32(pc);
+            JSValue val;
+
+            sf->cur_pc = pc;
+            val = JS_GetPropertyInternal(ctx, stack[0], atom, stack[0], false);
+            if (JS_IsException(val))
+                return 0;
+            stack[1] = val;
         }
         break;
     case OP_get_length:

@@ -774,6 +774,40 @@ static int whale_feeds_numeric(const uint8_t *pc, int len, int pos, int sz)
     return 0;
 }
 
+/* Does this opcode produce a value the numeric path is sure of - a local, an
+   argument, a literal, or arithmetic on those? Used by the parameter-store arm:
+   a parameter assigned from anything else (a call result, a field read, an
+   object) cannot live in A<idx>, which is a C double, so it is parked instead.
+
+   It asks the *producer*, not the successor: `x = f()` stores whatever f
+   returned, and the instruction after the store says nothing about it. */
+static int whale_producer_numeric(int op)
+{
+    if (op >= OP_get_arg0 && op <= OP_get_arg3)
+        return 1;
+    if (op >= OP_get_loc0 && op <= OP_get_loc3)
+        return 1;
+    if (op == OP_get_loc8 || op == OP_get_loc)
+        return 1;
+    if (op == OP_get_arg)
+        return 1;
+    switch (op) {
+    case OP_push_i32: case OP_push_i16: case OP_push_0: case OP_push_1:
+    case OP_push_2: case OP_push_3: case OP_push_4: case OP_push_5:
+    case OP_push_6: case OP_push_7:
+    case OP_push_minus1: case OP_push_i8: case OP_push_const8:
+    case OP_add: case OP_sub: case OP_mul: case OP_div: case OP_mod:
+    case OP_add_loc: case OP_inc: case OP_dec: case OP_neg: case OP_plus:
+    case OP_lnot: case OP_not: case OP_and: case OP_or: case OP_xor:
+    case OP_shl: case OP_shr: case OP_sar:
+    case OP_post_inc: case OP_post_dec:
+    case OP_get_loc0_loc1:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Is the value this instruction pushes read as the *object* of a property
    access right after? `o.x` compiles to `get_arg0 o`, `get_field x`, so this is
    adjacency. Used to decide how an argument has to travel: a parameter that is
@@ -6356,6 +6390,7 @@ static int whale_step_out_kind(int op)
     case OP_undefined:
     case OP_push_atom_value:
     case OP_push_empty_string:
+    case OP_get_field2:
         return 2;
     case OP_is_undefined:
     case OP_is_null:
@@ -6392,6 +6427,7 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
                            int stack_size)
 {
     int n_pop = 0, n_push = 0, i, sp = *sp_io, fm;
+    int sink0 = JS_WhaleTokSinkLen();
     int dbg = whale_dbg_env("WHALE_STEP_DBG") != NULL;
 
     /* Bisect switch: WHALE_STEP_OFF=<opcode> refuses that one opcode, so a single
@@ -6403,21 +6439,21 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
         const char *off = getenv("WHALE_STEP_OFF");
 
         if (off && atoi(off) == op)
-            return 0;
+            goto whale_step_refuse;
     }
 #endif
 
     if (whale_step_is_control(op) || !JS_WhaleStepCovers(op)) {
         if (dbg)
             fprintf(stderr, "[emit] pos=%d op=%d REFUSE not-covered\n", pos, op);
-        return 0;
+        goto whale_step_refuse;
     }
     JS_WhaleOpArity(op, &n_pop, &n_push);
     if (n_pop < 0 || n_push < 0 || n_pop > sp || n_push > 8) {
         if (dbg)
             fprintf(stderr, "[emit] pos=%d op=%d REFUSE arity np=%d nu=%d sp=%d\n",
                     pos, op, n_pop, n_push, sp);
-        return 0;
+        goto whale_step_refuse;
     }
     for (i = 0; i < n_pop; i++) {
         int t = cur[var_count + sp - n_pop + i];
@@ -6437,13 +6473,13 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
             if (dbg)
                 fprintf(stderr, "[emit] pos=%d op=%d REFUSE object in value "
                         "position slot=%d t=%d\n", pos, op, sp - n_pop + i, t);
-            return 0;
+            goto whale_step_refuse;
         }
         if (!whale_type_is_num(t) && !WHALE_IS_SLOT(t)) {
             if (dbg)
                 fprintf(stderr, "[emit] pos=%d op=%d REFUSE type slot=%d t=%d\n",
                         pos, op, sp - n_pop + i, t);
-            return 0;
+            goto whale_step_refuse;
         }
     }
     /* room for the variables this names: one per operand that still needs a
@@ -6454,7 +6490,7 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
         if (dbg)
             fprintf(stderr, "[emit] pos=%d op=%d REFUSE vserial %d\n", pos, op,
                     whale_vserial);
-        return 0;
+        goto whale_step_refuse;
     }
 
     /* The numeric operands have to be in variables before the pushes are
@@ -6508,7 +6544,7 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
             int os;
 
             if (whale_objs >= WHALE_CALL_BASE)
-                return 0;
+                goto whale_step_refuse;
             os = whale_objs++;
             wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStepOutSlot"); wt('(');
             wt_id("ctx"); wt(','); wt_int(i); wt(','); wt_int(os); wt(')'); wt(')');
@@ -6555,8 +6591,15 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
     sp += n_push - n_pop;
     *sp_io = sp;
     return 1;
-}
 
+  whale_step_refuse:
+    /* Nothing this attempt emitted may survive: the caller may try another way
+       of lowering the same instruction, and a partial statement would then be
+       committed by whatever comes next (measured: `0` before an `if`, and a
+       label emitted twice - "duplicate label 'L28'"). */
+    JS_WhaleTokSinkTruncate(sink0);
+    return 0;
+}
 /* Was every field-access site in this function observed holding a single shape?
    If so, the objects those sites touch have a settled layout. A function with no
    sites at all answers no: nothing was observed, so nothing is settled. */
@@ -6801,6 +6844,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        `type` in the same function is stored *and* used in `v + 1`, so it has to
        be a double - that distinction is args_val vs args_num. */
     uint8_t *args_val = NULL;
+    /* This argument is assigned somewhere in the body, and the stored value is
+       not one the numeric path can name - so it has to be parked. */
+    uint8_t *args_written = NULL;
     uint8_t *args_num = NULL;   /* per argument: used in an arithmetic/compare op */
     int *arg_obj_slot = NULL;   /* per argument: the slot it travels in, or -1 */
     int *loc_slot = NULL;       /* per local: its own slot when it is reassigned */
@@ -7014,6 +7060,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     args_obj = calloc(1, arg_count > 0 ? arg_count : 1);
     args_arr = calloc(1, arg_count > 0 ? arg_count : 1);
     args_val = calloc(1, arg_count > 0 ? arg_count : 1);
+    args_written = calloc(1, arg_count > 0 ? arg_count : 1);
     args_num = calloc(1, arg_count > 0 ? arg_count : 1);
     arg_obj_slot = malloc(sizeof(int) * (arg_count > 0 ? arg_count : 1));
     loc_slot = malloc(sizeof(int) * (var_count > 0 ? var_count : 1));
@@ -7030,7 +7077,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     whale_loop_intreg = calloc(len + 1, sizeof(*whale_loop_intreg));
     whale_loop_reuse = calloc(len + 1, sizeof(*whale_loop_reuse));
     if (!targets || !seen || !snap || !cur || !args_used || !assign_cnt ||
-        !args_obj || !args_arr || !args_val || !args_num ||
+        !args_obj || !args_arr || !args_val || !args_written || !args_num ||
         !whale_lmem || !loop_back || !whale_loop_trip ||
         !whale_loop_trip_g || !whale_loop_trip_exit || !whale_loop_memset ||
         !whale_loop_countrec || !whale_loop_intreg || !whale_loop_reuse)
@@ -7200,8 +7247,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                          ? (int)whale_get_u16(pc + pos + 1)
                          : (int)((op - OP_put_arg0) & 3);
 
-            if (ai >= 0 && ai < arg_count)
+            if (ai >= 0 && ai < arg_count) {
                 args_used[ai] = 1;
+                /* A stored parameter must be able to hold what is stored, and
+                   `value = target[key]` / `d = f()` - the shapes that made this
+                   arm 429 refusals in the Vite census - store something the
+                   numeric path cannot name. The producer says which: a call, a
+                   field read or an object parks the parameter; arithmetic and
+                   literals leave it a double. */
+                if (!whale_producer_numeric(prev_op))
+                    args_written[ai] = 1;
+            }
         } else if (op == OP_special_object) {
             /* `arguments` aliases the frame's argument slots - see
                whale_uses_arguments. */
@@ -7671,10 +7727,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        opaque: it cannot be unboxed as a double, but the body never needs its
        double either. `props` in createElement is exactly that, and the old
        classification sent every call through the numeric entry guard - flag=1,
-       every time, so the factory never ran compiled code (vnode entries=1). */
-    for (i = 0; i < arg_count; i++)
-        if (args_num[i])
+       every time, so the factory never ran compiled code (vnode entries=1).
+
+       A *stored* parameter keeps the parked decision even when it is read as a
+       number too: the store is what has to be accommodated, and a numeric read
+       of a parked value still works (the value is unboxed where it is used).
+       `x = x + 1` keeps the double - its producer is arithmetic. */
+    for (i = 0; i < arg_count; i++) {
+        if (args_num[i] && !args_written[i])
             args_val[i] = 0;
+        if (args_written[i])
+            args_val[i] = 1;
+    }
 
     /* A function with both `return;` and `return <value>` - the
        `function (err) { if (err) return; work(); }` callback shape. The emit
@@ -7968,6 +8032,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_INT); wt_id("val_slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhalePushThis"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCmpValNum"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
+        wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
+        wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjSlotIsNil"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_INT); wt_id("mode"); wt(')'); wt(';');
@@ -10880,6 +10948,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     whale_objs--;
                     whale_fields--;
                 }
+                /* A receiver this generator cannot name (a boolean, a function
+                   it just produced, anything the numeric domain holds) is one
+                   instruction handed to the engine, not a reason to abandon the
+                   function. `get_field2` keeps the receiver and pushes the value,
+                   which the step path now covers. */
+                if (!WHALE_IS_SLOT(ta) && !WHALE_IS_STRUCT(ta) &&
+                    whale_step_emit(OP_get_field2, pos, &sp, cur, var_count,
+                                    stack_size))
+                    break;
                 /* The receiver stays on the stack under the value - that is what
                    `get_field2` is for - so a struct receiver keeps its slot type
                    and the field value is pushed above it. */
@@ -12258,9 +12335,36 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                 if (ai < 0 || ai >= arg_count || sp < 1)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
-                /* Only a number: A<idx> is a C double, so a parked value has
-                   nowhere to go and a later read of the parameter would see the
-                   old value. */
+                if (arg_obj_slot[ai] >= 0) {
+                    /* The parameter travels parked (an object, or anything the
+                       numeric path cannot carry), so the store goes into that
+                       slot: a number is boxed, a parked value is copied. */
+                    int tv = cur[var_count + sp - 1];
+                    int fm2 = fold_mark();
+
+                    if (whale_type_is_num(tv)) {
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjSlotNum");
+                        wt('('); wt_id("ctx"); wt(','); wt_int(arg_obj_slot[ai]); wt(',');
+                        fold_inline(sp - 1); wt(')'); wt(')'); wt('{');
+                        wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    } else if (WHALE_IS_SLOT(tv)) {
+                        if (WHALE_SLOT(tv) != arg_obj_slot[ai]) {
+                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjSlotCopy");
+                            wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(tv)); wt(',');
+                            wt_int(arg_obj_slot[ai]); wt(')'); wt(')'); wt('{');
+                            wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        }
+                    } else {
+                        WHALE_STEP_INSTEAD_OF_BAILING();
+                    }
+                    fold_commit(fm2);
+                    if (!is_set)
+                        sp--;
+                    break;
+                }
+                /* A<idx> is a C double, so only a number can be stored there. */
                 if (!whale_type_is_num(cur[var_count + sp - 1]))
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 fm = fold_mark();
@@ -13008,6 +13112,44 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             WHALE_VAL_SLOT(ta) == whale_last_atom_slot)
                             WHALE_EMIT_CONCAT_ATOM_INT(whale_last_atom, tb, sp - 2,
                                                        sp - 1, _okv);
+                        /* A comparison on a parked operand: the answer is a
+                           boolean, so it needs no result slot - one scratch slot
+                           for the side that is still a double, and the value
+                           comes back as 0/1. This is the opcode shape that
+                           accounted for 426 refusals in the Vite census, all of
+                           them `value === something` in a capacity probe, and
+                           the three slots JS_WhaleBinopVal wants were exactly
+                           what those functions had run out of. */
+                        if (!_okv && is_cmp && (WHALE_IS_VAL(ta) || WHALE_IS_VAL(tb)) &&
+                            whale_objs < WHALE_CALL_BASE) {
+                            int _sa = WHALE_IS_VAL(ta) ? WHALE_VAL_SLOT(ta) : whale_objs++;
+                            int _sb = WHALE_IS_VAL(tb) ? WHALE_VAL_SLOT(tb) : whale_objs++;
+                            int _nm = whale_vserial++;
+                            int _fm = fold_mark();
+
+                            if (!WHALE_IS_VAL(ta)) {
+                                wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");
+                                wt(','); wt_int(_sa); wt(','); fold_inline(sp - 2);
+                                wt(')'); wt(';');
+                            }
+                            if (!WHALE_IS_VAL(tb)) {
+                                wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");
+                                wt(','); wt_int(_sb); wt(','); fold_inline(sp - 1);
+                                wt(')'); wt(';');
+                            }
+                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleCmpValNum");
+                            wt('('); wt_id("ctx"); wt(','); wt_int(op); wt(',');
+                            wt_int(_sa); wt(','); wt_int(_sb); wt(',');
+                            wt('&'); wt_arr("v", _nm); wt(')'); wt(')');
+                            wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                            fold_commit(_fm);
+                            whale_vname[sp - 2] = _nm;
+                            whale_vmat[sp - 2] = 1;
+                            whale_vexpr[sp - 2].inv = 0;
+                            cur[var_count + sp - 2] = WHALE_T_BOOL;
+                            _okv = 1;
+                        }
                         if (!_okv)
                             WHALE_EMIT_BINOP_VAL(op, ta, tb, sp - 2, sp - 1, _okv);
                         if (!_okv)
@@ -14217,6 +14359,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         free(args_obj);
     if (args_arr)
         free(args_arr);
+    if (args_written)
+        free(args_written);
     if (arg_obj_slot)
         free(arg_obj_slot);
     if (loc_slot)
@@ -14325,6 +14469,7 @@ static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleArgSetNum),
     WHALE_HOST_SYM(JS_WhaleArgSetVal),
     WHALE_HOST_SYM(JS_WhaleObjSlotIsNil),
+    WHALE_HOST_SYM(JS_WhaleCmpValNum),
     WHALE_HOST_SYM(JS_WhaleTypeofValue),
     WHALE_HOST_SYM(JS_WhaleVarRefSetNum),
     WHALE_HOST_SYM(JS_WhaleVarRefGetObj),

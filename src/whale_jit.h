@@ -264,6 +264,12 @@ int JS_WhaleArgSetVal(JSContext *ctx, int idx, int val_slot);
    2 = null. The generator's operand types fold this away; only an opaque
    parked value has to be asked. */
 int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode);
+/* Compare two parked values (`===`, `==`, `<`, ...) and answer 0/1 in the double
+   domain. The generator's operand slots are the two sources; only one scratch
+   slot is needed, where JS_WhaleBinopVal needs three - and a comparison has no
+   result value to park at all. 0 = exception or unsupported operator, so the
+   caller deopts. */
+int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *out);
 /* Park whatever closure slot idx holds in object slot `slot`, whatever kind of
    value it is. Used when the slot feeds a call: the value is either this
    function (self-recursion) or an enclosing closure's function. */
