@@ -70200,6 +70200,12 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
      (op) == OP_put_field ||                            \
      (op) == OP_get_array_el ||                         \
      (op) == OP_put_array_el ||                         \
+     (op) == OP_for_in_start ||                         \
+     (op) == OP_for_in_next ||                          \
+     (op) == OP_for_of_start ||                         \
+     (op) == OP_for_of_next ||                          \
+     (op) == OP_iterator_get_value_done ||              \
+     (op) == OP_iterator_close ||                       \
      (op) == OP_put_var_ref ||                          \
      (op) >= OP_put_var_ref0 && (op) <= OP_put_var_ref3 || \
      (op) >= OP_set_var_ref0 && (op) <= OP_set_var_ref3)
@@ -70570,6 +70576,72 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             if (ret < 0)
                 return 0;
         }
+        break;
+    /* The for-in / for-of iterator protocol. These are the largest remaining
+       group in the Vite census (29 of 86 bails) and they are pure engine work:
+       each takes the values already on the operand stack and leaves its results
+       there, which is exactly the layout this step path provides. Nothing about
+       them touches a local or the compiled value domain, so handing the single
+       instruction over keeps the surrounding loop native.
+
+       for_of_next derives its `offset` argument from its own operand byte, the
+       same way the interpreter does. */
+    case OP_for_in_start:
+        sf->cur_pc = pc;
+        if (js_for_in_start(ctx, stack))
+            return 0;
+        break;
+    case OP_for_in_next:
+        sf->cur_pc = pc;
+        if (js_for_in_next(ctx, stack))
+            return 0;
+        break;
+    case OP_for_of_start:
+        sf->cur_pc = pc;
+        if (js_for_of_start(ctx, stack, false))
+            return 0;
+        stack[1] = JS_NewCatchOffset(ctx, 0);
+        break;
+    case OP_for_of_next:
+        {
+            int offset = -3 - (int)pc[0];
+
+            sf->cur_pc = pc;
+            if (js_for_of_next(ctx, stack, offset))
+                return 0;
+        }
+        break;
+    case OP_iterator_get_value_done:
+        sf->cur_pc = pc;
+        if (js_iterator_get_value_done(ctx, stack))
+            return 0;
+        break;
+    case OP_iterator_close:
+        /* iter_obj next catch_offset -> nothing */
+        JS_FreeValue(ctx, stack[2]);
+        JS_FreeValue(ctx, stack[1]);
+        if (!JS_IsUndefined(stack[0])) {
+            JSValue ret, ret2;
+
+            sf->cur_pc = pc;
+            ret = JS_GetProperty(ctx, stack[0], JS_ATOM_return);
+            if (JS_IsException(ret)) {
+                JS_FreeValue(ctx, stack[0]);
+                return 0;
+            }
+            if (!JS_IsUndefined(ret)) {
+                ret2 = JS_Call(ctx, ret, stack[0], 0, NULL);
+                JS_FreeValue(ctx, ret);
+                if (JS_IsException(ret2)) {
+                    JS_FreeValue(ctx, stack[0]);
+                    return 0;
+                }
+                JS_FreeValue(ctx, ret2);
+            } else {
+                JS_FreeValue(ctx, ret);
+            }
+        }
+        JS_FreeValue(ctx, stack[0]);
         break;
     case OP_put_var_ref0:
     case OP_put_var_ref1:

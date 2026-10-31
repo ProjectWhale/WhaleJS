@@ -6391,6 +6391,12 @@ static int whale_step_out_kind(int op)
     case OP_push_atom_value:
     case OP_push_empty_string:
     case OP_get_field2:
+    case OP_for_in_start:
+    case OP_for_in_next:
+    case OP_for_of_start:
+    case OP_for_of_next:
+    case OP_iterator_get_value_done:
+    case OP_iterator_close:
         return 2;
     case OP_is_undefined:
     case OP_is_null:
@@ -6418,6 +6424,11 @@ static int whale_step_is_control(int op)
     case OP_call_method: case OP_array_from: case OP_apply:
     case OP_call_constructor: case OP_iterator_call: case OP_apply_eval:
         return 1;
+    /* OP_for_in_start / for_of_start / for_in_next / for_of_next /
+       iterator_get_value_done / iterator_close are deliberately NOT here: they
+       are stack-to-stack engine calls with no branch of their own, so handing
+       them over is the same as any other value instruction. */
+
     default:
         return 0;
     }
