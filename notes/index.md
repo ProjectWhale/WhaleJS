@@ -500,3 +500,28 @@ Reverted to 38579bc; both findings are recorded rather than half-fixed.- `<56>` 
 <161>(SOLVED, partly): **编译覆盖率 —— 顶层脚本 / generic 兜底 / 失败计数**。用户报的"11 个编译失败"实测是 28 个，构成：**26 个顶层 `<eval>` 脚本**（模块顶层 `func_kind = JS_FUNC_ASYNC`，被 `is_normal` 门禁整类拒掉）+ **2 个真函数**（`fib` 的第二读法、`objfields::run`）。修复：①`is_normal` 门禁改成精确判据——扫字节码找挂起 opcode（await/yield/...），有才拒；真会挂起的脚本仍留解释器。②`OP_return_async`（弹完成值后等同 `return;`，解释器当 done_generator + undefined）、`OP_push_this`（读 `var_buf[0]`）、`OP_put_var_ref`（走 `set_value()`，因为存闭包不是纯数字操作）现可降。③失败计数不再把投机编译算进去（`JS_WhaleJitSpeculative`）——`fib` 曾报"3 个失败"而入口装着在跑。④补上缺失的 generic 兜底（两种读法都失败时先试无类型假设版本）。**中途走错并回滚**：为过 `WHALE_CALL_BASE` 加的 `OP_undefined` 槽位分配 + 每指令槽位回收，把 `sieve` 从 57ms 拖到 2030ms（**TCC 路径同样慢**，说明改坏的是通用路径）；回滚时用了 `git checkout -- <file>`，违反项目规矩（侥幸只丢了那两处有害改动）。**现状**：失败 28→7，`eval/top-level: 0`；探针/单测全过；perftest 25/25 零 mismatch；wwx64 6 胜 1 负（bitops −7%）。教训：汇总行会骗人（先按类别分开数）；"编译失败"和"拒绝编译"要分开记，混在一起会淹没真信号；**改通用路径后必须立刻跑 perftest**。见 current.md <161>
 <162>(PARTIAL): **WhaleNode 报告 #2：三个 opcode 缺口已修，循环体提取待做**。先纠正两处前提：①"11 个编译失败"本轮开始时是 28 个（见 <161>）；②报告第 1 条（"有循环但只调用一次的函数不编译"）**动手前就已修好**——`whale_note_backedge` 已在回边累加计数并触发编译，实测会编（`whale_jit_fn_1`）；**但它来得太晚**：编译发生在循环跑完之后，那一次调用仍全程走解释器（冷 1120ms vs 预热后 227ms，5x）。按报告 census（15 万行日志 157 次 bail）修了三个 opcode：**`get_var_ref_check`（44 次，最多，永远 pos 0）**——解析器为每个被捕获 let/const 读取发它，新增 `JS_WhaleVarRefCheck` 抛同一个 ReferenceError 后返回 `deopt=2`；注意不加时**结果也是对的**（deopt→解释器重跑→抛出），所以只被 bail 计数暴露、正确性测试抓不到。**`typeof`/`typeof_is_function`/`typeof_is_undefined`（22 次）**——生成器持有的每种值 typeof 都是编译期事实，折叠成字面量；融合形态直接折成 0/1 零调用；实测 300k 次 3ms、零 bail（报告 292ms/12x）。**`tail_call`（15 次，永远最后一句）**——按普通调用降级 + 显式 return，尾位置丢了但 JIT 从来没有过（帧都在 C 栈上）。**验证**：perftest 25 个 check 值两后端逐字节相同（零 mismatch）；十个探针全过；四种缺口形状 `[bail]` 为 0；TDZ 仍抛错（对纯解释器比对）。**待做**：循环体提取（用户方案）——编译 `[head, back]` **整个循环**（不是每轮进一次），进去一次跑完所有迭代；复用 <161> 的 generic 兜底做无假设版本。环境事实：xmake 从 PATH 消失（安装目录只剩脚本），本轮改用手工 gcc 构建（`temp/jit7/manual_build.py`），**必须加 `-DNDEBUG`** 否则 GC 断言在退出时失败。教训：报告说的问题和它在当前代码上还在不在是两件事，先量一遍；正确但慢的降级路径会掩盖缺失（只有 bail 计数能抓到）；环境也会变。见 current.md <162>
 <163>(REVERTED, stash kept): **eager 编译：有效但只在预留帧尺寸时有效，仍不安全**。用户方案验证：`whale_eager_compile()`（有循环 + ≥32 字节）在 `whale_on_call` 里把 `whale_call_count` 跳到阈值，并在帧分配时预留 `WHALE_OBJ_SLOTS`（因为编译在帧分配之后，原本 `whale_jit_ready=0` 会让当次调用仍解释）。**收益确认**：一次调用 20M 冷循环 **1151ms → 229ms**（预热对照 227ms），5 倍。**但两个回归，同一根因**：在编译的当次调用就跑编译产物，而帧在编译**之前**定尺寸，预留只补了槽位数量这一半——①try/catch 函数退出时重复上报异常（加 throw/catch 门禁后通过）；②`jit-fclosure-return.js` 直接崩 0xC0000005，加门禁后仍在，说明还有未定位的同类事实。**结论**：可行形态需要两阶段（帧预留 + 当次仍解释 + 下次回边切入），而"下次回边切入"正是 `whale_note_backedge` 已在做的——即对只调用一次的函数，除非把编译挪到帧分配之前（需先解决编译对活帧的依赖），否则当次调用用不上编译产物。**教训：预留资源只能修一半**——安全判断要把 B 写出的每个事实列出来，不是修第一个撞到的。见 current.md <163>
+<164>(SOLVED): **真实项目的 opcode 覆盖：548 → 316 次拒绝，并修掉两个既有 bug**。用户报"真实项目还有 58 个编译失败"。用 `temp/wn_report/jit_fail_census.js`（aipaint 项目完整 `createServer`）复量：**548 次 bail + 324 次编译失败**，几乎全部集中在少数几个 opcode 上，而且任何深入生成器的优化都够不到——函数在第一条指令就被整类丢掉了。
+
+**先纠正一个测量前提**：`[bail-step]` 只在 `WHALE_DEBUG` 构建里存在，所以 release 库的 census 只能给出"行号"给不出"opcode"。用 `--whale_debug=y` 另建一个库才拿到真正的 opcode 表（同一份脚本，日志 84KB → 10MB）。**验证前必须先确认 `thirdparty/whalejs/lib` 里的库就是刚构建的那个**（`fc /b` 比对）——本轮有两次是拿旧库读的 census。
+
+**两个最大的缺口（已修）**：
+- **`special_object` 432 次（429 次在 pos 0）**——解析器在函数序言用它初始化 `this.active_func`、home object、`arguments`、new.target。这些值在 `JS_CallInternal` 的**局部变量**里，JIT 入口拿不到，于是往 `JSStackFrame` 加了三个字段：`whale_this`（接收者）、`whale_argv`、`whale_argc`。**注意不是显然的那两个**：`sf->arg_count` 在调用带 COPY_ARGV 或实参少于形参时会被改写成 `b->arg_count`，而 `arg_buf` 可能指向只有 `arg_count` 项的局部副本——直接用它会让 `arguments.length` 出错。new.target 帧里根本没有，所以那一变体在**编译期**拒绝（不是每次调用 deopt）。
+- **`put_arg`/`set_arg` 及短格式 429 次**——参数赋值。数字存储就是对 `A<idx>` 一次赋值；但如果函数体建了 `arguments` 对象（别名 `arg_buf`），存储必须同时落到帧槽位，走 `JS_WhaleArgSetNum`（引用计数写，但每个存储**站点**一次，不是每次迭代）。
+
+**顺带修掉的既有 bug**（都是新臂让旧洞可达）：
+- pass-1 扫描只给 `OP_get_var_ref0..3`/`OP_get_var_ref` 标记闭包单元，**漏了 `OP_get_var_ref_check`**，于是生成器那条 tag 检查的读走的是**未初始化的 `_p<idx>`**。以前不可达（opcode 没臂，函数直接 bail）。
+- `set_arg` 留在栈上的值被当成「重新求值一次表达式」，`function s1(x){x=x+1;return x;}` 返回 1e-311 垃圾；而且给该值命名的语句发在 `fold_commit` **之后**，根本没进输出。
+- `is_undefined_or_null` 原本折成常量 0（理由：JIT 能持有的值不可能是 nil）。null/undefined/catch 槽的 undefined 现在都以停放值流动，所以停放的那一支改成查槽位，其余类型仍然折叠。
+
+**step 路径的输出分类**：原来只能交回**数字**，所以结果是字符串或对象的指令根本不能交付（首轮就 deopt，而 deopt 会永久退休该入口）。现在在**编译期**按 opcode 分三类：数字、布尔（0/1 进整数域，不占槽）、任意值（停进对象槽）。
+
+**第二轮（同样 316 的残余）**：
+- **停放操作数的比较 426 次**——`a === b` 走 `JS_WhaleBinopVal`，它要 2 个操作数副本 + 1 个结果槽，而这些函数恰好槽位用尽。比较**不需要结果槽**（答案是布尔），新增 `JS_WhaleCmpValNum` 只借 1 个暂存槽，结果直接进 double 域。
+- **`get_field2` 的非槽接收者 581 次**（`o.x` 的 o 来自调用/布尔/数值域）——单条指令交给 step 路径，后者学会了跑它（两个结果：接收者 + 值）。
+- **这两个都因为一个真 bug 才可达**：`whale_step_emit` 先发操作数 push，**之后**才发现输出槽不够，于是拒绝返回 0 时 fold sink 里留着半条语句，被**下一个**构造当成自己的提交出去。实测：`if` 前面多一个裸 `0`（`';' expected`）、跳转标签发两次（`duplicate label 'L28'`）。现在该函数每条拒绝路径都 `JS_WhaleTokSinkTruncate(sink0)` 回到起点。
+
+**验证**：perftest 25/25 两后端 check 值逐字节相同；十个 JS 探针全过；`whale_test`/`whale_promise_test`/`whale_wasm_test` ok；WhaleNode `run-all.js` **366/366 通过、rc 0**（此前 `test-module-api.js` 会崩在 `stripTypeScriptTypes`，现在跑完）。**注意**：WhaleNode 工作树里有一份**未提交的 NAPI 重构**，它自己编不过（`mod_napi_env.c` 缺符号），与引擎无关；验证时 `git stash` 掉 `src`/`lib` 再编，跑完恢复。
+
+**剩下的 316**：对象槽耗尽（预算 15 是类型字节高 4 位的结构上限）、`for_in_start`/`for_of_start` 迭代器族、`define_method`/`rest`/`to_object`、以及 `closure_var_count=192/132/1725` 的生成器拒绝。都记在这里，未做。
+
+**教训**：① census 的 opcode 表只在 debug 构建里有，release 只给行号——想按 opcode 排序必须换库；② 换库之后**用 `fc /b` 确认 vendored 副本就是新库**，本轮因此读错过两次；③ 一个「拒绝」可能留下副作用（这里是 fold sink），拒绝路径必须自己回滚；④ 新加的 opcode 臂会把**旧洞**变可达（未初始化的 `_p<idx>`），所以补臂之后要重跑全集而不是只跑新形状。见 current.md <164>
