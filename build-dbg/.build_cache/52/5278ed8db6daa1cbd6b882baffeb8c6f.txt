@@ -1,0 +1,21 @@
+{
+    errdata = "src\\quickjs.c: In function 'whale_str_stat_on':\
+src\\quickjs.c:3197:15: warning: comparison between pointer and integer\
+ 3197 |         on = whale_dbg_env(\"WHALE_STR_STAT\") != NULL;\
+      |               ^~\
+src\\quickjs.c: In function 'JS_WhaleDeoptNote':\
+src\\quickjs.c:3771:16: warning: comparison between pointer and integer\
+ 3771 |         dbg = whale_dbg_env(\"WHALE_DEOPT_DBG\") != NULL;\
+      |                ^~\
+src\\quickjs.c: In function 'JS_WhaleDeoptWhy':\
+src\\quickjs.c:3807:16: warning: comparison between pointer and integer\
+ 3807 |         dbg = whale_dbg_env(\"WHALE_DEOPT_DBG\") != NULL;\
+      |                ^~\
+src\\quickjs.c: In function 'whale_step_dbg_on':\
+src\\quickjs.c:70153:15: warning: comparison between pointer and integer\
+70153 |         on = whale_dbg_env(\"WHALE_STEP_DBG\") != NULL;\
+      |               ^~\
+At top level:\
+cc1.exe: note: unrecognized command-line option '-Wno-gnu-line-marker' may have been intended to silence earlier diagnostics\
+"
+}

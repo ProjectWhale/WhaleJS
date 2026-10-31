@@ -9698,8 +9698,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 {
                     int fm = fold_mark();
 
+                    /* fold_set, not fold_commit: the answer is a *value* the next
+                       instruction may inline, and committing it would publish the
+                       bare literal as a statement of its own. That is what
+                       produced `L14 : 0 return ( A0 ) ;` - the `0` was this
+                       fold's commit, and the `return` then inlined whatever
+                       expression the slot still held from before (the argument),
+                       so `typeof x === "function"` came out as `x`. Every other
+                       folding arm here uses fold_set for exactly this reason. */
                     wt_int(known);
-                    fold_commit(fm);
+                    fold_set(sp - 1, fm, 1);
                     cur[var_count + sp - 1] = WHALE_T_BOOL;
                 }
             }
