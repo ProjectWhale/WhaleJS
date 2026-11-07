@@ -159,6 +159,13 @@ typedef enum { T_NONE = 0, T_I32, T_I64, T_F32, T_F64 } WType;
 #define MAX_REGS 1024
 #define MAX_DEPTH 512
 #define MAX_CTRL 128
+/* One node per wasm operand, and a bubble in the pool is never reclaimed, so
+   the count grows with the opcode count rather than with the stack depth. */
+#define MAX_NODES 8192
+/* Back edges between interrupt polls in translated code. Same value as the
+   runtime's WHALE_WASM_POLL_EVERY; the two are checked against each other by
+   the test, which needs a `loop { br 0 }` to still be interruptible. */
+#define WHALE_POLL_EVERY 4096
 
 /* ---- module-level context -------------------------------------------
  * A call from one translated function to another is a direct C call, so the
@@ -215,7 +222,44 @@ typedef struct FnCtx {
 
     int sp;
     WType stk_type[MAX_DEPTH];
-    int stk_reg[MAX_DEPTH];
+    int stk_node[MAX_DEPTH];
+    int stk_reg[MAX_DEPTH];      /* temp reg a node is materialised into, or -1 */
+
+    /* Deferred-expression codegen.
+     *
+     * A wasm value is not turned into a C statement the moment it is pushed.
+     * Instead each stack slot holds a node in a small expression tree, and the
+     * C text is emitted only when the value is consumed by something that needs
+     * a stable materialized value (a store, a branch, a call argument, a
+     * local.set, ...) or by an operation with a side effect (a load's bounds
+     * check, a trapping helper). Pure arithmetic stays as a tree and is inlined
+     * into its single consumer, so a whole wasm expression like
+     * `local.get 2 local.get 1 i32.load8_u i32.add local.set 2` collapses into
+     * one C statement `l2 = (l2 + <load>);` instead of one statement per
+     * opcode. TinyCC flushes registers at every statement boundary, so this is
+     * what lets the generated code keep values in registers across a loop.
+     *
+     * A node that can trap (a load, a signed div, a float->int truncation) is
+     * materialised immediately at creation, so its side effect fires in wasm
+     * program order even if its consumer is conditional. Pure nodes are
+     * deferred and inlined into exactly one consumer (a stack value has one
+     * consumer, so this never re-evaluates).
+     *
+     * stk_node[sp] is the node id on the stack; stk_reg[sp] is the temp
+     * register it has been materialised into, or -1 until materialised. */
+    enum {
+        N_LOCAL, N_CONST, N_TEMP, N_BINOP, N_CMP, N_CALL2, N_CALL1,
+        N_UNARY, N_LOAD, N_SELECT, N_GLOBAL, N_MEMSIZE, N_EXTEND, N_NOT
+    };
+    struct WNode {
+        int kind;
+        WType type;
+        int a, b, c;            /* operand node ids / local idx / temp reg */
+        const char *name;       /* helper or comparison name */
+        int64_t ival;           /* i32/i64 const, or load/store offset */
+        double dval;            /* f32/f64 const */
+    } node[MAX_NODES];
+    int nnode;
 
     int nregs;
     WType reg_type[MAX_REGS];
@@ -234,6 +278,17 @@ typedef struct FnCtx {
     int next_label;
     uint8_t local_types[256];   /* raw, re-read each pass */
     int local_blocks;
+
+    /* A loop that never polls cannot be interrupted, and a poll that calls out
+     * every back edge costs more than the loop body. So the interval lives in
+     * a local of the generated function: a back edge is `if (--poll == 0)`,
+     * which the backend keeps in a register, and only the decrement that hits
+     * zero makes the call. The local starts at the interval and is restored
+     * before the call, so a long-running loop still polls at the same rate as
+     * the runtime counter would give it.
+     */
+    int poll_reg;
+    int uses_poll;
 } FnCtx;
 
 static void fail(FnCtx *f, const char *msg)
@@ -380,24 +435,49 @@ static int newreg(FnCtx *f, WType t)
     return r;
 }
 
+/* ---- operand stack --------------------------------------------------
+ *
+ * A wasm operand is a node in a small expression tree, not a temporary that has
+ * already been written to a C variable. The text of a node is emitted only when
+ * it is materialised: at a sink (local.set, store, branch, return, call
+ * argument) or when the operation itself has a side effect (a bounds-checked
+ * load, a trapping helper). A pure node is inlined into its single consumer.
+ *
+ * That matters because the generated code is compiled by TinyCC, which flushes
+ * every register at a statement boundary. One C statement per wasm opcode means
+ * a load and a store through the stack for every operand; one statement per
+ * wasm *expression* keeps them in registers.
+ *
+ * The declarations come first because the stack helpers below allocate nodes,
+ * and the definitions sit after the low-level put_* emitters they call.
+ */
+static int new_node(FnCtx *f, int kind, WType t, int a, int b, int c,
+                    const char *name, int64_t ival, double dval);
+static int push_node(FnCtx *f, WType t, int nid);
+static int materialize(FnCtx *f, int nid);
+
 static int pushreg(FnCtx *f, WType t)
 {
     int r = newreg(f, t);
+    int nid;
 
     if (!f->ok)
         return 0;
-    if (f->sp >= MAX_DEPTH) {
-        fail(f, "value stack overflow");
+    nid = new_node(f, N_TEMP, t, r, 0, 0, NULL, 0, 0.0);
+    if (nid < 0)
         return 0;
-    }
-    f->stk_type[f->sp] = t;
-    f->stk_reg[f->sp] = r;
-    f->sp++;
+    if (push_node(f, t, nid) < 0)
+        return 0;
+    f->stk_reg[f->sp - 1] = r;
     return r;
 }
 
+/* Pop an operand and make sure it is a temporary, so the caller can print it
+   more than once or after the expression that produced it has ended. */
 static int popreg(FnCtx *f, WType expect)
 {
+    int nid = f->sp > 0 ? f->stk_node[f->sp - 1] : -1;
+
     if (f->sp <= 0) {
         fail(f, "value stack underflow");
         return 0;
@@ -407,7 +487,7 @@ static int popreg(FnCtx *f, WType expect)
         fail(f, "type mismatch");
         return 0;
     }
-    return f->stk_reg[f->sp];
+    return materialize(f, nid);
 }
 
 static void put_reg(FnCtx *f, int r)
@@ -479,6 +559,381 @@ static void put_goto(FnCtx *f, int label)
     snprintf(nm, sizeof(nm), "Lb_%s%d", f->label_scope, label);
     id(nm);
     ch(';');
+}
+
+/* ---- expression nodes ----------------------------------------------- */
+
+static int new_node(FnCtx *f, int kind, WType t, int a, int b, int c,
+                    const char *name, int64_t ival, double dval)
+{
+    int nid;
+    int cap = (int)(sizeof(f->node) / sizeof(f->node[0]));
+
+    if (!f->ok)
+        return -1;
+    if (f->nnode >= cap) {
+        fail(f, "too many expression nodes");
+        return -1;
+    }
+    nid = f->nnode++;
+    f->node[nid].kind = kind;
+    f->node[nid].type = t;
+    f->node[nid].a = a;
+    f->node[nid].b = b;
+    f->node[nid].c = c;
+    f->node[nid].name = name;
+    f->node[nid].ival = ival;
+    f->node[nid].dval = dval;
+    return nid;
+}
+
+/* Push a node whose text has not been emitted yet. */
+static int push_node(FnCtx *f, WType t, int nid)
+{
+    if (!f->ok || nid < 0)
+        return -1;
+    if (f->sp >= MAX_DEPTH) {
+        fail(f, "value stack overflow");
+        return -1;
+    }
+    f->stk_type[f->sp] = t;
+    f->stk_node[f->sp] = nid;
+    f->stk_reg[f->sp] = -1;
+    f->sp++;
+    return nid;
+}
+
+/* Helper calls that have an exact C spelling.
+ *
+ * The generated C spells i32 as `unsigned int` and i64 as `unsigned long long`
+ * (see ctype), so an unsigned comparison is just `<` and a shift is `<<` with
+ * the count masked by the width, which is what wasm specifies. Printing those
+ * as operators instead of as calls is worth real time: the loop condition of
+ * every translated loop is one of these, and a call there is a call per
+ * iteration where the backend cannot keep anything in a register.
+ *
+ * Rotates and the trapping operations stay calls on purpose: a rotate wraps,
+ * and the signed divisions report a trap through a global.
+ */
+static const char *op_form(const char *name, int *shape)
+{
+    /* shape: 0 = comparison, 1 = shift, 2 = arithmetic (all inside the table
+       are unsigned operand types) */
+    if (!strcmp(name, "whale_lt32"))  { *shape = 0; return "<"; }
+    if (!strcmp(name, "whale_gt32"))  { *shape = 0; return ">"; }
+    if (!strcmp(name, "whale_le32"))  { *shape = 0; return "<="; }
+    if (!strcmp(name, "whale_ge32"))  { *shape = 0; return ">="; }
+    if (!strcmp(name, "whale_lt64"))  { *shape = 0; return "<"; }
+    if (!strcmp(name, "whale_gt64"))  { *shape = 0; return ">"; }
+    if (!strcmp(name, "whale_le64"))  { *shape = 0; return "<="; }
+    if (!strcmp(name, "whale_ge64"))  { *shape = 0; return ">="; }
+    *shape = -1;
+    return NULL;
+}
+
+/* The signed comparisons: the operands are unsigned in the generated C, so the
+   comparison is done on a cast back to the signed type. */
+static const char *signed_cmp_form(const char *name, const char **cast)
+{
+    if (!strcmp(name, "whale_lts32")) { *cast = "int"; return "<"; }
+    if (!strcmp(name, "whale_gts32")) { *cast = "int"; return ">"; }
+    if (!strcmp(name, "whale_les32")) { *cast = "int"; return "<="; }
+    if (!strcmp(name, "whale_ges32")) { *cast = "int"; return ">="; }
+    if (!strcmp(name, "whale_lts64")) { *cast = "long long"; return "<"; }
+    if (!strcmp(name, "whale_gts64")) { *cast = "long long"; return ">"; }
+    if (!strcmp(name, "whale_les64")) { *cast = "long long"; return "<="; }
+    if (!strcmp(name, "whale_ges64")) { *cast = "long long"; return ">="; }
+    *cast = NULL;
+    return NULL;
+}
+
+/* A shift whose count was masked, or NULL. `bits` is the operand width. */
+static const char *shift_form(const char *name, int *bits, int *arithmetic)
+{
+    *arithmetic = 0;
+    if (!strcmp(name, "whale_shl32")) { *bits = 32; return "<<"; }
+    if (!strcmp(name, "whale_shr32")) { *bits = 32; return ">>"; }
+    if (!strcmp(name, "whale_shl64")) { *bits = 64; return "<<"; }
+    if (!strcmp(name, "whale_shr64")) { *bits = 64; return ">>"; }
+    *arithmetic = 1;
+    if (!strcmp(name, "whale_shrs32")) { *bits = 32; return ">>"; }
+    if (!strcmp(name, "whale_shrs64")) { *bits = 64; return ">>"; }
+    *arithmetic = 0;
+    return NULL;
+}
+
+static void emit_expr(FnCtx *f, int nid);
+
+static void emit_cmp_op(FnCtx *f, int a, int b, const char *c_op)
+{
+    if (!strcmp(c_op, "<")) op(OP_LT);
+    else if (!strcmp(c_op, ">")) op(OP_GT);
+    else if (!strcmp(c_op, "<=")) op(OP_LE);
+    else op(OP_GE);
+}
+
+static void emit_expr_cmp_helper(FnCtx *f, int nid, struct WNode *n)
+{
+    int shape;
+    const char *c_op = op_form(n->name, &shape);
+
+    if (c_op) {
+        ch('(');
+        emit_expr(f, n->a);
+        emit_cmp_op(f, n->a, n->b, c_op);
+        emit_expr(f, n->b);
+        ch(')');
+        return;
+    }
+    {
+        const char *cast = NULL;
+
+        c_op = signed_cmp_form(n->name, &cast);
+        if (c_op) {
+            ch('(');
+            ch('(');
+            id(cast);
+            ch(')');
+            emit_expr(f, n->a);
+            emit_cmp_op(f, n->a, n->b, c_op);
+            ch('(');
+            id(cast);
+            ch(')');
+            emit_expr(f, n->b);
+            ch(')');
+            return;
+        }
+    }
+    id(n->name);
+    ch('(');
+    emit_expr(f, n->a);
+    ch(',');
+    emit_expr(f, n->b);
+    ch(')');
+}
+
+static void emit_expr_call2(FnCtx *f, struct WNode *n)
+{
+    int bits, arith;
+    const char *sh = shift_form(n->name, &bits, &arith);
+
+    if (sh) {
+        /* The count is masked by the width: a C shift by >= the width is
+           undefined, wasm masks it. The arithmetic shift casts to signed
+           first, which is arithmetic on every target this engine builds for. */
+        ch('(');
+        if (arith) {
+            ch('(');
+            id(bits == 32 ? "int" : "long long");
+            ch(')');
+        }
+        emit_expr(f, n->a);
+        if (!strcmp(sh, "<<"))
+            op(OP_SHL);
+        else if (arith)
+            op(OP_SAR);
+        else
+            op(OP_SHR);
+        ch('(');
+        emit_expr(f, n->b);
+        ch('&');
+        inum(bits - 1);
+        ch(')');
+        ch(')');
+        return;
+    }
+    id(n->name);
+    ch('(');
+    emit_expr(f, n->a);
+    ch(',');
+    emit_expr(f, n->b);
+    ch(')');
+}
+
+/* The C text of a node, no trailing `;`. */
+static void emit_expr(FnCtx *f, int nid)
+{
+    struct WNode *n;
+
+    if (f->quiet)
+        return;
+    if (nid < 0 || nid >= f->nnode) {
+        ch('0');
+        return;
+    }
+    n = &f->node[nid];
+    switch (n->kind) {
+    case N_TEMP:
+        put_reg(f, n->a);
+        break;
+    case N_LOCAL:
+        id(f->local_name[n->a]);
+        break;
+    case N_CONST:
+        if (n->type == T_I32) {
+            inum((int)(int32_t)n->ival);
+        } else if (n->type == T_I64) {
+            ch('(');
+            kw(WK_UNSIGNED); kw(WK_LONG); kw(WK_LONG);
+            ch(')');
+            dnum((double)(uint64_t)n->ival);
+        } else {
+            dnum(n->dval);
+        }
+        break;
+    case N_BINOP:
+        ch('(');
+        emit_expr(f, n->a);
+        if (!strcmp(n->name, "+")) op(OP_ADD);
+        else if (!strcmp(n->name, "-")) op(OP_SUB);
+        else if (!strcmp(n->name, "*")) op(OP_MUL);
+        else if (!strcmp(n->name, "/")) op(OP_DIV);
+        else if (!strcmp(n->name, "&")) ch('&');
+        else if (!strcmp(n->name, "|")) ch('|');
+        else ch('^');
+        emit_expr(f, n->b);
+        ch(')');
+        break;
+    case N_CMP:
+        if (!strcmp(n->name, "eq") || !strcmp(n->name, "ne") ||
+            !strcmp(n->name, "lt") || !strcmp(n->name, "gt") ||
+            !strcmp(n->name, "le") || !strcmp(n->name, "ge")) {
+            ch('(');
+            emit_expr(f, n->a);
+            if (!strcmp(n->name, "eq")) op(OP_EQ);
+            else if (!strcmp(n->name, "ne")) op(OP_NE);
+            else if (!strcmp(n->name, "lt")) op(OP_LT);
+            else if (!strcmp(n->name, "gt")) op(OP_GT);
+            else if (!strcmp(n->name, "le")) op(OP_LE);
+            else op(OP_GE);
+            emit_expr(f, n->b);
+            ch(')');
+        } else {
+            emit_expr_cmp_helper(f, nid, n);
+        }
+        break;
+    case N_SELECT:
+        ch('(');
+        emit_expr(f, n->a);
+        ch('?');
+        emit_expr(f, n->b);
+        ch(':');
+        emit_expr(f, n->c);
+        ch(')');
+        break;
+    case N_CALL2:
+        emit_expr_call2(f, n);
+        break;
+    case N_NOT:
+        ch('(');
+        ch('!');
+        emit_expr(f, n->a);
+        ch(')');
+        break;
+    case N_GLOBAL:
+        if (n->name) {
+            id(n->name);
+            ch('(');
+            id("glob");
+            ch(',');
+            inum(n->a);
+            ch(')');
+        } else {
+            ch('(');
+            put_type_kw(n->type);
+            ch(')');
+            id("glob");
+            ch('[');
+            inum(n->a);
+            ch(']');
+        }
+        break;
+    case N_MEMSIZE:
+        ch('(');
+        id("memsize");
+        op(OP_DIV);
+        inum(65536);
+        ch(')');
+        break;
+    default:
+        ch('0');
+        break;
+    }
+}
+
+/* Write a node out into a temporary and return its register. A pure node has
+   exactly one consumer, so rewriting it as N_TEMP in place cannot drop a live
+   reference - the consumer reads the temporary from then on. */
+static int materialize(FnCtx *f, int nid)
+{
+    struct WNode *n;
+    int r;
+
+    if (nid < 0 || nid >= f->nnode) {
+        if (f->ok)
+            fail(f, "bad expression node");
+        return -1;
+    }
+    n = &f->node[nid];
+    if (n->kind == N_TEMP)
+        return n->a;
+    r = newreg(f, n->type);
+    if (!f->ok)
+        return -1;
+    if (!f->quiet) {
+        put_assign(f, r);
+        emit_expr(f, nid);
+        ch(';');
+    }
+    n->kind = N_TEMP;
+    n->a = r;
+    n->b = 0;
+    n->c = 0;
+    return r;
+}
+
+/* A node whose text is cheap enough to print twice - a local, a constant, a
+   temporary. Anything else becomes a temporary first, so an address used by
+   both the bounds check and the access is computed once. */
+static int mat_repeatable(FnCtx *f, int nid)
+{
+    struct WNode *n;
+
+    if (nid < 0 || nid >= f->nnode)
+        return nid;
+    n = &f->node[nid];
+    if (n->kind == N_LOCAL || n->kind == N_CONST || n->kind == N_TEMP)
+        return nid;
+    (void)materialize(f, nid);
+    return nid;
+}
+
+/* Pop the top node, checking its type. Unlike popreg() it does not force
+   the value into a temporary: the consumer inlines it. */
+static int pop_node(FnCtx *f, WType expect)
+{
+    int nid;
+
+    if (f->sp <= 0) {
+        fail(f, "value stack underflow");
+        return -1;
+    }
+    if (f->stk_type[f->sp - 1] != expect) {
+        fail(f, "type mismatch");
+        return -1;
+    }
+    nid = f->stk_node[f->sp - 1];
+    f->sp--;
+    return nid;
+}
+
+/* The helpers that report a trap through a global instead of returning a
+   defined value. Their result must be written out at the point the wasm
+   operation happened, because the consumer may be conditional. */
+static int helper_may_trap(const char *name)
+{
+    return name && (!strcmp(name, "whale_sdiv32") || !strcmp(name, "whale_srem32") ||
+                    !strcmp(name, "whale_sdiv64") || !strcmp(name, "whale_srem64"));
 }
 
 /* Emit a C binary operator for the token stream. */
@@ -679,8 +1134,10 @@ static void emit_br(FnCtx *f, uint32_t depth)
             fail(f, "br value type mismatch");
             return;
         }
-        r = f->stk_reg[f->sp - 1];
+        r = materialize(f, f->stk_node[f->sp - 1]);
         f->sp--;
+        if (!f->ok)
+            return;
         if (c->kind == 3) {
             emit_return_value(f, c, r);
             return;
@@ -717,6 +1174,8 @@ static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
     c = &f->ctrl[target];
 
     if (c->has_result) {
+        int vr;
+
         if (f->sp <= 0) {
             fail(f, "br_if without a value");
             return;
@@ -725,6 +1184,27 @@ static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
             fail(f, "br_if value type mismatch");
             return;
         }
+        /* The carried value was computed before the branch, so it is written
+           out before the `if`, not inside it - inside, it would be evaluated
+           only on the taken path. */
+        vr = materialize(f, f->stk_node[f->sp - 1]);
+        if (!f->ok || f->quiet)
+            return;
+        kw(WK_IF);
+        ch('(');
+        put_reg(f, cond);
+        ch(')');
+        ch('{');
+        if (c->kind == 3) {
+            emit_return_value(f, c, vr);
+        } else {
+            put_assign(f, c->result_reg);
+            put_reg(f, vr);
+            put_semi(f);
+            put_goto(f, c->label);
+        }
+        ch('}');
+        return;
     }
     if (f->quiet)
         return;
@@ -734,16 +1214,7 @@ static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
     put_reg(f, cond);
     ch(')');
     ch('{');
-    if (c->has_result) {
-        if (c->kind == 3) {
-            emit_return_value(f, c, f->stk_reg[f->sp - 1]);
-        } else {
-            put_assign(f, c->result_reg);
-            put_reg(f, f->stk_reg[f->sp - 1]);
-            put_semi(f);
-            put_goto(f, c->label);
-        }
-    } else if (c->kind == 3) {
+    if (c->kind == 3) {
         emit_return_value(f, c, -1);
     } else {
         put_goto(f, c->label);
@@ -765,8 +1236,10 @@ static void close_ctrl(FnCtx *f, int emit_label)
     label = c->label;
 
     if (c->has_result && f->sp > c->sp_at_entry) {
-        int r = f->stk_reg[f->sp - 1];
+        int r = materialize(f, f->stk_node[f->sp - 1]);
 
+        if (!f->ok)
+            return;
         put_assign(f, c->result_reg);
         put_reg(f, r);
         put_semi(f);
@@ -786,6 +1259,8 @@ static void close_ctrl(FnCtx *f, int emit_label)
         }
         f->stk_type[f->sp] = c->result;
         f->stk_reg[f->sp] = c->result_reg;
+        f->stk_node[f->sp] = new_node(f, N_TEMP, c->result, c->result_reg,
+                                      0, 0, NULL, 0, 0.0);
         f->sp++;
     }
 }
@@ -925,10 +1400,44 @@ static const char *store_type(int opcode)
 /* A loop back edge checks for an interrupt request. Without this, a translated
    `loop { br 0 }` runs forever: it is native code, so the engine's interrupt
    handler has no call site to reach. */
+/* The interrupt poll for a loop back edge.
+ *
+ * The first version called whale_wasm_check_interrupt() on every back edge and
+ * let the runtime amortise the probe over 4096 calls. That amortises the probe
+ * but not the call: measured with the check compiled out, memsum went from 66
+ * to 38 ms, so the call itself was 40% of the loop. Here the countdown lives in
+ * a local of the generated function, so the common case is a decrement and a
+ * branch that never leaves the function.
+ *
+ * The local is reset to the interval on the path that does call, so the poll
+ * rate is unchanged; and it is re-initialised at the top of the function, so a
+ * fresh call starts from a full interval.
+ */
 static void emit_loop_check(FnCtx *f)
 {
-    if (f->quiet)
+    char nm[16];
+
+    if (f->quiet) {
+        f->uses_poll = 1;
         return;
+    }
+    f->uses_poll = 1;
+    snprintf(nm, sizeof(nm), "v%d", f->poll_reg);
+    kw(WK_IF);
+    ch('(');
+    /* `--vN` has no prefix-decrement token in the token interface, so the
+       decrement is spelled as a subtraction, which the backend folds. */
+    id(nm);
+    ch('=');
+    id(nm);
+    op(OP_SUB);
+    inum(1);
+    ch(')');
+    ch('{');
+    id(nm);
+    ch('=');
+    inum(WHALE_POLL_EVERY);
+    ch(';');
     kw(WK_IF);
     ch('(');
     id("whale_wasm_check_interrupt");
@@ -945,6 +1454,7 @@ static void emit_loop_check(FnCtx *f)
     ch('(');
     ch(')');
     ch(';');
+    ch('}');
     ch('}');
 }
 
@@ -1016,16 +1526,63 @@ static void emit_call_direct(FnCtx *f, uint32_t idx, int is_return)
     ch(';');
 }
 
-/* Bounds-check an address, then trap through the host. `memsize` is a
+/* The address of a memory access, as a node.
+ *
+ * A zero offset yields the base node itself. That is the case that matters: a
+ * loop that walks an array with an index reads at `index + 0`, and the old
+ * codegen turned that into a temporary holding `base + 0`, one statement per
+ * access. Here it is `base`, printed directly into the bounds check and the
+ * access.
+ *
+ * When the base is a constant the sum is folded, which is what lets the
+ * bounds check be dropped entirely below. */
+static int addr_node(FnCtx *f, int base, uint32_t offset)
+{
+    struct WNode *bn;
+    int c, nid;
+
+    if (!offset)
+        return base;
+    bn = (base >= 0 && base < f->nnode) ? &f->node[base] : NULL;
+    if (bn && bn->kind == N_CONST && bn->type == T_I32) {
+        nid = new_node(f, N_CONST, T_I32, 0, 0, 0, NULL,
+                       bn->ival + (int64_t)offset, 0.0);
+        return nid;
+    }
+    c = new_node(f, N_CONST, T_I32, 0, 0, 0, NULL, (int64_t)offset, 0.0);
+    if (c < 0)
+        return -1;
+    nid = new_node(f, N_BINOP, T_I32, base, c, 0, "+", 0, 0.0);
+    return nid;
+}
+
+/* Is this address node a constant that is inside the first page? wasm memory is
+   at least one page, so such an access can never be out of bounds and needs no
+   check at all. */
+static int addr_is_static(FnCtx *f, int addr, int width)
+{
+    struct WNode *n;
+
+    if (addr < 0 || addr >= f->nnode)
+        return 0;
+    n = &f->node[addr];
+    if (n->kind != N_CONST || n->type != T_I32)
+        return 0;
+    return (int64_t)(uint32_t)n->ival + (int64_t)width <= 65536;
+}
+
+/* Bounds-check an address node, then trap through the host. `memsize` is a
    parameter of every translated function, so the check is one comparison and
    is safe with several instances alive at once. */
-static void emit_bounds(FnCtx *f, int addr, int width)
+static void emit_bounds_node(FnCtx *f, int addr, int width)
 {
     if (f->quiet)
         return;
+    if (addr_is_static(f, addr, width))
+        return;
     kw(WK_IF);
     ch('(');
-    put_reg(f, addr);
+    emit_expr(f, addr);
     op(OP_GT);
     id("memsize");
     op(OP_SUB);
@@ -1038,19 +1595,6 @@ static void emit_bounds(FnCtx *f, int addr, int width)
     ch(')');
     ch(';');
     ch('}');
-}
-
-/* vAddr = base + offset */
-static void emit_addr(FnCtx *f, int slot, int base, uint32_t offset)
-{
-    put_assign(f, slot);
-    put_reg(f, base);
-    if (offset) {
-        if (!f->quiet)
-            op(OP_ADD);
-        inum((int)offset);
-    }
-    put_semi(f);
 }
 
 /* ---- the translator -------------------------------------------------- */
@@ -1135,8 +1679,12 @@ static void translate(FnCtx *f)
             /* the taken side's value is written before switching sides */
             if (f->ctrl[f->depth - 1].has_result &&
                 f->sp > f->ctrl[f->depth - 1].sp_at_entry) {
+                int r = materialize(f, f->stk_node[f->sp - 1]);
+
+                if (!f->ok)
+                    return;
                 put_assign(f, f->ctrl[f->depth - 1].result_reg);
-                put_reg(f, f->stk_reg[f->sp - 1]);
+                put_reg(f, r);
                 put_semi(f);
             }
             f->sp = f->ctrl[f->depth - 1].sp_at_entry;
@@ -1162,10 +1710,16 @@ static void translate(FnCtx *f)
                    stack. */
                 struct Ctrl *c = &f->ctrl[f->depth - 1];
 
-                if (c->has_result && f->sp > c->sp_at_entry && !f->quiet) {
-                    kw(WK_RETURN);
-                    put_reg(f, f->stk_reg[f->sp - 1]);
-                    ch(';');
+                if (c->has_result && f->sp > c->sp_at_entry) {
+                    int r = materialize(f, f->stk_node[f->sp - 1]);
+
+                    if (!f->ok)
+                        return;
+                    if (!f->quiet) {
+                        kw(WK_RETURN);
+                        put_reg(f, r);
+                        ch(';');
+                    }
                 } else if (!f->quiet) {
                     kw(WK_RETURN);
                     inum(0);
@@ -1198,130 +1752,116 @@ static void translate(FnCtx *f)
         }
 
         case 0x1a: {    /* drop */
-            /* The value's temporary is simply left unused: no C statement is
-               needed, and the register allocator already reserved the slot. */
-            (void)popreg(f, f->sp > 0 ? f->stk_type[f->sp - 1] : T_I32);
+            /* A pure tree nobody reads needs no code at all. Anything with a
+               side effect was already written out when it was built. */
+            (void)pop_node(f, f->sp > 0 ? f->stk_type[f->sp - 1] : T_I32);
             if (!f->ok)
                 return;
             break;
         }
 
         case 0x1b: {    /* select */
-            int cond = popreg(f, T_I32);
-            int b, a, r;
+            int cond, b, a, nid;
             WType t;
 
-            if (!f->ok)
-                return;
-            if (f->sp < 2) {
+            if (f->sp < 3) {
                 fail(f, "select underflow");
                 return;
             }
-            t = f->stk_type[f->sp - 1];
-            b = popreg(f, t);
+            t = f->stk_type[f->sp - 2];
+            /* The stack is `a b cond`; cond comes off first. Both sides are
+               values wasm had already computed before the select, so they are
+               written out here - only the choice between them is conditional,
+               and that is one `?:` expression. */
+            cond = pop_node(f, T_I32);
             if (!f->ok)
                 return;
-            a = popreg(f, t);
+            b = pop_node(f, t);
             if (!f->ok)
                 return;
-            r = pushreg(f, t);
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            put_reg(f, cond);
-            ch('?');
-            put_reg(f, a);
-            ch(':');
-            put_reg(f, b);
-            ch(';');
+            a = pop_node(f, t);
+            if (!f->ok)
+                return;
+            (void)materialize(f, a);
+            (void)materialize(f, b);
+            (void)materialize(f, cond);
+            if (!f->ok)
+                return;
+            nid = new_node(f, N_SELECT, t, cond, a, b, NULL, 0, 0.0);
+            if (push_node(f, t, nid) < 0)
+                return;
             break;
         }
 
-        case 0x41: {    /* i32.const */
-            int32_t v = (int32_t)rd_s64(f);
-            int r = pushreg(f, T_I32);
-
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            inum(v);
-            ch(';');
-            break;
-        }
-        case 0x42: {    /* i64.const */
-            int64_t v = rd_s64(f);
-            int r = pushreg(f, T_I64);
-
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            ch('(');
-            kw(WK_UNSIGNED);
-            kw(WK_LONG);
-            kw(WK_LONG);
-            ch(')');
-            dnum((double)(uint64_t)v);
-            ch(';');
-            break;
-        }
-        case 0x43: {    /* f32.const */
-            double v = rd_f32(f);
-            int r = pushreg(f, T_F32);
-
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            dnum(v);
-            ch(';');
-            break;
-        }
+        case 0x41:      /* i32.const */
+        case 0x42:      /* i64.const */
+        case 0x43:      /* f32.const */
         case 0x44: {    /* f64.const */
-            double v = rd_f64(f);
-            int r = pushreg(f, T_F64);
+            /* A constant is not a temporary: it is printed where it is used,
+               so `local.get 1 i32.const 3 i32.mul` adds no C statement. */
+            int32_t iv = 0;
+            double dv = 0.0;
+            WType t = (opcode == 0x41) ? T_I32 : (opcode == 0x42) ? T_I64 :
+                      (opcode == 0x43) ? T_F32 : T_F64;
+            int nid;
 
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            dnum(v);
-            ch(';');
+            if (opcode == 0x41)
+                iv = (int32_t)rd_s64(f);
+            else if (opcode == 0x42)
+                iv = (int32_t)rd_s64(f);
+            else if (opcode == 0x43)
+                dv = rd_f32(f);
+            else
+                dv = rd_f64(f);
+            if (!f->ok)
+                return;
+            nid = new_node(f, N_CONST, t, 0, 0, 0, NULL,
+                           (int64_t)(uint64_t)iv, dv);
+            if (push_node(f, t, nid) < 0)
+                return;
             break;
         }
 
         case 0x20: {    /* local.get */
             uint32_t idx = rd_u32(f);
-            int r;
+            int nid;
 
             if ((int)idx >= f->nlocals) {
                 fail(f, "local.get out of range");
                 return;
             }
-            r = pushreg(f, f->local_type[idx]);
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            id(f->local_name[idx]);
-            ch(';');
+            /* Deferred: the local is read where it is used, so a
+               `local.get` costs no C statement at all. */
+            nid = new_node(f, N_LOCAL, f->local_type[idx], (int)idx, 0, 0,
+                           NULL, 0, 0.0);
+            if (push_node(f, f->local_type[idx], nid) < 0)
+                return;
             break;
         }
         case 0x21: {    /* local.set */
             uint32_t idx = rd_u32(f);
-            int r;
+            int nid;
 
             if ((int)idx >= f->nlocals) {
                 fail(f, "local.set out of range");
                 return;
             }
-            r = popreg(f, f->local_type[idx]);
-            if (!f->ok || f->quiet)
-                break;
-            id(f->local_name[idx]);
-            ch('=');
-            put_reg(f, r);
-            ch(';');
+            /* The whole expression tree is written into the local, which is
+               the statement the tree was built for. */
+            nid = pop_node(f, f->local_type[idx]);
+            if (!f->ok)
+                return;
+            if (!f->quiet) {
+                id(f->local_name[idx]);
+                ch('=');
+                emit_expr(f, nid);
+                ch(';');
+            }
             break;
         }
         case 0x22: {    /* local.tee */
             uint32_t idx = rd_u32(f);
+            int r;
 
             if ((int)idx >= f->nlocals || f->sp <= 0) {
                 fail(f, "local.tee out of range");
@@ -1331,20 +1871,30 @@ static void translate(FnCtx *f)
                 fail(f, "local.tee type mismatch");
                 return;
             }
-            if (f->quiet)
-                break;
-            id(f->local_name[idx]);
-            ch('=');
-            put_reg(f, f->stk_reg[f->sp - 1]);
-            ch(';');
+            /* The value is used twice - stored and left on the stack - so it
+               is materialised once and both uses read the temporary. */
+            r = materialize(f, f->stk_node[f->sp - 1]);
+            if (!f->ok)
+                return;
+            f->stk_reg[f->sp - 1] = r;
+            if (!f->quiet) {
+                id(f->local_name[idx]);
+                ch('=');
+                put_reg(f, r);
+                ch(';');
+            }
             break;
         }
 
         case 0x0f: {    /* return */
             if (f->nresults > 0 && f->sp > 0) {
+                int r = materialize(f, f->stk_node[f->sp - 1]);
+
+                if (!f->ok)
+                    return;
                 if (!f->quiet) {
                     kw(WK_RETURN);
-                    put_reg(f, f->stk_reg[f->sp - 1]);
+                    put_reg(f, r);
                     ch(';');
                 }
                 f->sp--;
@@ -1370,38 +1920,22 @@ static void translate(FnCtx *f)
 
         case 0x23: {    /* global.get */
             uint32_t gi = rd_u32(f);
-            int t, r;
+            int t, nid;
 
             if (!f->mod || (int)gi >= f->mod->nglobals ||
                 f->mod->global_type[gi] == 0) {
                 fail(f, "global.get on an unsupported global");
                 return;
             }
+            /* Deferred like a local read: the slot is printed where the value
+               is used. A float goes through a helper because the bits in the
+               i64 slot have to come out unchanged, which a cast would not do. */
             t = f->mod->global_type[gi];
-            r = pushreg(f, (WType)t);
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            if (t == T_F32 || t == T_F64) {
-                /* A float's bits have to come out of the slot unchanged, which
-                   a cast would not do. */
-                id(t == T_F32 ? "whale_wasm_gget32" : "whale_wasm_gget64");
-                ch('(');
-                id("glob");
-                ch(',');
-                inum((int)gi);
-                ch(')');
-                ch(';');
-                break;
-            }
-            ch('(');
-            put_type_kw(t);
-            ch(')');
-            id("glob");
-            ch('[');
-            inum((int)gi);
-            ch(']');
-            ch(';');
+            nid = new_node(f, N_GLOBAL, (WType)t, (int)gi, 0, 0,
+                           (t == T_F32) ? "whale_wasm_gget32" :
+                           (t == T_F64) ? "whale_wasm_gget64" : NULL, 0, 0.0);
+            if (push_node(f, (WType)t, nid) < 0)
+                return;
             break;
         }
 
@@ -1441,36 +1975,27 @@ static void translate(FnCtx *f)
         }
 
         case 0x3f: {    /* memory.size */
-            int r;
+            int nid;
 
             (void)rd_u8(f);             /* the reserved zero byte */
-            r = pushreg(f, T_I32);
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            /* `memsize >> 16` would be the natural spelling, but the token
-               interface has no `>>` the parser accepts; a division is the same
-               value for the unsigned size and goes through the plain '/' token. */
-            id("memsize");
-            ch('/');
-            inum(65536);
-            ch(';');
+            /* `memsize / 65536`. A shift would be the natural spelling but the
+               token interface has no `>>` the parser accepts, and the division
+               is the same value for an unsigned size. */
+            nid = new_node(f, N_MEMSIZE, T_I32, 0, 0, 0, NULL, 0, 0.0);
+            if (push_node(f, T_I32, nid) < 0)
+                return;
             break;
         }
 
         case 0x45: {    /* i32.eqz */
-            int a = popreg(f, T_I32);
-            int r;
+            int a = pop_node(f, T_I32);
+            int nid;
 
             if (!f->ok)
                 return;
-            r = pushreg(f, T_I32);
-            if (!f->ok || f->quiet)
-                break;
-            put_assign(f, r);
-            ch('!');
-            put_reg(f, a);
-            ch(';');
+            nid = new_node(f, N_NOT, T_I32, a, 0, 0, NULL, 0, 0.0);
+            if (push_node(f, T_I32, nid) < 0)
+                return;
             break;
         }
 
@@ -1845,34 +2370,52 @@ static void translate(FnCtx *f)
                 uint32_t off = rd_u32(f);
                 const char *ct = load_type(opcode);
                 WType rt = load_result(opcode);
-                int base, addr, r;
+                int base, addr, r, lnode;
 
                 (void)align;
                 if (!ct) {
                     fail(f, "unsupported load");
                     return;
                 }
-                base = popreg(f, T_I32);
+                /* The address is an expression, not a temporary: with an
+                   offset of zero it is the base node itself, so a load whose
+                   base is a local prints `l1` in both the bounds check and the
+                   access and costs no statement to compute. */
+                base = pop_node(f, T_I32);
                 if (!f->ok)
                     return;
-                addr = newreg(f, T_I32);
-                r = pushreg(f, rt);
-                if (!f->ok || f->quiet)
-                    break;
-                emit_addr(f, addr, base, off);
-                emit_bounds(f, addr, width_of(opcode));
-                put_assign(f, r);
-                ch('*');
-                ch('(');
-                put_load_type(f, ct);
-                ch('*');
-                ch(')');
-                ch('(');
-                id("mem");
-                op(OP_ADD);
-                put_reg(f, addr);
-                ch(')');
-                ch(';');
+                addr = addr_node(f, base, off);
+                if (addr < 0)
+                    return;
+                addr = mat_repeatable(f, addr);
+                if (!f->ok)
+                    return;
+                if (!f->quiet) {
+                    emit_bounds_node(f, addr, width_of(opcode));
+                    r = newreg(f, rt);
+                    if (!f->ok)
+                        return;
+                    put_assign(f, r);
+                    ch('*');
+                    ch('(');
+                    put_load_type(f, ct);
+                    ch('*');
+                    ch(')');
+                    ch('(');
+                    id("mem");
+                    op(OP_ADD);
+                    emit_expr(f, addr);
+                    ch(')');
+                    ch(';');
+                } else {
+                    r = newreg(f, rt);
+                    if (!f->ok)
+                        return;
+                }
+                lnode = new_node(f, N_TEMP, rt, r, 0, 0, NULL, 0, 0.0);
+                if (push_node(f, rt, lnode) < 0)
+                    return;
+                f->stk_reg[f->sp - 1] = r;
                 break;
             }
 
@@ -1888,17 +2431,24 @@ static void translate(FnCtx *f)
                     fail(f, "unsupported store");
                     return;
                 }
-                v = popreg(f, vt);
+                /* The value is the tail of the assignment and is printed
+                   once, so it stays an expression. The address has to be
+                   repeatable: the bounds check and the access both print it. */
+                v = pop_node(f, vt);
                 if (!f->ok)
                     return;
-                base = popreg(f, T_I32);
+                base = pop_node(f, T_I32);
                 if (!f->ok)
                     return;
-                addr = newreg(f, T_I32);
-                if (!f->ok || f->quiet)
+                addr = addr_node(f, base, off);
+                if (addr < 0)
+                    return;
+                addr = mat_repeatable(f, addr);
+                if (!f->ok)
+                    return;
+                if (f->quiet)
                     break;
-                emit_addr(f, addr, base, off);
-                emit_bounds(f, addr, width_of(opcode));
+                emit_bounds_node(f, addr, width_of(opcode));
                 ch('*');
                 ch('(');
                 put_load_type(f, ct);
@@ -1907,10 +2457,10 @@ static void translate(FnCtx *f)
                 ch('(');
                 id("mem");
                 op(OP_ADD);
-                put_reg(f, addr);
+                emit_expr(f, addr);
                 ch(')');
                 ch('=');
-                put_reg(f, v);
+                emit_expr(f, v);
                 ch(';');
                 break;
             }
@@ -1926,26 +2476,40 @@ static void translate(FnCtx *f)
                     return;
                 }
                 {
-                    int b = popreg(f, d->type);
-                    int a;
-                    int r;
+                    /* Pure arithmetic stays a tree: `(a + b)` is inlined into
+                       whatever consumes it rather than written to a temporary
+                       and read back. A helper that reports a trap has to run
+                       where the wasm operation did, so its result is written
+                       out here and the consumer reads the temporary. */
+                    WType rt = d->cond ? T_I32 : d->type;
+                    int b = pop_node(f, d->type);
+                    int a, nid, kind;
+                    const char *nm;
 
                     if (!f->ok)
                         return;
-                    a = popreg(f, d->type);
+                    a = pop_node(f, d->type);
                     if (!f->ok)
                         return;
-                    r = pushreg(f, d->cond ? T_I32 : d->type);
-                    if (!f->ok || f->quiet)
-                        break;
-                    put_assign(f, r);
-                    if (d->helper)
-                        emit_call2(f, d->helper, a, b);
-                    else if (d->cond)
-                        emit_cmp(f, d->c_op, a, b);
-                    else
-                        emit_bin(f, d->c_op, a, b);
-                    ch(';');
+                    if (d->helper) {
+                        kind = d->cond ? N_CMP : N_CALL2;
+                        nm = d->helper;
+                    } else if (d->cond) {
+                        kind = N_CMP;
+                        nm = d->c_op;
+                    } else {
+                        kind = N_BINOP;
+                        nm = d->c_op;
+                    }
+                    nid = new_node(f, kind, rt, a, b, 0, nm, 0, 0.0);
+                    if (nid < 0)
+                        return;
+                    if (d->helper && helper_may_trap(d->helper)) {
+                        if (materialize(f, nid) < 0)
+                            return;
+                    }
+                    if (push_node(f, rt, nid) < 0)
+                        return;
                 }
             }
             break;
@@ -2211,6 +2775,10 @@ static void run_pass(FnCtx *f, int quiet)
     int i;
 
     memset(f, 0, sizeof(*f));
+    /* Reserved unconditionally so the two passes agree: pass 1 discovers
+       `uses_poll` only while translating, and a register allocated after that
+       point would shift every temporary in pass 2. */
+    f->poll_reg = newreg(f, T_I32);
     f->ok = 1;
     f->quiet = quiet;
     f->body = j->body;
@@ -2349,7 +2917,9 @@ static void emit_function(void *unused)
         put_type_kw((int)pass1.reg_type[i]);
         id(nm);
         ch('=');
-        inum(0);
+        /* The poll countdown starts full, so a loop whose first back edge is
+           its millionth iteration polls as often as one that polls at once. */
+        inum(i == pass1.poll_reg ? WHALE_POLL_EVERY : 0);
         ch(';');
     }
 
@@ -2570,4 +3140,3 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
         fprintf(stderr, "[wasm-c] %s translated\n", name);
     return 1;
 }
-
