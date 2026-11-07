@@ -372,6 +372,45 @@ uint64_t whale_srem64(uint64_t a, uint64_t b)
     return (uint64_t)(x % y);
 }
 
+/* The unsigned halves. wasm splits division into div_s/div_u and rem_s/rem_u,
+ * and both halves trap on a zero divisor - a plain C `/` on unsigned operands
+ * is not that, it is undefined behaviour (SIGFPE on x86). */
+uint32_t whale_udiv32(uint32_t a, uint32_t b)
+{
+    if (b == 0) {
+        sdiv32_trap = 1;
+        return 0;
+    }
+    return a / b;
+}
+
+uint32_t whale_urem32(uint32_t a, uint32_t b)
+{
+    if (b == 0) {
+        sdiv32_trap = 1;
+        return 0;
+    }
+    return a % b;
+}
+
+uint64_t whale_udiv64(uint64_t a, uint64_t b)
+{
+    if (b == 0) {
+        sdiv32_trap = 1;
+        return 0;
+    }
+    return a / b;
+}
+
+uint64_t whale_urem64(uint64_t a, uint64_t b)
+{
+    if (b == 0) {
+        sdiv32_trap = 1;
+        return 0;
+    }
+    return a % b;
+}
+
 int whale_div_trapped(void)
 {
     int t = sdiv32_trap;

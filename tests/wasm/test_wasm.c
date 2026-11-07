@@ -142,6 +142,49 @@ static const unsigned char CUSTOM_MODULE[] = {
  * and the upper three bytes were silently lost - which is what corrupted
  * es-module-lexer's offset table under Vite.
  */
+/* div_s / div_u / rem_s / rem_u, all on i32.
+ *
+ * The translator's opcode table had the signed and unsigned halves of
+ * division swapped: div_s ran a plain C `/` on the unsigned operand (no zero
+ * check either, so a zero divisor raised SIGFPE instead of trapping) and div_u
+ * called the signed helper. A negative dividend is what tells them apart, and
+ * it is also what every compiler emits div_s/rem_s for.
+ */
+static const unsigned char DIV_MODULE[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+    0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x1d, 0x04,
+    0x04, 0x64, 0x69, 0x76, 0x75, 0x00, 0x00,
+    0x04, 0x64, 0x69, 0x76, 0x73, 0x00, 0x01,
+    0x04, 0x72, 0x65, 0x6d, 0x75, 0x00, 0x02,
+    0x04, 0x72, 0x65, 0x6d, 0x73, 0x00, 0x03,
+    0x0a, 0x21, 0x04,
+    0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6e, 0x0b,
+    0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6d, 0x0b,
+    0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x70, 0x0b,
+    0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6f, 0x0b,
+};
+
+/* Exactly-on-the-edge memory access, one page.
+ *
+ * The translated check used to compare against `memsize - (width - 1)`, so a
+ * 1-byte access at address `memsize` and a 4-byte access at `memsize - 3` were
+ * let through - an out-of-bounds read/write the interpreter never performed.
+ * 65535 is the last valid byte of a one-page memory. The values below are the
+ * ones Node's WebAssembly produces for this module.
+ */
+static const unsigned char BOUND_MODULE[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x7f,
+    0x00, 0x03, 0x04, 0x03, 0x00, 0x00, 0x02, 0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x1d, 0x04, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x03, 0x6c, 0x64, 0x38, 0x00, 0x00, 0x04, 0x6c, 0x64, 0x33, 0x32, 0x00,
+    0x01, 0x03, 0x73, 0x74, 0x38, 0x00, 0x02, 0x0a, 0x1b, 0x03, 0x07, 0x00,
+    0x20, 0x00, 0x2d, 0x00, 0x00, 0x0b, 0x07, 0x00, 0x20, 0x00, 0x28, 0x02,
+    0x00, 0x0b, 0x09, 0x00, 0x20, 0x00, 0x20, 0x01, 0x3a, 0x00, 0x00, 0x0b,
+};
+
 static const unsigned char STORE_MODULE[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     /* types: (i32,i32)->(), (i32,f64)->(), (i32)->i32, (i32)->f64 */
@@ -604,6 +647,62 @@ int main(void)
             "a.st32(0, 0x11223344); b.st32(0, 0x55667788);\n"
             "a.ld32(0).toString(16) + ':' + b.ld32(0).toString(16)",
             "11223344:55667788", "two instantiations both store correctly");
+
+    /* ---- i32 division: signed and unsigned are not the same opcode ---- */
+    {
+        JSValue g5, dab;
+
+        g5 = JS_GetGlobalObject(ctx);
+        dab = JS_NewArrayBufferCopy(ctx, DIV_MODULE, sizeof(DIV_MODULE));
+        JS_SetPropertyStr(ctx, g5, "__divmod", dab);
+        JS_FreeValue(ctx, g5);
+
+        eval_and_check_string(ctx,
+            "var d = WebAssembly.instantiate(__divmod, {}).instance.exports;\n"
+            /* -1 / 2 is 2147483647 unsigned and 0 signed; -7 % 2 is 1 unsigned
+               and -1 signed. */
+            "d.divu(-1, 2) + ' ' + d.divs(-7, 2) + ' ' +\n"
+            "d.remu(-1, 2) + ' ' + d.rems(-7, 2)",
+            "2147483647 -3 1 -1", "i32 div/rem signed vs unsigned");
+
+        /* A zero divisor traps; it must not raise SIGFPE. Before the table was
+           fixed, div_s was a bare C division and killed the process here. */
+        eval_and_check_string(ctx,
+            "var d = WebAssembly.instantiate(__divmod, {}).instance.exports;\n"
+            "function t(f) { try { f(); return 'none'; }\n"
+            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "t(function(){ d.divs(1, 0) }) + ' ' + t(function(){ d.divu(1, 0) })",
+            "trap trap", "i32 division by zero traps");
+
+        /* INT_MIN / -1 overflows in C but traps in wasm. */
+        eval_and_check_string(ctx,
+            "var d = WebAssembly.instantiate(__divmod, {}).instance.exports;\n"
+            "function t(f) { try { f(); return 'none'; }\n"
+            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "t(function(){ d.divs(-2147483648, -1) })",
+            "trap", "i32 INT_MIN / -1 traps");
+
+    /* ---- the bounds check is exactly `addr + width <= memsize` ---- */
+    {
+        JSValue g6, bab;
+
+        g6 = JS_GetGlobalObject(ctx);
+        bab = JS_NewArrayBufferCopy(ctx, BOUND_MODULE, sizeof(BOUND_MODULE));
+        JS_SetPropertyStr(ctx, g6, "__boundmod", bab);
+        JS_FreeValue(ctx, g6);
+
+        eval_and_check_string(ctx,
+            "var b = WebAssembly.instantiate(__boundmod, {}).instance.exports;\n"
+            "function t(f) { try { f(); return 'none'; }\n"
+            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "t(function(){ b.ld8(65535) }) + ' ' + t(function(){ b.ld8(65536) }) +\n"
+            "' ' + t(function(){ b.ld8(65537) }) + ' ' + t(function(){ b.ld32(65532) }) +\n"
+            "' ' + t(function(){ b.ld32(65533) }) + ' ' + t(function(){ b.st8(65536, 1) })",
+            "none trap trap none trap trap", "bounds check off-by-one");
+    }
+
+    }
+
     }
 
     /* ---- cross-function calls, globals, wide signatures ---- */

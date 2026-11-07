@@ -8142,3 +8142,84 @@ l1 = (l1 + 1);
 2. **循环不变量**：`memsize - 0` 每次迭代都算，其实 TCC 也会提，但 `v2` 的
    比较两个操作数一个是 local 一个是 param，已经在寄存器里，提不动。
 3. `0xfc` 饱和截断：helper 和声明都在，只缺 switch 分支，整类落到 wasm3。
+
+# <166>: wasm 翻译器的两个真 bug（div/rem 符号对调、边界检查差一）
+
+用户说"继续，也可以从 note 里研究 JS 前端怎么优化然后借鉴"。去读 note 时先撞上
+了别的东西：`<165>` 里我为了压语句数改了操作数形态，而**操作数语义从来没被验证过**。
+一测就漏两个。
+
+## bug 1：i32/i64 的 div 与 rem，有符号和无符号对调
+
+`whale_wasm_c.c` 的 opcode 表把两个半区写反了：
+
+```c
+{ 0x6d, T_I32, "/", NULL, 0 },          /* div_s —— 但 T_I32 是 unsigned int */
+{ 0x6e, T_I32, NULL, "whale_sdiv32", 0 },   /* div_u —— 却是有符号除法 */
+{ 0x6f, T_I32, "%", NULL, 0 },          /* rem_s —— 同样是无符号 */
+{ 0x70, T_I32, NULL, "whale_srem32", 0 },   /* rem_u —— 有符号取余 */
+```
+
+i64 的 0x7f..0x82 一模一样。后果分两层：
+
+1. **符号错**：`i32.div_u(-1, 2)` 走有符号除法得 0（应为 2147483647）；
+   `i32.div_s(-7, 2)` 走无符号除法得 2147483644（应为 -3）。sm/l 各编译器
+   把负被除数交给 div_s/rem_s 是日常，所以真实模块里这**一定是错的**。
+2. **更糟：进程会死**。0x6d 是裸 C 的 `/`，除数是 0 时是未定义行为，x86 上是
+   **SIGFPE**。wasm 规定除零要 trap，而这里直接崩进程。
+
+修法：新增 `whale_udiv32/urem32/udiv64/urem64`（除零置 trap 标志后返回 0，与
+有符号版本同一套机制），表改成 div_s/rem_s → 有符号 helper，div_u/rem_u →
+无符号 helper；`helper_may_trap()`、helper 原型表、宿主符号注册表三处同步补上
+四项——**漏掉任何一处都会退化成"调用了不存在的符号"或"结果不再物化"**。
+
+## bug 2：边界检查差一，越界一个宽度
+
+`emit_bounds` 生成的是 `if (addr > memsize - (width - 1)) trap`。wasm 的规则
+是 `addr + width <= memsize`，即 `addr <= memsize - width`，所以**多放过了整整
+一个访问宽度**：一字节访问在 `addr == memsize` 通过，四字节访问在
+`memsize - 3` 通过。第一个翻译路径越界读写。
+
+用 Node 生成夹具（手写字节老是错，`temp/mkbound.py` 用 LEB 拼、先让 **Node 的
+WebAssembly 跑一遍确认夹具本身对**），一页内存 96 字节模块，六个用例：
+
+```
+改前 translated: ld8(65536)=none   ld32(65533)=none   st8(65536)=none
+     node/wasm3: ld8(65536)=trap   ld32(65533)=trap   st8(65536)=trap
+改后 translated: 与 node/wasm3 逐项一致
+```
+
+`inum(width - 1)` → `inum(width)`。顺带确认**守卫消除本身是对的**：
+`addr_is_static` 用的是 `addr + width <= 65536`，所以常量地址免检那条路一直正确，
+错的只有运行时比较。
+
+## 顺手建立的两条防线
+
+两个 bug 都进了 `tests/wasm/test_wasm.c` 常驻，并且都做了**负向对照**——把代码
+改回错误形态，确认测试真的红：
+
+```
+改回符号对调 : FAIL i32 div/rem signed vs unsigned: got 0 2147483644 1 -1
+              FAIL i32 INT_MIN / -1 traps: got none, expected trap
+改回 width-1 : FAIL bounds check off-by-one: got none none trap none none none
+```
+
+这一步不是形式主义：div/rem 的三条检查在改回错误后**都静默通过**过一次
+（我第一次跑 `grep div` 没输出，是因为测试根本没编译进去），不设负向对照就会
+以为修好了。
+
+## 教训
+
+`<165>` 的两轮优化全在**改语句形态换速度**，并且有 42%/34% 的实测收益——正因为
+收益真实，才更容易默认"值是对的"。**性能改动只验证"算得快"，不验证"算得对"，
+而翻译器的正确性原本只靠 opcode 覆盖率（不支持就退回 wasm3，谁都没查过支持的
+那些对不对）。** 建议后续每次动 opcode 表都补一条对照 wasm3/Node 的值测试。
+
+## 性能（两个 bug 修复后复测，无回退）
+
+| | base (HEAD) | 现在 |
+|---|---|---|
+| memsum 1MB x20 | 66 ms | **38 ms** (−42%) |
+| LCG 1M x20 | 53 ms | **35 ms** (−34%) |
+
+对比本轮优化前（未做栈提升）：114 / 99 ms。

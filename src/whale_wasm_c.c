@@ -72,6 +72,10 @@ extern float whale_bits_f32(unsigned int);
 extern double whale_bits_f64(unsigned long long);
 extern int whale_wasm_trapped(void);
 extern int whale_div_trapped(void);
+extern unsigned int whale_udiv32(unsigned int, unsigned int);
+extern unsigned int whale_urem32(unsigned int, unsigned int);
+extern unsigned long long whale_udiv64(unsigned long long, unsigned long long);
+extern unsigned long long whale_urem64(unsigned long long, unsigned long long);
 extern int whale_sdiv32(unsigned int, unsigned int);
 extern int whale_srem32(unsigned int, unsigned int);
 extern unsigned long long whale_sdiv64(unsigned long long, unsigned long long);
@@ -933,7 +937,9 @@ static int pop_node(FnCtx *f, WType expect)
 static int helper_may_trap(const char *name)
 {
     return name && (!strcmp(name, "whale_sdiv32") || !strcmp(name, "whale_srem32") ||
-                    !strcmp(name, "whale_sdiv64") || !strcmp(name, "whale_srem64"));
+                    !strcmp(name, "whale_sdiv64") || !strcmp(name, "whale_srem64") ||
+                    !strcmp(name, "whale_udiv32") || !strcmp(name, "whale_urem32") ||
+                    !strcmp(name, "whale_udiv64") || !strcmp(name, "whale_urem64"));
 }
 
 /* Emit a C binary operator for the token stream. */
@@ -955,10 +961,11 @@ typedef struct OpDef {
 static const OpDef ops[] = {
     /* i32 */
     { 0x6a, T_I32, "+", NULL, 0 }, { 0x6b, T_I32, "-", NULL, 0 },
-    { 0x6c, T_I32, "*", NULL, 0 }, { 0x6d, T_I32, "/", NULL, 0 },
-    { 0x6e, T_I32, NULL, "whale_sdiv32", 0 },
-    { 0x6f, T_I32, "%", NULL, 0 },
-    { 0x70, T_I32, NULL, "whale_srem32", 0 },
+    { 0x6c, T_I32, "*", NULL, 0 },
+    { 0x6d, T_I32, NULL, "whale_sdiv32", 0 },    /* div_s, traps */
+    { 0x6e, T_I32, NULL, "whale_udiv32", 0 },    /* div_u, traps on zero */
+    { 0x6f, T_I32, NULL, "whale_srem32", 0 },    /* rem_s, traps */
+    { 0x70, T_I32, NULL, "whale_urem32", 0 },    /* rem_u, traps on zero */
     { 0x71, T_I32, "&", NULL, 0 }, { 0x72, T_I32, "|", NULL, 0 },
     { 0x73, T_I32, "^", NULL, 0 },
     { 0x74, T_I32, NULL, "whale_shl32", 0 },
@@ -968,10 +975,11 @@ static const OpDef ops[] = {
     { 0x78, T_I32, NULL, "whale_rotr32", 0 },
     /* i64 */
     { 0x7c, T_I64, "+", NULL, 0 }, { 0x7d, T_I64, "-", NULL, 0 },
-    { 0x7e, T_I64, "*", NULL, 0 }, { 0x7f, T_I64, "/", NULL, 0 },
-    { 0x80, T_I64, NULL, "whale_sdiv64", 0 },
-    { 0x81, T_I64, "%", NULL, 0 },
-    { 0x82, T_I64, NULL, "whale_srem64", 0 },
+    { 0x7e, T_I64, "*", NULL, 0 },
+    { 0x7f, T_I64, NULL, "whale_sdiv64", 0 },    /* div_s, traps */
+    { 0x80, T_I64, NULL, "whale_udiv64", 0 },    /* div_u, traps on zero */
+    { 0x81, T_I64, NULL, "whale_srem64", 0 },    /* rem_s, traps */
+    { 0x82, T_I64, NULL, "whale_urem64", 0 },    /* rem_u, traps on zero */
     { 0x83, T_I64, "&", NULL, 0 }, { 0x84, T_I64, "|", NULL, 0 },
     { 0x85, T_I64, "^", NULL, 0 },
     { 0x86, T_I64, NULL, "whale_shl64", 0 },
@@ -1594,7 +1602,11 @@ static void emit_bounds_node(FnCtx *f, int addr, int width)
     op(OP_GT);
     id("memsize");
     op(OP_SUB);
-    inum(width - 1);
+    /* `addr + width <= memsize` is the rule, so the last legal address is
+       `memsize - width`, not `memsize - (width - 1)`. The off-by-one let a
+       1-byte access at exactly `memsize` through, and a 4-byte access at
+       `memsize - 3`. */
+    inum(width);
     ch(')');
     ch('{');
     kw(WK_RETURN);
@@ -2543,6 +2555,10 @@ static const Helper helpers[] = {
     { "int",                 "whale_wasm_trapped", "" },
     { "int",                 "whale_sdiv32",     "u,u" },
     { "int",                 "whale_srem32",     "u,u" },
+    { "unsigned int",        "whale_udiv32",     "u,u" },
+    { "unsigned int",        "whale_urem32",     "u,u" },
+    { "unsigned long long",  "whale_udiv64",     "U,U" },
+    { "unsigned long long",  "whale_urem64",     "U,U" },
     { "unsigned long long",  "whale_sdiv64",     "U,U" },
     { "unsigned long long",  "whale_srem64",     "U,U" },
     { "unsigned int",        "whale_shl32",      "u,u" },
@@ -3073,6 +3089,10 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
             { "whale_wasm_trapped", (void *)whale_wasm_trapped },
             { "whale_sdiv32", (void *)whale_sdiv32 },
             { "whale_srem32", (void *)whale_srem32 },
+            { "whale_udiv32", (void *)whale_udiv32 },
+            { "whale_urem32", (void *)whale_urem32 },
+            { "whale_udiv64", (void *)whale_udiv64 },
+            { "whale_urem64", (void *)whale_urem64 },
             { "whale_sdiv64", (void *)whale_sdiv64 },
             { "whale_srem64", (void *)whale_srem64 },
             { "whale_shl32", (void *)whale_shl32 },
