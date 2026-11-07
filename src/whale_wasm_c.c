@@ -1161,7 +1161,7 @@ static void emit_br(FnCtx *f, uint32_t depth)
  * Both passes must run the same stack effect. They used to diverge - pass 1
  * returned early on f->quiet without touching the stack at all - and pass 2
  * then failed with "value stack underflow" on a body pass 1 had accepted. */
-static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
+static void emit_br_if(FnCtx *f, uint32_t depth, int cond_node)
 {
     int target;
     struct Ctrl *c;
@@ -1192,7 +1192,7 @@ static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
             return;
         kw(WK_IF);
         ch('(');
-        put_reg(f, cond);
+        emit_expr(f, cond_node);
         ch(')');
         ch('{');
         if (c->kind == 3) {
@@ -1211,7 +1211,7 @@ static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
 
     kw(WK_IF);
     ch('(');
-    put_reg(f, cond);
+    emit_expr(f, cond_node);
     ch(')');
     ch('{');
     if (c->kind == 3) {
@@ -1425,13 +1425,21 @@ static void emit_loop_check(FnCtx *f)
     snprintf(nm, sizeof(nm), "v%d", f->poll_reg);
     kw(WK_IF);
     ch('(');
-    /* `--vN` has no prefix-decrement token in the token interface, so the
-       decrement is spelled as a subtraction, which the backend folds. */
+    ch('(');
+    /* The decrement goes *inside* the condition. Written as its own statement
+       it is a store that the comparison then has to load back, and this
+       translator's backend rebuilds its register state at a statement
+       boundary - so the counter would leave and re-enter a register on every
+       back edge of every loop. `--vN` has no prefix-decrement token here, so
+       it is spelled as a subtraction of one. */
     id(nm);
     ch('=');
     id(nm);
     op(OP_SUB);
     inum(1);
+    ch(')');
+    op(OP_EQ);
+    inum(0);
     ch(')');
     ch('{');
     id(nm);
@@ -1657,14 +1665,14 @@ static void translate(FnCtx *f)
             uint8_t bt = rd_u8(f);
             WType rt = (bt == 0x7f) ? T_I32 : (bt == 0x7e) ? T_I64 :
                        (bt == 0x7d) ? T_F32 : (bt == 0x7c) ? T_F64 : T_NONE;
-            int cond = popreg(f, T_I32);
+            int cond = pop_node(f, T_I32);
 
             if (!f->ok || !ctrl_push(f, 2, rt != T_NONE, rt))
                 return;
             if (!f->quiet) {
                 kw(WK_IF);
                 ch('(');
-                put_reg(f, cond);
+                emit_expr(f, cond);
                 ch(')');
                 ch('{');
             }
@@ -1741,7 +1749,7 @@ static void translate(FnCtx *f)
         }
         case 0x0d: {    /* br_if */
             uint32_t d = rd_u32(f);
-            int cond = popreg(f, T_I32);
+            int cond = pop_node(f, T_I32);
 
             if (!f->ok)
                 break;
