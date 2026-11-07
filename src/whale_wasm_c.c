@@ -828,6 +828,14 @@ static void emit_expr(FnCtx *f, int nid)
     case N_CALL2:
         emit_expr_call2(f, n);
         break;
+    case N_CALL1:
+        /* A one-argument helper: the saturating truncations are the only users,
+           and they clamp instead of trapping, so they stay in the tree. */
+        id(n->name);
+        ch('(');
+        emit_expr(f, n->a);
+        ch(')');
+        break;
     case N_NOT:
         ch('(');
         ch('!');
@@ -2060,6 +2068,44 @@ static void translate(FnCtx *f)
             ch(';');
             break;
         }
+        case 0xfc: {    /* saturating truncations, sub-opcodes 0..7 */
+            uint32_t sub = rd_u32(f);
+            WType from, to;
+            const char *fn;
+            int a, r;
+
+            /* 0 i32.trunc_sat_f32_s  1 _u  2 f64_s  3 f64_u
+               4 i64_sat_f32_s        5 _u  6 f64_s  7 f64_u
+               `to64` is sub >= 4, `from_f32` is (sub & 2) == 0, and the sign
+               is the low bit - the numbering is by halves, like the rest. */
+            if (sub > 7) {
+                char msg[64];
+
+                snprintf(msg, sizeof(msg), "unsupported opcode 0xfc %u",
+                         (unsigned)sub);
+                fail(f, msg);
+                return;
+            }
+            to = (sub >= 4) ? T_I64 : T_I32;
+            from = (sub & 2) ? T_F64 : T_F32;
+            if (sub >= 4) {
+                fn = (sub & 1) ? "whale_trunc_sat64_u" : "whale_trunc_sat64_s";
+            } else {
+                fn = (sub & 1) ? "whale_trunc_sat32_u" : "whale_trunc_sat32_s";
+            }
+            /* These do not trap - they clamp - so unlike the trapping
+               truncations the result stays a tree and is inlined. */
+            a = pop_node(f, from);
+            if (!f->ok)
+                return;
+            r = new_node(f, N_CALL1, to, a, 0, 0, fn, 0, 0.0);
+            if (r < 0)
+                return;
+            if (push_node(f, to, r) < 0)
+                return;
+            break;
+        }
+
         case 0xa8: case 0xa9: case 0xaa: case 0xab:
         case 0xae: case 0xaf: case 0xb0: case 0xb1: {
             int to64 = (opcode >= 0xae);
