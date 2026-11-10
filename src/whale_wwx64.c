@@ -1995,6 +1995,11 @@ static void wwx64_fold_const_locals(WWT *w)
             break;
         }
     }
+    /* -1 = no definition seen yet, -2 = seen but not a usable literal,
+       >= 0 = the node id of the literal. Three states, not two: with -1
+       meaning both "unseen" and "unusable" a local that is first assigned a
+       non-literal and later a literal would classify as constant, and the
+       rewrite below would bake the second value into the first use. */
     cval = (int *)malloc((size_t)(w->var_count > 0 ? w->var_count : 1) * sizeof(int));
     if (!cval)
         return;
@@ -2010,13 +2015,13 @@ static void wwx64_fold_const_locals(WWT *w)
             continue;
         if (s->k < 0 || s->k >= w->var_count)
             continue;
-        n = (s->a >= 0 && s->a < w->nn) ? &w->nodes[s->a] : NULL;
-        if (!n || (n->op != WN_CONST && n->op != WN_ICONST)) {
-            cval[s->k] = -1;           /* a non-literal definition: give up */
+        if (cval[s->k] != -1) {
+            cval[s->k] = -2;           /* a second definition: give up */
             continue;
         }
-        if (cval[s->k] != -1) {
-            cval[s->k] = -1;           /* a second definition: give up */
+        n = (s->a >= 0 && s->a < w->nn) ? &w->nodes[s->a] : NULL;
+        if (!n || (n->op != WN_CONST && n->op != WN_ICONST)) {
+            cval[s->k] = -2;           /* a non-literal definition: give up */
             continue;
         }
         /* the defining statement has to be in the straight-line prologue */
