@@ -8657,3 +8657,21 @@ body 起点处的局部声明是 `126 x 0x02` 那种误读——真实是 `local
 ### 一个测量方法上的坑
 
 `node perftest/main.js` 的引擎一栏对比的是**整体**，而整体里大半 case 走解释器；要判断 JIT 的真实状态必须逐 case 看 `[bail-step]`。同理 `node -e` 在这个环境的 stdout 是坏的（`Error: open EISDIR`），探针脚本要写成文件再跑。
+
+### <172> 补充：三层开销的分解（fib(26)×20，同一台机器）
+
+| 形态 | 耗时 | 说明 |
+|---|---|---|
+| 手写 C `fib`（gcc -O2） | **6ms** | 理论下限 |
+| 生成的 `whale_jit_core_1`（gcc -O2） | **17ms** | 代码形态的代价：3x |
+| 同一份 core 经 TinyCC | **80-104ms** | TinyCC 代码质量：再 5x |
+| wwx64 直发机器码 | **48ms** | 比 TinyCC 好 1.7x，离 gcc 还差 3x |
+
+生成的 core 本身已经是理想形态——两次递归都是直接调 `whale_jit_core_1`，prologue 只有 `JS_WhaleVarRefPval` 和 `JS_WhaleCheckStack` 两次 helper 调用，没有任何引擎往返。所以 17ms 与 6ms 的差是**表达式折叠留下的临时变量和 `_wsv[]` 数组**，而 80ms 与 17ms 的差是 **TinyCC 的寄存器分配**（它按求值深度 spill，不是按活跃区间）。
+
+**wwx64 下一步的空间就在这里**：它已经绕开 TinyCC 拿到 1.7x，但离 gcc 的 17ms 还有 3 倍。先要让它接管更多函数（本轮刚放开闭包槽准入），再谈分配质量。
+
+### 撤回的两处改动（没有实测支撑）
+
+- `mod` 的非数值降级：让 props_diff 从解释器变成编译，但耗时 19-25ms vs 基线 18-22ms，**无可测收益**；留着只是增加变量，已回退。
+- `WHALE_VSER_MAX` 64→8：fib 84-107ms，与改前无差别，说明 `_wsv[]` 的栈分配不是瓶颈。
