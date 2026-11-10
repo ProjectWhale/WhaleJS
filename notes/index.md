@@ -553,3 +553,14 @@ Reverted to 38579bc; both findings are recorded rather than half-fixed.- `<56>` 
 **后记（同日）**：这个"不做"的判断是错的。先把"读 TCC 生成的 C"这一步补上，发现 **TinyCC 路径的折叠发生在生成器里**（`_wv0 = ((L0+L1)*3.5 - 4.5)/7 + ...` 是编译期算好的常量，循环体被展开 4 倍只剩 `I6=I6+1; L5=_wv1`），于是"gcc 会折叠而 wwx64 不会"变成了"**TCC 后端会折叠而 wwx64 不会**"——那就该追。两遍保守的 pass（`wwx64_fold_const_locals`：唯一 def + 字面量 + 位于第一个跳转目标之前；`wwx64_fold_const_stmts`：整棵子树是 `+ - * /` 常量、且不碰整型节点）把 nested 从 **99ms 降到 19-24ms**（TCC 15-16），check 不变。**教训：判"不可比/不做"之前，先确认对手的快是不是来自同一层。**我之前只读了 gcc 的汇编就下了结论，漏掉了真正的参照物——TCC 生成的 C。
 
 <175>(SOLVED): **wwx64 常量传播 —— nested 的 6 倍回退归零（99ms → 19-24ms）**。`<174>` 判"不做"是错的，错在**只读了 gcc 的汇编就下结论**。补上"读 TCC 生成的 C"这一步后，参照物换成了对的：TinyCC 路径的折叠发生在**生成器里**——`_wv0 = ((L0+L1)*3.5 - 4.5)/7 + ...` 是编译期算好的常量，循环体还被展开 4 倍，只剩 `I6=I6+1; L5=_wv1`。所以不是"gcc 太快不可比"，而是"**TCC 后端会折叠而 wwx64 不会**"，该追。两遍保守 pass：① `wwx64_fold_const_locals` 把 `WN_LOC` 读改写成字面量，条件是**唯一 def + 该 def 存的是字面量 + 该 def 位于第一个跳转目标之前**（保证在直线 prologue、不会被回边重跑）；② `wwx64_fold_const_stmts` 在整棵子树可编译期求值时把它折成一个常量，**只接受 `+ - * /` 且拒绝整型标记节点**（整型算术会回绕，回绕的值不能静默烤进去）。求值顺序与运行时完全一致（同样的 `a op b`、同样的 double 域），所以逐位相同。结果 **nested 99ms → 19-24ms**（TCC 15-16），check 不变。至此 wwx64 接管的 **11 个 case 全部达到或反超 TinyCC**。正确性用 25 个 case 的 check 值逐一对照 TinyCC（25/25 一致）+ `whale_test`/`whale_wasm_test` 两种后端各跑一遍。**教训：判"不可比/不做"之前，先确认对手的快是不是来自同一层。**
+
+<176>(诊断+结论): **wwx64 未接管的 14 个 case 的真实构成**。之前一直笼统地说"只覆盖数值子集，数组/对象进不来"，这次把 opcode 打出来验证：拒绝是**静默的**，所以每次都要临时加诊断。把它做成 `WHALE_WWX64_DBG` 下的常驻打印（`[wwx64-walk] no case for op=N pos=P`）后，一条命令就能回答：
+
+| case | opcode | 名字 |
+|---|---|---|
+| arr_methods / array / list_reconcile / nested2d / string | 38 | `array_from` |
+| object / objshape / props_diff | 11 | `object` |
+| closure | 231 | `put_var_ref0` |
+| sieve | 56 | `get_var` |
+
+**结论是：不是一堆小缺口，是一个特性**——数组和对象访问，而 wwx64 的 IR（`WN_CONST/ICONST/ARG/LOC/CREF/TEMP/BIN/TOI32/NEG/NOT/LNOT/SELF/SELFCALL`）里根本没有内存访问节点，`em_dbl` 也只管理 XMM 寄存器。要让这些进来，得新增节点类型 + 在发射器里实现 GPR 地址计算、边界检查、JSValue tag 分支——和 TinyCC 路径那份 100 多行的 `OP_get_array_el` 等价，是独立一轮工程。`get_var`/`put_var_ref0` 是仅有的两个便宜项，但只有在别的东西让那些函数可达之后才值得做。**顺带纠正一个说法**：`sieve`/`object`/`string` 的函数**是被编译过的**（`whale_jit_fn_1`/`_2` 都在），失败的是顶层 `<eval>` 脚本；说"这些 case 没编译"不准确。
