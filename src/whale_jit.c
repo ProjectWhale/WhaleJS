@@ -1283,6 +1283,21 @@ static int    go_len;
 static int    *whale_out_tok = go_tok;
 static double *whale_out_num = go_num;
 static int    *whale_out_len = &go_len;
+/* A conditional jump whose target label is the next thing emitted is no jump:
+   `if (c) goto L; L:` runs L either way, and `c` here is a pure expression (a
+   slot read, a comparison), so both can go. QuickJS produces this shape around
+   the nil check that fronts a typed-array access, which put a
+   JS_WhaleObjSlotIsNil call on every element of sieve's inner loop.
+
+   The test is the token-stream length, not the bytecode distance: `tgt` and
+   `pos` can sit several non-emitting instructions apart. If nothing was
+   emitted between the jump and the label, `whale_out_len` is unchanged and the
+   jump is provably the last thing in the stream, so truncating back to
+   `expire_before` removes exactly it and nothing else. Length only grows, so a
+   match cannot miss an intervening emission. */
+static int whale_selfjump_tgt = -1;   /* -1: no candidate */
+static int whale_selfjump_after;      /* output length right after the jump */
+static int whale_selfjump_before;     /* output length right before it */
 
 /* ---- loop buffering ------------------------------------------------------
  * A loop body is built in its own buffer and emitted in one go. Nothing is
@@ -6819,6 +6834,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             fprintf(stderr, "[wwx64] core #%d taken over, wrapper stays TinyCC\n",
                     whale_core_native_id);
     }
+    whale_selfjump_tgt = -1;
     whale_last_atom_slot = -1;  /* reset per compile: slots are reused */
     whale_last_atom = -1;
     whale_const_kind = WHALE_CONST_NONE;
@@ -8979,6 +8995,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                to materialise, and asking for one emits `v[k] = () ;`, which TinyCC
                refuses. That is exactly the shape a `catch` produces, since it parks
                undefined where the handler will look for the exception. */
+            if (whale_selfjump_tgt == pos && *whale_out_len == whale_selfjump_after) {
+                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */
+                whale_selfjump_tgt = -1;
+            }
             fold_materialize_live(sp, cur, var_count);
             {
                 int fm = fold_mark();
@@ -13838,9 +13858,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    edge, so this edge has to write the name the join will read -
                    the canonical slot variable, see fold_materialize_live. */
                 fold_materialize_live(sp - 1, cur, var_count);
+                whale_selfjump_before = *whale_out_len;
                 fm = fold_mark();
                 wk(JS_WK_IF); wt('('); fold_inline(sp - 1); wt_op(is_true ? JS_OP_NE : JS_OP_EQ); wt_int(0); wt(')'); wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                 fold_commit(fm);
+                whale_selfjump_tgt = tgt;
+                whale_selfjump_after = *whale_out_len;
                 sp--;
                 /* the edge leaving this jump defines the target state */
                 if ((tgt >= 0) && (tgt <= len) && (!seen[tgt])) {
