@@ -567,11 +567,11 @@ Reverted to 38579bc; both findings are recorded rather than half-fixed.- `<56>` 
 
 <177>(不作+记录): **`put_var_ref*` 是 wwx64 唯一缺的闭包能力，但只值 10ms**。`closure` 卡在 `op=231 (put_var_ref0)`。wwx64 已有对称的读（`WN_CREF` + `get_var_ref*`，只支持前 4 个槽且只在 `whale_assume_self` 读法下接受自递归），写只差一个 case：TinyCC 那边是「tag 检查后写 cell 的 float64」（10 行，`_p<idx>->u.float64 = v; _p<idx>->tag = 8;`）。**不做**，因为要加 `WS_STORE_CREF` 语句类型并同步三处（`wwx64_collect` 的 def 记录、`wwx64_collect_uses` 的 use 记录、`wwx64_allocate` 的活跃区间），而它只让 1 个 10ms 的 case 进得来。**判断依据**：缺口"看起来小"不等于"该做"——要看它能救回多少时间和多少 case。同类里 `get_var`(56) 也便宜，但 `sieve` 上它是 `new Uint8Array` 的构造器查找，紧接着就要对象槽和类型化数组指针缓存，所以单独补它没有意义。**真正值得做的一轮是数组/对象访问**（`array_from` 5 个 + `object` 3 个 case），那要新增 IR 节点并在发射器里实现 GPR 地址计算、边界检查、JSValue tag 分支。
 
-<178>(不作+记录): **TinyCC 路径的死分支 `if (cond) goto L; L:` —— 找到了形状但没抓到产生点，且收益不可验证**。`sieve` 生成的 C 里 4 处（全在内层循环）：
+<178>(SOLVED，同日推翻"不作"): **TinyCC 路径的死分支 `if (cond) goto L; L:`**。`sieve` 生成的 C 里 4 处（全在内层循环）：
 
 ```c
 if ( ( JS_WhaleObjSlotIsNil ( ctx , 2 , 0 ) ) != 0 ) goto L32 ;
 L32 : if ( ! _wsc . oi [ 2 ] ) { ... }
 ```
 
-跳转目标就是紧邻的下一条语句，跳与不跳等价，所以那个 `JS_WhaleObjSlotIsNil` 调用是**每元素白付一次**。它在 `if_false`/`if_true` 的生成点（`whale_jit.c` 约 13842，`wk(JS_WK_IF); ...; wk(JS_WK_GOTO); wt_slot("L", tgt)`）加上 `if (tgt != pos + sz)` 守卫——**没命中**：`tgt` 与当前 `pos` 之间还有不产生输出的指令，所以 `pos + sz != tgt`。正确的判据得是「这个标签是否紧接我上一次的输出」，那要动 token sink 的截断（`JS_WhaleTokSinkTruncate`）回滚已发出的 `if (...) goto`。**未提交**，两个原因：① 判据没写对就提交等于没验证；② 更关键的是 **`sieve` 这个 case 的测量方差 ±25%**（同一二进制连续跑：122/125/128/130/174ms，另一批 162~186ms），省下的几毫秒完全淹没在噪声里——**没法证明它有效**。下次要做，先给 `sieve` 换一个方差小的度量（加大 `n` 或跑更多次取最小值），再动生成器。
+跳转目标就是紧邻的下一条语句，跳与不跳等价，所以那个 `JS_WhaleObjSlotIsNil` 调用是**每元素白付一次**。它在 `if_false`/`if_true` 的生成点（`whale_jit.c` 约 13842，`wk(JS_WK_IF); ...; wk(JS_WK_GOTO); wt_slot("L", tgt)`）加上 `if (tgt != pos + sz)` 守卫——**没命中**：`tgt` 与当前 `pos` 之间还有不产生输出的指令，所以 `pos + sz != tgt`。正确的判据得是「这个标签是否紧接我上一次的输出」，那要动 token sink 的截断（`JS_WhaleTokSinkTruncate`）回滚已发出的 `if (...) goto`。**未提交**，两个原因：① 判据没写对就提交等于没验证；② 更关键的是 **`sieve` 这个 case 的测量方差 ±25%**（同一二进制连续跑：122/125/128/130/174ms，另一批 162~186ms），省下的几毫秒完全淹没在噪声里——**没法证明它有效**。**后记（同日）**：按自己写下的下一步做完了。① 先换度量：`temp/sieve_lowvar.js` 跑 40 次 `sieve(300000)` 取**最小值**，同一二进制三次都是 `best=5`——方差问题解决。② 判据换成**输出长度**而不是字节码距离：`tgt` 与 `pos` 之间可以隔着几条不产生输出的指令，所以 `tgt == pos + sz` 一个都抓不到（上一版就是这样白改的）；改成「发出 `if...goto` 后记下 `whale_out_len`，发 `L<tgt>:` 时若长度没变，则那条 goto 一定是流的最后一个东西，截断回记录值」。长度单调递增，所以匹配成功就**证明**中间没有输出，不会误删。P.S. 这里还有个我自己踩的坑：第一次改完自跳数是 4（没变），`sieve` 还从 121 变到 172——但回退后重测是 167~186，**那一批数字整体偏高，和改动无关**；正是因为没有低方差度量，才差点把一个无效改动当成回归，也差点把同样的噪声当成收益。**结果**：自跳 4→0，`sieve` best 5→2~3（1.7x）、perftest 121→69ms，`props_diff` 26→19、`object` 40→35、`string` 16→13、`objshape` 143→139；25 个 check 全一致，`fib`/`loop_sum` 用 40 次最小重测确认是噪声（loop_sum best 107 vs 108）。
