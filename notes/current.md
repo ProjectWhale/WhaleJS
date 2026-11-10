@@ -8420,3 +8420,61 @@ whale wasm: 4 function(s) kept the interpreter (0 unsupported opcode,
 打好的绑定侧改动连同想撤掉的一起抹了，之后靠重新按序应用 8 个补丁才回到全绿。
 补丁脚本留在 `temp/patch_reentry*.py`，但更该做的是把"哪些改动属于哪个提交"
 说清楚，而不是靠重放。
+
+## <167> 补充 2：mix64 的展开收尾形状——定位到规则，但没能验证，已回滚
+
+本轮想修掉 `mix64`（结果正确但走解释器）。**反汇编真实模块后找到了真正的规则问题**，
+但**没能构造出能验证它的用例**，所以**没有提交**——把发现留在这里。
+
+### 找到了什么
+
+反汇编 emcc 的 `mix64` 本体（`temp/emccshift.wasm`，body 自 offset 375 起）：
+
+```
+  1 loop      bt=0x7e    ← 外层 loop 声明了 i64 结果类型
+  3 block     bt=0x40
+ 42 loop      bt=0x40
+136 br_if 0             ← 回边，跳到内层 loop
+142 br_if 1             ← 跳到外层 loop（depth 3 → target 是外层 loop）
+144 end
+186 end                 ← 外层 loop 结束
+187 local.get 0         ← 唯一一次 fall-through 交付结果
+```
+
+`br_if 1`（在 depth 3）的 target 是**外层 loop**。而 `emit_br`/`emit_br_if` 只看
+`c->has_result`，对 `block`/`if`/`loop` 一视同仁地要求栈上有个值：
+
+```c
+if (c->has_result) {
+    ...
+    r = materialize(f, f->stk_node[f->sp - 1]);   /* 对 loop 目标是错的 */
+    put_assign(f, c->result_reg);
+```
+
+**wasm 里 `br` 到 loop 标签携带的是 loop 的「参数」，不是「结果」**——loop 的 label type
+是它的参数表，而 clang 生成的 loop 参数表是空的。所以对 loop 目标不该弹任何值。
+旧行为会把栈底下一个不相干的值写进 `result_reg`。
+
+### 为什么没提交
+
+1. **改了但没有可观测效果**：加 `&& c->kind != 1` 后，`mix64` 的 `n=1..3` vs `n=10`
+   分叉**一模一样**，普查计数也**完全没变**（说明测试集里没有任何用例走这条路径）。
+2. **放宽 `close_ctrl` 那一半有洞**：去掉「loop 带结果类型一律拒绝」之后，改成用
+   `result_written` 标志判断"是否已交付"。但我推理出这个标志**太宽松**——一个
+   **不携带值的 br** 也会把标志置 1，于是"fall-through 没交付"就不再报错了，而那
+   正是要拦住的形状（sha256 那种"body 总是从 br 离开、但类型仍写了结果"）。
+   我没有用例能证明或证伪这一点。
+3. **准则**：错的代码比慢的代码糟得多（`<167>` 就是这句话撑住的）。**没验证的
+   codegen 改动不提交**。
+
+### 下一次从哪开始
+
+- 先构造一个**能到达这条规则**的最小模块：`loop (result i64)` 的 frame 里有一个
+  `br_if 0`（不携带值）和一个 fall-through 交付。我这次的两次尝试都**因为自己手写
+  bytecode 的编码错误被 Node 拒绝**，与翻译器无关：
+  - body 的 size 只算了 code 段，没算 local 声明段 → `section was shorter than expected`；
+  - `local.get; br 0` 之后 loop 的 result 留在栈上，而外层 block 没有结果类型 →
+    `expected 0 elements on the stack for fallthru, found 1`。
+  正确的形状应当让 loop **直接是函数体里的那一层**（函数的 frame 就是 kind 3，
+  结果直接作为返回值），或者让外层 block 也声明同样的结果类型。
+- 用 `temp/emccshift.wasm` 的 375 偏移那份真实 body 当参考，不要在脑子里推。
