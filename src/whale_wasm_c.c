@@ -1817,14 +1817,10 @@ static void emit_call_direct(FnCtx *f, uint32_t idx, int is_return)
         fail(f, "callee signature not representable");
         return;
     }
-    /* An imported function is dispatched by wasm3 through the import
-       mechanism, and it has no row in the signature table, so it cannot be a
-       re-entry target. It keeps the old refusal. */
-    if (f->mod->imported[idx]) {
-        g_call_blocked[f->func_index] = 1;
-        fail(f, "call to an imported function");
-        return;
-    }
+    /* An imported function is dispatched by wasm3 through its import mechanism.
+       It has no exported name, so a name lookup cannot reach it - but it does
+       own an index in the module's function space, and re-entry goes by index.
+       So it is a re-entry target like any other untranslated callee. */
     if (!f->mod->translated[idx]) {
         if (!g_allow_reentry) {
             /* Still in the fixpoint: refuse so the binding retries this caller
@@ -3190,6 +3186,9 @@ void JS_WhaleWasmModuleSetGlobal(void *mod, int index, int type)
         m->nglobals = index + 1;
 }
 
+/* An imported function has a signature row but no wasm body: the code section
+   does not mention it, so the fixpoint never offers it. Marking it keeps the
+   two apart where that matters. */
 void JS_WhaleWasmModuleMarkImported(void *mod, int index)
 {
     WasmCModule *m = mod;

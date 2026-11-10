@@ -8521,3 +8521,48 @@ FAIL memory.grow then access: exception TypeError: wasm trap: out of bounds or i
 签名字母（指针返回需要新字母 `b` = `unsigned char *`）、宿主符号注册表。
 **漏任何一处，生成的 C 编译失败，函数静默退回 wasm3** —— 而值仍然正确，所以不会
 有任何测试报警。这是 `<167>` 那条"失败必须可见"的又一次印证。
+
+## <169>: import 调用进入原生路径（65 次拒绝归零，91 → 1 个函数）
+
+这是最大的一块：**65 次 "call to an imported function"**。它一直是显式拒绝，理由是
+"import 由 wasm3 通过自己的分发机制处理，没有导出名可查"。
+
+那个理由**对名字调用成立，对索引调用不成立**。`m3_FindFunctionIn` 只解析导出名，
+但 `Module_GetFunction(module, index)` **直接按索引取**，而 import 正好占据函数索引
+空间的前 `numFuncImports` 个槽。所以 re-entry 改成按索引取 + `CompileFunction`，
+import 就和"被拒的兄弟函数"完全一样了。
+
+配套的两件事：
+- **import 的签名**：模块表原来只给代码段定义的函数填 `sig[]`，import 读出来
+  `nparams = 0`，于是生成的调用**不传任何实参**。现在保留 import 段的 type index
+  并在 fixpoint 前填好。
+- **异常优先于 trap**：`wasm_call_native` 里先查 `core->pending_exc` 再查
+  `whale_wasm_trapped()`。生成代码把失败的 re-entry 变成 trap，若不先查，
+  import 抛出的真实异常会被换成 "wasm trap: out of bounds or integer divide"。
+
+### 一个我自己造出来的回归
+
+改 memgrow 时那次"替换 entry 处三行"的操作，**把 `whale_wasm_set_reentry(...)` 一并
+删掉了**，而它当时就在同一个位置。症状是 import 的 re-entry 分支明明走到（`allow=1`、
+签名非空），运行时却永远回调不到——`whale_reentry_impl` 是空的，`whale_wasm_reentry`
+直接返回 1 然后 trap。
+
+**这是"用一个定位块替换多行"的典型代价**：块里混了两件无关的事（install 回调 +
+install 内存增长），我按后者写锚点，前者静默消失。诊断靠的是打点：先确认决策输入
+（`translated/imported/nparams/allow`），发现输入全对，就说明问题在决策之后——
+于是去查回调注册，直接对上了。
+
+### 结果
+
+91 → **1** 个函数保留解释器。唯一剩下的：
+
+```
+whale wasm: 1 function(s) kept the interpreter (0 unsupported opcode,
+            0 a call to an untranslated callee, 1 other);
+            last: i64.eqz in a shape the translator does not model yet at +142
+```
+
+就是 `<167>` 补充 2 里那个 `mix64` 的展开收尾循环——规则已定位（`br` 到 loop 标签
+携带参数而非结果），但还没有能验证它的最小模块。
+
+性能无回退：memsum 37ms / LCG 37ms（best of 3）。

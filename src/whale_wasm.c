@@ -983,12 +983,22 @@ static int wasm_call_native(JSContext *ctx, WasmFn *wf, int argc,
     wasm_globals_load(core);
     g_reentry_core = core;
     g_call_ctx = ctx;
+    whale_wasm_set_reentry(wasm_reentry_call);
     whale_wasm_set_memgrow(wasm_memgrow);
     ((void (*)(unsigned long long *, unsigned long long *, unsigned char *,
                unsigned int, unsigned long long *))wentry)(
         args, &rslot, mem, (unsigned int)memsize, core->globals);
     g_call_ctx = NULL;
     wasm_globals_store(core);
+
+    /* An exception thrown by an import is the real error and is already on the
+       context. Check it before the trap flag: the generated code turns a
+       failed re-entry into a trap, so without this the import's exception
+       would be replaced by a generic trap message. */
+    if (core->pending_exc) {
+        core->pending_exc = 0;
+        return -1;
+    }
 
     if (whale_wasm_trapped() || whale_div_trapped()) {
         /* An interrupt stops a translated loop by returning through the trap
@@ -1402,6 +1412,9 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
     const uint8_t *global_sec = NULL;
     uint32_t func_count = 0;
     uint32_t imported_funcs = 0;
+    /* The type index of each function import, in import order - the
+       translator needs the signature to emit a call to one. */
+    static uint32_t imported_types[512];
     uint32_t imported_globals = 0;
     static int imported_global_type[128];
     NativeFn *tab;
@@ -1458,7 +1471,12 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
             ir.p += flen;                       /* skip the field name */
             kind = *ir.p++;
             if (kind == 0) {            /* function import */
-                (void)wasm_uleb(&ir);   /* type index */
+                uint32_t ti = wasm_uleb(&ir);
+
+                /* Keep it: the translator needs the signature to be able to
+                   emit a call to this import. */
+                if (imported_funcs < 512)
+                    imported_types[imported_funcs] = ti;
                 imported_funcs++;
             } else if (kind == 1) {     /* table */
                 uint8_t elem = *ir.p++;
@@ -1562,6 +1580,30 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
             int pass;
 
             tmod = JS_WhaleWasmModuleNew((int)(func_count + imported_funcs));
+            /* An import's signature, so a `call` to one can be emitted. */
+            if (tmod && type_sec) {
+                uint32_t ii;
+
+                for (ii = 0; ii < imported_funcs && ii < 512; ii++) {
+                    uint32_t ti2 = imported_types[ii];
+                    int np2, nr2, jj;
+                    int pi2[8], ri2[4];
+
+                    if (ti2 >= type_count || ti2 >= 512)
+                        continue;
+                    np2 = t_pc[ti2];
+                    nr2 = t_rc[ti2];
+                    if (nr2 > 1)
+                        continue;
+                    for (jj = 0; jj < np2; jj++)
+                        pi2[jj] = t_params[ti2][jj];
+                    for (jj = 0; jj < nr2; jj++)
+                        ri2[jj] = t_ret[ti2][jj];
+                    JS_WhaleWasmModuleSetFunc(tmod, (int)ii, pi2, np2, ri2, nr2,
+                                              "");
+                    JS_WhaleWasmModuleMarkImported(tmod, (int)ii);
+                }
+            }
             /* Imports occupy the first entries of the index space and have no
                wasm body; the translator has to know, because a `call` to one
                cannot be re-entered into. */
@@ -2131,7 +2173,6 @@ static int wasm_reentry_call(unsigned int func_index,
                              unsigned long long *result)
 {
     WasmCore *core = g_reentry_core;
-    char name[48];
     IM3Function f = NULL;
     const void *argp[8];
     void *retp[1];
@@ -2142,14 +2183,15 @@ static int wasm_reentry_call(unsigned int func_index,
 
     if (!core || !core->mod || (int)func_index >= core->native_count)
         return 1;
-    /* The symbol the translate step gave this index is what wasm3 named it, so
-       the lookup is by the same string the translated code would have called. */
-    if (!core->native[func_index].sym[0])
+    /* By index, not by name. An imported function has no exported name - wasm3
+       reaches it through the import dispatch - but it does own a slot in the
+       module's function space, which is what the module table hands back. Going
+       by name was why a call to an import could not leave the interpreter. */
+    f = Module_GetFunction(core->mod, func_index);
+    if (!f)
         return 1;
-    snprintf(name, sizeof(name), "%s", core->native[func_index].sym);
-
-    r = m3_FindFunctionIn(&f, core->mod, name);
-    if (r || !f)
+    r = CompileFunction(f);
+    if (r)
         return 1;
 
     nres = (int)m3_GetRetCount(f);
