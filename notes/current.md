@@ -8352,3 +8352,71 @@ bug**：`mix64` 的计次循环被 clang 展开成 8 份 + 一个收尾循环，
   wasm3），而不是整函数放弃 —— 这与 `emit_call_direct` 里
   `g_call_blocked` 的注释是同一条线索。
 - `mix64` 的展开收尾循环是下一个具体缺口，已有 `n=1,2,3 vs n=10` 的判据。
+
+## <167> 补充：re-entry 落地——级联 45 → 0，全测试通过
+
+`<167>` 的普查里 **45 次"call to a function that is not translated"** 是最大单项，
+而且它**不是翻译器读不懂**：一个函数被拒，所有调用它的函数跟着被拒，再连累它们的
+调用者。所以真正的缺口是"翻译代码能不能回调 wasm3"，不是新 opcode。
+
+### 做法：re-entry 当作第二阶段，不是第一选择
+
+第一版把 re-entry 当成"被调函数没翻译就直接回调"——**这破坏了 fixpoint**：
+`outer` 调定义在它后面的 `inner`，第一轮看到 `inner` 未翻译，就给 `outer` 生成
+re-entry 调用；而 re-entry 是 wasm3 调用，于是 `outer` 为一个第二轮就会翻译好的
+函数付了解释器代价。
+
+正确顺序：
+
+1. **先把 fixpoint 跑干净**（`g_allow_reentry = 0`），让所有**能**翻译的兄弟函数
+   都翻译掉，调用保持直接的 C 调用；
+2. **再开 re-entry 重跑一遍**（`JS_WhaleWasmAllowReentry(1)`），此时仍被拒的调用者
+   才是真的因为被调函数翻不了。
+
+生成侧是 `emit_reentry_call`：
+
+```c
+ra_fn3[0] = p0; ra_fn3[1] = p1;
+if (whale_wasm_reentry(3, ra_fn3, 2, &v2)) { return whale_wasm_trap(); }
+```
+
+参数向量是**生成函数的局部数组**，不是共享静态——否则被调函数回调同一个翻译函数时
+会覆盖仍在飞行中的那次调用的实参。
+
+### 三个途中踩到的坑（都是"值正确但 trap"）
+
+1. `v4 = if (whale_wasm_reentry(...))` —— 不是合法 C。调用必须是独立语句，
+   结果由指针写出。
+2. `*(uint64_t *)result = 0` 无条件写 —— 无返回值时 `result` 是 NULL，野写。
+3. `g_reentry_core` 从未赋值 —— 每次 re-entry 都返 1 然后 trap。改为在
+   `wasm_call_native` 里围绕那次翻译调用设置（一个进程可能有多个实例，
+   最后创建的不一定是正在跑的那个）。
+
+### import 仍然拒绝，这是有意的
+
+import 有签名了（补丁把 import 段的 type index 和字段名都留了下来），但
+**`m3_FindFunctionIn` 只解析导出名**，import 的字段名查不到——实测
+`[reentry] idx=0 name=log -> function lookup failed`。import 由 wasm3 走它自己的
+分发机制，要回调它得拿到已链接的函数指针，是另一件事。所以 import 保持显式拒绝
+（报告里 `call to an imported function`）。
+
+### 结果
+
+```
+whale wasm: 4 function(s) kept the interpreter (0 unsupported opcode,
+            0 a call to an untranslated callee, 4 other);
+            last: call to an imported function at +7
+```
+
+- **级联：45 → 0**
+- 剩余拒绝只有两类：import 调用（上面说的独立工作）、`memory.grow`（有意，
+  内存增长会让翻译代码缓存的 `mem` 失效）、`i64.eqz` 的展开收尾形状（2 处）
+- `whale_wasm_test: ok`（0 FAIL）；demo / promise / JS 测试全过
+- 性能无回退：memsum 38→37ms，LCG 36ms 持平（A/B 交替各 10 次取最小值）
+
+### 教训
+
+**"退回已知正确状态再逐步重放"要写下来。** 本轮中途一次 `git checkout` 把已经
+打好的绑定侧改动连同想撤掉的一起抹了，之后靠重新按序应用 8 个补丁才回到全绿。
+补丁脚本留在 `temp/patch_reentry*.py`，但更该做的是把"哪些改动属于哪个提交"
+说清楚，而不是靠重放。

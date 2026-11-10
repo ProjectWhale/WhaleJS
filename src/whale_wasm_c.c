@@ -159,6 +159,18 @@ const char *JS_WhaleWasmTranslateDecline(void)
     return g_decline;
 }
 
+/* Set once the binding's fixpoint has run out of progress. Until then a call to
+   an untranslated sibling is refused, so the fixpoint gets to translate that
+   sibling and the direct-call path is used; afterwards every callee still
+   untranslated is one the translator genuinely cannot handle, and the call goes
+   through the interpreter rather than dragging its caller down too. */
+static int g_allow_reentry;
+
+void JS_WhaleWasmAllowReentry(int on)
+{
+    g_allow_reentry = on;
+}
+
 void JS_WhaleWasmTranslateDeclineReset(void)
 {
     g_decline[0] = 0;
@@ -263,6 +275,11 @@ typedef struct WasmCModule {
     int nfuncs;                                 /* the function index space */
     WasmCFuncSig sig[WASM_C_MAX_FUNCS];
     unsigned char translated[WASM_C_MAX_FUNCS];
+    /* Imported functions come first in the index space and have no wasm body,
+       so they also have no row in `sig` - the binding fills that only for the
+       functions the code section defines. A `call` to one of these must not go
+       through the re-entry path, which reads that row. */
+    unsigned char imported[WASM_C_MAX_FUNCS];
     char sym[WASM_C_MAX_FUNCS][40];
     int nglobals;
     int global_type[WASM_C_MAX_GLOBALS];        /* 1..4, or 0 = unsupported */
@@ -367,6 +384,13 @@ typedef struct FnCtx {
      */
     int poll_reg;
     int uses_poll;
+
+    /* A re-entry call needs an argument vector of its own. It is a local of the
+       generated function, named after the function, so two translated functions
+       in one C unit cannot collide and a recursive call cannot clobber the
+       vector of the call already in flight. */
+    int has_reentry;
+    char reentry_vec[64];
 } FnCtx;
 
 static void fail(FnCtx *f, const char *msg)
@@ -1657,6 +1681,119 @@ static void emit_loop_check(FnCtx *f)
  * again. */
 static unsigned char g_call_blocked[WASM_C_MAX_FUNCS];
 
+/* Set once the binding's fixpoint has run out of progress. Until then a call to
+ * an untranslated sibling is refused, so the fixpoint gets to translate that
+ * sibling and the direct-call path is used; afterwards every callee still
+ * untranslated is one the translator genuinely cannot handle, and the call goes
+ * through the interpreter rather than dragging its caller down too. */
+
+/* A call into a function that kept its wasm3 body.
+ *
+ * A named extern rather than a C function pointer in the generated code: the
+ * callee has no translated address, so the only way in is the interpreter's own
+ * entry, which the binding owns. Returns 0 and writes *result, or non-zero when
+ * the call trapped - which the generated code turns into its own trap.
+ *
+ * `rargs` is the calling function's local argument vector (see
+ * emit_reentry_argvec), so a callee that re-enters the same translated function
+ * cannot overwrite the arguments of the call still in flight.
+ */
+extern int whale_wasm_reentry(unsigned int func_index,
+                              const unsigned long long *args,
+                              unsigned int nargs,
+                              unsigned long long *result);
+
+static void emit_reentry_call(FnCtx *f, uint32_t idx, int is_return,
+                              const int *args, int nargs)
+{
+    int i, r = -1;
+    WasmCFuncSig *s = &f->mod->sig[idx];
+
+    /* The result slot, whether or not the value is returned: the call writes it
+       through a pointer, so it has to exist either way. */
+    if (s->nresults > 0) {
+        r = pushreg(f, (WType)s->results[0]);
+        if (!f->ok)
+            return;
+    }
+    if (f->quiet)
+        return;
+
+    /* The arguments go into the local vector first, so the call itself is a
+       single expression. Every wasm numeric type fits one 64-bit slot and a
+       float's bits are copied, never converted - the same convention the
+       exported wrapper uses, so no marshalling happens here. */
+    for (i = 0; i < nargs; i++) {
+        id(f->reentry_vec);
+        ch('[');
+        inum(i);
+        ch(']');
+        ch('=');
+        put_reg(f, args[i]);
+        ch(';');
+    }
+
+    /* A trap in the callee has to stop this function too. The call writes the
+       result through `&vN`, so there is no assignment to emit - the temporary
+       already holds the value when the branch falls through. */
+    kw(WK_IF);
+    ch('(');
+    id("whale_wasm_reentry");
+    ch('(');
+    inum((int)idx);
+    ch(',');
+    if (nargs > 0)
+        id(f->reentry_vec);
+    else
+        inum(0);
+    ch(',');
+    inum(nargs);
+    ch(',');
+    if (r >= 0) {
+        ch('&');
+        put_reg(f, r);
+    } else {
+        inum(0);
+    }
+    ch(')');
+    ch(')');
+    ch('{');
+    /* The reason is already recorded by the call itself - either the trap flag
+       or a pending JS exception from an import. Returning a value here would
+       mean this function claims to have produced one, so the ordinary trap
+       entry point is used and the binding decides what to report. */
+    kw(WK_RETURN);
+    id("whale_wasm_trap");
+    ch('(');
+    ch(')');
+    ch(';');
+    ch('}');
+    /* return_call: the value the callee produced is this function's result. */
+    if (is_return && r >= 0) {
+        kw(WK_RETURN);
+        put_reg(f, r);
+        ch(';');
+    }
+}
+
+/* The per-function argument vector a re-entry call writes into. Always
+   declared when the body has at least one call that may re-enter, whether or
+   not that call is on the path being emitted - the declaration is cheap and the
+   two passes must agree on the local list. */
+static void emit_reentry_argvec(FnCtx *f)
+{
+    if (f->quiet || !f->has_reentry)
+        return;
+    kw(WK_UNSIGNED);
+    kw(WK_LONG);
+    kw(WK_LONG);
+    id(f->reentry_vec);
+    ch('[');
+    inum(8);
+    ch(']');
+    ch(';');
+}
+
 /* A direct call to another translated function in the same module.
  *
  * Every translated function takes the same trailing triple (mem, memsize,
@@ -1677,12 +1814,35 @@ static void emit_call_direct(FnCtx *f, uint32_t idx, int is_return)
         fail(f, "callee signature not representable");
         return;
     }
-    if (!f->mod->translated[idx]) {
-        /* The callee keeps its wasm3 body, so this caller has to as well:
-           mixing the two inside one call would need a re-entry path that does
-           not exist. The binding propagates this to a fixpoint. */
+    /* An imported function is dispatched by wasm3 through the import
+       mechanism, and it has no row in the signature table, so it cannot be a
+       re-entry target. It keeps the old refusal. */
+    if (f->mod->imported[idx]) {
         g_call_blocked[f->func_index] = 1;
-        fail(f, "call to a function that is not translated");
+        fail(f, "call to an imported function");
+        return;
+    }
+    if (!f->mod->translated[idx]) {
+        if (!g_allow_reentry) {
+            /* Still in the fixpoint: refuse so the binding retries this caller
+               once the callee is translated, and the call stays a direct C
+               call. */
+            g_call_blocked[f->func_index] = 1;
+            fail(f, "call to a function that is not translated");
+            return;
+        }
+        /* The fixpoint is done and the callee still has no translated body, so
+           it never will. Paying the interpreter for that one call beats
+           refusing the whole caller. */
+        s = &f->mod->sig[idx];
+        for (i = s->nparams - 1; i >= 0; i--)
+            args[i] = popreg(f, (WType)s->params[i]);
+        if (!f->ok)
+            return;
+        f->has_reentry = 1;
+        emit_reentry_call(f, idx, is_return, args, s->nparams);
+        if (!f->ok)
+            return;
         return;
     }
     f->callees[idx] = 1;
@@ -2983,6 +3143,14 @@ void JS_WhaleWasmModuleSetGlobal(void *mod, int index, int type)
         m->nglobals = index + 1;
 }
 
+void JS_WhaleWasmModuleMarkImported(void *mod, int index)
+{
+    WasmCModule *m = mod;
+
+    if (m && index >= 0 && index < m->nfuncs)
+        m->imported[index] = 1;
+}
+
 void JS_WhaleWasmModuleMarkTranslated(void *mod, int index)
 {
     WasmCModule *m = mod;
@@ -3062,6 +3230,10 @@ static void run_pass(FnCtx *f, int quiet)
        unique per (module, function). Two translated functions in the same
        TCCState must not share a label name. */
     snprintf(f->label_scope, sizeof(f->label_scope), "%s", j->name);
+    /* Same reasoning as the label scope: one C unit holds every translated
+       function of the module, so the argument vector of a re-entry call has to
+       be named after its own function. */
+    snprintf(f->reentry_vec, sizeof(f->reentry_vec), "ra_%s", j->name);
     for (i = 0; i < j->nparams; i++) {
         f->params[i] = j->params[i];
         f->local_type[i] = j->params[i];
@@ -3106,6 +3278,22 @@ static void emit_function(void *unused)
         decl_ctx.ok = 1;
         decl_ctx.quiet = 0;
         emit_helper_decls(&decl_ctx);
+    }
+
+    /* The argument vector a re-entry call writes into. `pass1` is the quiet
+       pass, so its `has_reentry` is what says whether the declaration is
+       needed - but the tokens have to be emitted for real, which is why this
+       goes through a non-quiet context. */
+    if (pass1.has_reentry) {
+        FnCtx vec_ctx;
+
+        memset(&vec_ctx, 0, sizeof(vec_ctx));
+        vec_ctx.ok = 1;
+        vec_ctx.quiet = 0;
+        vec_ctx.has_reentry = 1;
+        snprintf(vec_ctx.reentry_vec, sizeof(vec_ctx.reentry_vec), "%s",
+                 pass1.reentry_vec);
+        emit_reentry_argvec(&vec_ctx);
     }
 
     /* prototypes for the sibling functions this body calls. Only the ones it
@@ -3308,6 +3496,7 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
     if (!whale_helpers_registered) {
         static const struct { const char *name; void *addr; } reg[] = {
             { "whale_wasm_trap", (void *)whale_wasm_trap },
+            { "whale_wasm_reentry", (void *)whale_wasm_reentry },
             { "whale_wasm_check_interrupt", (void *)whale_wasm_check_interrupt },
             { "whale_wasm_note_interrupt", (void *)whale_wasm_note_interrupt },
             { "whale_wasm_gget32", (void *)whale_wasm_gget32 },

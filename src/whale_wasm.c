@@ -52,6 +52,16 @@ extern int JS_WhaleWasmTranslateDeclineCount(void);
 extern int JS_WhaleWasmTranslateDeclineUnsupported(void);
 extern int JS_WhaleWasmTranslateDeclineCall(void);
 extern int JS_WhaleWasmTranslateDeclineOther(void);
+/* Re-entry into the interpreter is a second phase: the binding exhausts the
+   translate-to-fixpoint loop first, then turns this on and runs it again. */
+extern void JS_WhaleWasmAllowReentry(int on);
+
+/* Installed into the runtime so translated code can call a sibling that kept
+   its wasm3 body. */
+extern void whale_wasm_set_reentry(int (*fn)(unsigned int,
+                                             const unsigned long long *,
+                                             unsigned int,
+                                             unsigned long long *));
 
 extern int JS_WhaleWasmTranslate(const char *name, const uint8_t *body,
                                  size_t body_len, int nparams,
@@ -67,7 +77,9 @@ extern void JS_WhaleWasmModuleSetFunc(void *mod, int index, const int *params,
                                       int nresults, const char *sym);
 extern void JS_WhaleWasmModuleSetGlobal(void *mod, int index, int type);
 extern void JS_WhaleWasmModuleMarkTranslated(void *mod, int index);
+extern void JS_WhaleWasmModuleMarkImported(void *mod, int index);
 extern int whale_wasm_trapped(void);
+extern int whale_wasm_trap(void);
 extern void whale_wasm_clear_trap(void);
 extern int whale_div_trapped(void);
 extern int whale_wasm_interrupted(void);
@@ -1533,6 +1545,18 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
             int pass;
 
             tmod = JS_WhaleWasmModuleNew((int)(func_count + imported_funcs));
+            /* Imports occupy the first entries of the index space and have no
+               wasm body; the translator has to know, because a `call` to one
+               cannot be re-entered into. */
+            {
+                uint32_t imp;
+
+                for (imp = 0; imp < imported_funcs; imp++)
+                    JS_WhaleWasmModuleMarkImported(tmod, (int)imp);
+                if (whale_wasm_dbg())
+                    fprintf(stderr, "[wasm-c] imported funcs=%u of %u\n",
+                            imported_funcs, func_count + imported_funcs);
+            }
             if (!tmod) {
                 free(tab);
                 return NULL;
@@ -1661,6 +1685,58 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
                 if (!progressed)
                     break;
             }
+
+            /* Second phase: the fixpoint has nothing left to translate, so a
+               caller still refused is failing because a callee genuinely cannot
+               be translated. Those may now call into the interpreter instead of
+               being refused themselves. One more pass, because a caller refused
+               in the first phase may translate now - and the census is reset so
+               the report describes this phase rather than both. */
+            JS_WhaleWasmAllowReentry(1);
+            JS_WhaleWasmTranslateDeclineReset();
+            for (pass = 0; pass <= (int)func_count; pass++) {
+                int progressed = 0;
+
+                fr.p = func_sec;
+                fr.end = r.end;
+                fr.ok = 1;
+                (void)wasm_uleb(&fr);
+
+                cr.p = code_sec;
+                cr.end = code_end;
+                cr.ok = 1;
+                (void)wasm_uleb(&cr);
+
+                for (f = 0; f < func_count && fr.ok && cr.ok; f++) {
+                    uint32_t ti = wasm_uleb(&fr);
+                    uint32_t body_size = wasm_uleb(&cr);
+                    const uint8_t *body = cr.p;
+                    uint32_t idx;
+
+                    if (!fr.ok || !cr.ok || (size_t)(code_end - body) < body_size)
+                        break;
+                    cr.p += body_size;
+                    if (ti >= type_count || ti >= 512)
+                        continue;
+                    if (t_rc[ti] > 1)
+                        continue;
+                    idx = f + imported_funcs;
+                    if (tab[idx].entry)
+                        continue;
+                    if (JS_WhaleWasmTranslate(tab[idx].sym, body, body_size,
+                                              tab[idx].nparams, tab[idx].params,
+                                              tab[idx].nresults, tab[idx].results,
+                                              tmod, (int)idx)) {
+                        tab[idx].entry = (void *)1;
+                        JS_WhaleWasmModuleMarkTranslated(tmod, (int)idx);
+                        any = 1;
+                        progressed = 1;
+                    }
+                }
+                if (!progressed)
+                    break;
+            }
+            JS_WhaleWasmAllowReentry(0);
             JS_WhaleWasmModuleFree(tmod);
 
             /* One line per module. Silent when everything translated, so a
@@ -1979,6 +2055,87 @@ static JSValue wasm_instantiate_module(JSContext *ctx, JSValueConst module_obj,
         fprintf(stderr, "[inst-mod] setopaque=%d class=%u\n",
                 JS_SetOpaque(obj, core), cls->instance);
     return obj;
+}
+
+/* Call a function that kept its wasm3 body, from inside a translated one.
+ *
+ * This is the whole point of the re-entry path: one function the translator
+ * declines used to cost every caller as well, and those took theirs - 45 of the
+ * 61 refusals in the emcc test were that cascade rather than anything the
+ * translator could not read.
+ *
+ * The callee has no translated address, so the call goes through wasm3. The
+ * translated code is on the C stack and the interpreter runs on its own stack,
+ * so the nesting is safe. The module and instantiation are kept in globals
+ * because a C function pointer cannot carry them: only one call is in flight at
+ * a time and every translated function of an instance shares them.
+ *
+ * The translated code and the interpreter share the same linear memory and the
+ * same global cells, so nothing has to be copied either way - but the globals
+ * shadow does, and the call boundary is exactly where it is synced.
+ */
+static WasmCore *g_reentry_core;
+
+static int wasm_reentry_call(unsigned int func_index,
+                             const unsigned long long *args,
+                             unsigned int nargs,
+                             unsigned long long *result)
+{
+    WasmCore *core = g_reentry_core;
+    char name[48];
+    IM3Function f = NULL;
+    const void *argp[8];
+    void *retp[1];
+    uint64_t store[8];
+    M3Result r;
+    uint32_t i;
+    int nres;
+
+    if (!core || !core->mod || (int)func_index >= core->native_count)
+        return 1;
+    /* The symbol the translate step gave this index is what wasm3 named it, so
+       the lookup is by the same string the translated code would have called. */
+    if (!core->native[func_index].sym[0])
+        return 1;
+    snprintf(name, sizeof(name), "%s", core->native[func_index].sym);
+
+    r = m3_FindFunctionIn(&f, core->mod, name);
+    if (r || !f)
+        return 1;
+
+    nres = (int)m3_GetRetCount(f);
+    for (i = 0; i < nargs && i < 8; i++) {
+        store[i] = i < nargs ? args[i] : 0;
+        argp[i] = &store[i];
+    }
+    /* A callee with no result is passed a NULL slot by the generated code, so
+       writing through it unconditionally was a wild store on every void
+       re-entry call. */
+    if (result)
+        *(uint64_t *)result = 0;
+    retp[0] = result;
+
+    /* The shadow is the canonical copy while translated code runs, so push it
+       into wasm3 before the interpreted body reads a global. */
+    wasm_globals_store(core);
+
+    r = m3_Call(f, nargs, argp);
+    if (!r && nres > 0)
+        r = m3_GetResults(f, 1, (const void **)retp);
+
+    /* and pull back whatever the interpreted body wrote. */
+    wasm_globals_load(core);
+
+    if (r) {
+        /* A JS exception thrown by an import is the real error, and the binding
+           already has it; setting the trap flag as well would replace it with
+           "wasm trap: out of bounds or integer divide". Only a genuine wasm
+           failure sets the flag. */
+        if (!core->pending_exc)
+            whale_wasm_trap();
+        return 1;
+    }
+    return 0;
 }
 
 /* Settle a value that may be a promise, then run `fn` with the result.

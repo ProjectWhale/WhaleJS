@@ -73,6 +73,37 @@ int whale_wasm_trap(void)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* calls into a function that kept its wasm3 body                      */
+/* ------------------------------------------------------------------ */
+/* A translated function that calls a sibling the translator declined has to go
+ * through the interpreter. That needs wasm3 and the module instance, neither of
+ * which belongs in this file - so the binding installs a function here and the
+ * generated code calls this forwarding name. Returns 0 with *result written, or
+ * non-zero when the call trapped or could not run.
+ */
+typedef int (*WhaleReentryFn)(unsigned int func_index,
+                              const unsigned long long *args,
+                              unsigned int nargs,
+                              unsigned long long *result);
+
+static WhaleReentryFn whale_reentry_impl;
+
+void whale_wasm_set_reentry(WhaleReentryFn fn)
+{
+    whale_reentry_impl = fn;
+}
+
+int whale_wasm_reentry(unsigned int func_index,
+                       const unsigned long long *args,
+                       unsigned int nargs,
+                       unsigned long long *result)
+{
+    if (!whale_reentry_impl)
+        return 1;           /* nothing installed: treat it as a trap */
+    return whale_reentry_impl(func_index, args, nargs, result);
+}
+
 void whale_wasm_note_interrupt(void)
 {
     whale_interrupt_flag = 1;
