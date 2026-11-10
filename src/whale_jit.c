@@ -6812,7 +6812,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        shape every perftest case has. */
     if (whale_wwx64_enabled() && !info->prefer_gcc
         && !whale_generic_mode
-        && !info->var_ref_count && !info->closure_var_count
         && whale_wwx64_try(info, &whale_core_native)) {
         whale_core_is_native = 1;
         whale_core_native_id = whale_wwx64_last_id();
@@ -6988,7 +6987,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        held at compile time, its info, and the guard-table index. */
     void *whale_vr_fn[WHALE_VR_MAX] = { 0 };
     int whale_vr_expect_slot[WHALE_VR_MAX];
-    JSWhaleFuncInfo whale_vr_info[WHALE_VR_MAX];
+    JSWhaleFuncInfo whale_vr_info[WHALE_VR_MAX] = { 0 };
     unsigned whale_plain_slots = 0;
     int prev_op;    /* the opcode before the current one, in the scan pass */
     /* The one object slot this layout is materialised into when it has to become a
@@ -12280,7 +12279,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        tells the call site to emit the guard plus the inlined
                        body. Resolution happens once, here, at compile time. */
                     int slot = whale_vr_slot[idx];
-                    int whale_vr_is_self;
+                    int whale_vr_is_self = 0;
+                    void *whale_vr_fn_probe = NULL;
 
                     if (slot < 0)
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
@@ -12293,14 +12293,20 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        `return` bail. Either way fib compiled nothing and ran on
                        the interpreter. Comparing byte_code is exact - it is the
                        same buffer the running frame executes. */
-                    whale_vr_is_self = whale_gen_info && whale_vr_info[idx].byte_code &&
-                                       whale_vr_info[idx].byte_code == whale_gen_info->byte_code;
                     whale_gen_pure = 0;   /* depends on captured state */
                     /* The VRFN encoding packs this index into a type byte, so it
                        only exists for the first WHALE_VRFN_MAX slots. Above
                        that the value still travels - as a parked VAL reference -
                        and calls through it take the general path; the function
                        stays compiled either way, which is the point. */
+                    /* Resolve the slot once, here, so both the cached and the
+                       fresh branch agree on whether this is the self-reference.
+                       `is_self` comes from JS_WhaleVarRefFuncInfo, which compares
+                       the function object in the slot with the one being
+                       compiled - exact, and independent of any cache state. */
+                    if (JS_WhaleVarRefFuncInfo(ctx, idx, &whale_vr_fn_probe,
+                                               &whale_vr_info[idx]))
+                        whale_vr_is_self = whale_vr_info[idx].is_self;
                     if (idx < WHALE_VRFN_MAX && whale_vr_fn[idx] &&
                         !whale_vr_is_self) {
                         /* resolved on an earlier read: the call site expands
@@ -12310,7 +12316,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            local's type (step's `i` came out as a function). */
                         cur[var_count + sp] = WHALE_VRFN_T(idx);
                     } else {
-                        void *fn = NULL;
+                        void *fn = whale_vr_fn_probe;
 
                         /* A self-reference must stay WHALE_T_SELF. The closure
                            slot holding `fib` inside `fib` resolves here too, and
@@ -12321,8 +12327,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            compiling nothing. SELF is the path that already
                            exists for exactly this shape. */
                         if (idx < WHALE_VRFN_MAX && whale_vr_inline_on() &&
-                            JS_WhaleVarRefFuncInfo(ctx, idx, &fn,
-                                                   &whale_vr_info[idx]) &&
                             !whale_vr_is_self &&
                             whale_vr_info[idx].is_normal &&
                             whale_vr_info[idx].var_count == 0 &&

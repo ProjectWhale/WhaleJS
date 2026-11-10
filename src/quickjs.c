@@ -4481,6 +4481,11 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     if (!b || !b->byte_code_buf)
         return 0;
     memset(out, 0, sizeof(*out));
+    /* `p` (the function in the closure slot) and `fp` (the one being compiled)
+       are distinct objects, so a pointer compare answers exactly "is this slot
+       the recursive self-reference". The caller has to know: a self-reference
+       must go down the SELF call path, not into the inliner. */
+    out->is_self = (p == fp);
     out->byte_code = b->byte_code_buf;
     out->byte_code_len = b->byte_code_len;
     out->prof = b->whale_prof;

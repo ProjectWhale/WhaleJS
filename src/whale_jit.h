@@ -55,6 +55,10 @@ typedef struct JSWhaleFuncInfo {
     const void *prof;   /* observed access shapes, or NULL */
     int byte_code_len;
     int is_normal;      /* func_kind == JS_FUNC_NORMAL */
+    /* Resolved from a closure slot: the slot holds the very function being
+       compiled, i.e. this is the recursive self-reference. Set by
+       JS_WhaleVarRefFuncInfo only; zero elsewhere. */
+    int is_self;
     int arg_count;
     int var_count;
     int stack_size;
