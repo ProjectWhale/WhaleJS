@@ -1885,6 +1885,11 @@ static int wwx64_walk(WWT *w)
             break;
         }
         default:
+            /* Name the opcode in a debug build: `gen_ok=0 at line N` says which
+               arm gave up, which opcode it was is what tells you whether the
+               gap is one instruction or a whole feature. */
+            if (wwx64_dbg_env("WHALE_WWX64_DBG"))
+                fprintf(stderr, "[wwx64-walk] no case for op=%d pos=%d\n", op, pos);
             return 0;   /* anything else: the TinyCC path lowers it */
         }
         pos += sz;
