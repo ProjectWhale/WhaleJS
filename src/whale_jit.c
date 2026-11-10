@@ -4879,10 +4879,16 @@ static int whale_last_atom = -1;
 static int whale_const_kind = WHALE_CONST_NONE;
 static int whale_const_atom = -1;
 static int whale_const_slot = -1;
+
 static int whale_vr_inline_on(void)
 {
     return 1;
 }
+
+/* The function being compiled. Declared here because the closure-slot
+   resolution deep inside the generator needs it to tell a self-reference
+   from a call into another function (see the VRFN arm). */
+static const JSWhaleFuncInfo *whale_gen_info;
 /* The argument slots as the call site saw them. The body evaluates straight into
    the caller's stack above arg_base, so its own pushes and pops rewrite cur[],
    whale_vexpr/whale_vmat/whale_vname and whale_vname for exactly those slots -
@@ -12274,16 +12280,29 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        tells the call site to emit the guard plus the inlined
                        body. Resolution happens once, here, at compile time. */
                     int slot = whale_vr_slot[idx];
+                    int whale_vr_is_self;
 
                     if (slot < 0)
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    /* A closure slot holding this very function is the recursive
+                       self-call, and it has to become WHALE_T_SELF rather than
+                       VRFN or a parked value. VRFN sends the call site to the
+                       inliner, which cannot expand a body that calls itself; a
+                       parked value takes the engine-call route and loses the
+                       numeric result type, which then makes the enclosing
+                       `return` bail. Either way fib compiled nothing and ran on
+                       the interpreter. Comparing byte_code is exact - it is the
+                       same buffer the running frame executes. */
+                    whale_vr_is_self = whale_gen_info && whale_vr_info[idx].byte_code &&
+                                       whale_vr_info[idx].byte_code == whale_gen_info->byte_code;
                     whale_gen_pure = 0;   /* depends on captured state */
                     /* The VRFN encoding packs this index into a type byte, so it
                        only exists for the first WHALE_VRFN_MAX slots. Above
                        that the value still travels - as a parked VAL reference -
                        and calls through it take the general path; the function
                        stays compiled either way, which is the point. */
-                    if (idx < WHALE_VRFN_MAX && whale_vr_fn[idx]) {
+                    if (idx < WHALE_VRFN_MAX && whale_vr_fn[idx] &&
+                        !whale_vr_is_self) {
                         /* resolved on an earlier read: the call site expands
                            this inline behind the identity guard. Note cur[idx]
                            is NOT set - the var_ref index and the local index
@@ -12293,9 +12312,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     } else {
                         void *fn = NULL;
 
+                        /* A self-reference must stay WHALE_T_SELF. The closure
+                           slot holding `fib` inside `fib` resolves here too, and
+                           marking it VRFN sent the call site into the inliner -
+                           which cannot expand a recursive body, so it refused at
+                           the first branch and the whole function fell back to
+                           the interpreter: every self-recursive perftest case was
+                           compiling nothing. SELF is the path that already
+                           exists for exactly this shape. */
                         if (idx < WHALE_VRFN_MAX && whale_vr_inline_on() &&
                             JS_WhaleVarRefFuncInfo(ctx, idx, &fn,
                                                    &whale_vr_info[idx]) &&
+                            !whale_vr_is_self &&
                             whale_vr_info[idx].is_normal &&
                             whale_vr_info[idx].var_count == 0 &&
                             whale_vr_info[idx].arg_count <= 4) {
@@ -12314,7 +12342,19 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                 break;
                             }
                         }
-                        cur[var_count + sp] = WHALE_VAL_T(slot);
+                        /* A closure slot holding this very function is the
+                           recursive self-call. It must be WHALE_T_SELF, not a
+                           parked value: SELF is what routes the call back into
+                           the compiled core, while a VAL call goes through the
+                           engine, loses the numeric result type, and made the
+                           enclosing `return` bail - fib never compiled. */
+                        if (whale_vr_is_self) {
+                            cur[var_count + sp] = WHALE_T_SELF;
+                            whale_vmat[sp] = 1;
+                            whale_vexpr[sp].inv = 0;
+                        } else {
+                            cur[var_count + sp] = WHALE_VAL_T(slot);
+                        }
                     }
                     sp++;
                     break;
@@ -14450,7 +14490,6 @@ typedef struct JSWhaleJitBackend {
 /* The generator runs inside JS_WhaleCompileTokens(), after the translation unit
    is open - before that tok_alloc() has no token table to allocate from. */
 static JSContext *whale_gen_ctx;
-static const JSWhaleFuncInfo *whale_gen_info;
 
 static void whale_gen_cb(void *unused)
 {
