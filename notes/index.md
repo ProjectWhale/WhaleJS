@@ -566,3 +566,12 @@ Reverted to 38579bc; both findings are recorded rather than half-fixed.- `<56>` 
 **结论是：不是一堆小缺口，是一个特性**——数组和对象访问，而 wwx64 的 IR（`WN_CONST/ICONST/ARG/LOC/CREF/TEMP/BIN/TOI32/NEG/NOT/LNOT/SELF/SELFCALL`）里根本没有内存访问节点，`em_dbl` 也只管理 XMM 寄存器。要让这些进来，得新增节点类型 + 在发射器里实现 GPR 地址计算、边界检查、JSValue tag 分支——和 TinyCC 路径那份 100 多行的 `OP_get_array_el` 等价，是独立一轮工程。`get_var`/`put_var_ref0` 是仅有的两个便宜项，但只有在别的东西让那些函数可达之后才值得做。**顺带纠正一个说法**：`sieve`/`object`/`string` 的函数**是被编译过的**（`whale_jit_fn_1`/`_2` 都在），失败的是顶层 `<eval>` 脚本；说"这些 case 没编译"不准确。
 
 <177>(不作+记录): **`put_var_ref*` 是 wwx64 唯一缺的闭包能力，但只值 10ms**。`closure` 卡在 `op=231 (put_var_ref0)`。wwx64 已有对称的读（`WN_CREF` + `get_var_ref*`，只支持前 4 个槽且只在 `whale_assume_self` 读法下接受自递归），写只差一个 case：TinyCC 那边是「tag 检查后写 cell 的 float64」（10 行，`_p<idx>->u.float64 = v; _p<idx>->tag = 8;`）。**不做**，因为要加 `WS_STORE_CREF` 语句类型并同步三处（`wwx64_collect` 的 def 记录、`wwx64_collect_uses` 的 use 记录、`wwx64_allocate` 的活跃区间），而它只让 1 个 10ms 的 case 进得来。**判断依据**：缺口"看起来小"不等于"该做"——要看它能救回多少时间和多少 case。同类里 `get_var`(56) 也便宜，但 `sieve` 上它是 `new Uint8Array` 的构造器查找，紧接着就要对象槽和类型化数组指针缓存，所以单独补它没有意义。**真正值得做的一轮是数组/对象访问**（`array_from` 5 个 + `object` 3 个 case），那要新增 IR 节点并在发射器里实现 GPR 地址计算、边界检查、JSValue tag 分支。
+
+<178>(不作+记录): **TinyCC 路径的死分支 `if (cond) goto L; L:` —— 找到了形状但没抓到产生点，且收益不可验证**。`sieve` 生成的 C 里 4 处（全在内层循环）：
+
+```c
+if ( ( JS_WhaleObjSlotIsNil ( ctx , 2 , 0 ) ) != 0 ) goto L32 ;
+L32 : if ( ! _wsc . oi [ 2 ] ) { ... }
+```
+
+跳转目标就是紧邻的下一条语句，跳与不跳等价，所以那个 `JS_WhaleObjSlotIsNil` 调用是**每元素白付一次**。它在 `if_false`/`if_true` 的生成点（`whale_jit.c` 约 13842，`wk(JS_WK_IF); ...; wk(JS_WK_GOTO); wt_slot("L", tgt)`）加上 `if (tgt != pos + sz)` 守卫——**没命中**：`tgt` 与当前 `pos` 之间还有不产生输出的指令，所以 `pos + sz != tgt`。正确的判据得是「这个标签是否紧接我上一次的输出」，那要动 token sink 的截断（`JS_WhaleTokSinkTruncate`）回滚已发出的 `if (...) goto`。**未提交**，两个原因：① 判据没写对就提交等于没验证；② 更关键的是 **`sieve` 这个 case 的测量方差 ±25%**（同一二进制连续跑：122/125/128/130/174ms，另一批 162~186ms），省下的几毫秒完全淹没在噪声里——**没法证明它有效**。下次要做，先给 `sieve` 换一个方差小的度量（加大 `n` 或跑更多次取最小值），再动生成器。
