@@ -1,7 +1,12 @@
 
-<181>(下一条线索，已精确定位未做): **`bitops` 那个 `(c ? 1 : 0) == 0` 来自 compare+branch 融合失败后的兜底**。追了两层才看清：
+<182>(试过并回退): **`(c ? 1 : 0) == 0` → 直接发条件，能正确生成但没有可测收益**。按 `<181>` 的线索动手，做法（这次是对的）：在 `if_false/if_true` 的 `fold_mark()` 之后检测 `whale_expr_is_bool01(sp-1)`（末尾四个 token 是 `? 1 : 0`），命中时临时把 `whale_vexpr[k].len -= 4` 再走正常路径，外面用 `wt('(')` + `wt('!')` + `fold_inline` 包裹——**全部走 `wt()`/`fold_inline`**，因为上次失败正是因为混用了 `JS_WhaleTokPush`（它绕过 fold sink 记账，导致 token 顺序错乱，生成出 `if ! typedef union {`）。**结果**：`bitops` 生成的 C 里 `? 1 : 0` 从 1 处降到 **0**，循环体从
 
-- `(c ? 1 : 0)` 不是 pending 表达式，是 `whale_jit.c:9155`（`dst >= 0` 的槽写入）**已提交的完整语句**；`if` 再从那个槽读。所以我最初想的"在消费端剥掉 `? 1 : 0`"是错的——那条路我试过，因为 `wt('(')` 在 fold sink 打开时被缓冲、而 `JS_WhaleTokPush` 又绕过 sink 记账，混用导致 token 顺序错乱，生成出 `if ! typedef union {`。已回退。
-- 真正的来源是 **9199 的兜底**：`if_false` 的 compare+branch 融合（`9167`）要求 `whale_next_is_branch(...)` **且** `whale_fuse_span_clear(targets, from, to)`，后者要求区间 `[from, to)` 内**没有任何跳转目标**（`whale_jit.c:1040`）。`bitops` 的区间里恰好有 `L51`，于是融合被拒，退回"先物化成 0/1 再比较"。
+```c
+if ( ( ( ( ( ( I2 ) & 1 ) ) == 0 ) ? 1 : 0 ) == 0 ) goto L51 ;
+```
+变成
+```c
+if ( ! ( ( ( ( ( ( I2 ) & 1 ) ) ) == 0 ) ) ) ) goto L51 ;
+```
 
-**改法**：给 `whale_fuse_span_clear` 一个"允许的目标"参数，区间内只有那个目标时也算清除。**没做的原因**：融合会改变发射形状，而 `9162` 的注释写明 "State machine mirrors the unfused push-plus-if"——两边的 `cur[]/sp/seen[]/snap[]` 必须完全一致，判错就是静默错答。做它需要先构造一个能触发该形状的最小用例（区间内含分支自身目标）并对照 check 值，这比我这一轮剩余的位置更合适开新一轮。
+少一层三元和一次比较。25 个 check 全一致、`whale_test`/`whale_wasm_test` 全过。**但性能零收益**：`bitops` 的低方差探针两次都是 `best=7`（perftest 的 128 vs 131 是噪声），`sieve` 两次都是 `best=2`。省下的那一层被乱序执行吸收了。**回退**——`<167c>` 立的规则是"没验证的 codegen 改动不提交"，这次验证了正确性但没有验证收益，留着只增加 diff。**教训**：`? 1 : 0` 这种"明显冗余"看起来该省，但在现代 CPU 上一条比较+选择几乎免费；真正贵的是 `bitops` 那三处里的另外两处——`(int)(long long)` 的两次转换和 `_wv1` 的重复计算。
