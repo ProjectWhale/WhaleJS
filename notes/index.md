@@ -1,22 +1,7 @@
 
-<180>(定位，未做): **`bitops` 循环体里的三处冗余，以及 `(int)(long long)` 的来源**。生成的核心循环体（`temp/bit.c`）长这样：
+<181>(下一条线索，已精确定位未做): **`bitops` 那个 `(c ? 1 : 0) == 0` 来自 compare+branch 融合失败后的兜底**。追了两层才看清：
 
-```c
-L4 : if ( !( I1 < A0 ) ) goto L55 ;
-I2 = ( int ) ( I1 & 255 ) ,
-_wv0 = ( double ) ( ( int ) ( long long ) ( L0 ) ^ ( I2 << 3 ) ) ,
-L0 = ( ( int ) _wv0 | ( I2 >> 1 ) ) ,
-_wv1 = ( ( ( int ) _wv0 | ( I2 >> 1 ) ) + ( double ) ( ( int ) I2 % 7 ) ) ,
-L0 = ( double ) ( ( int ) ( long long ) ( _wv1 ) & 65535 ) ;
-if ( ( ( ( I2 & 1 ) == 0 ) ? 1 : 0 ) == 0 ) goto L51 ;
-L0 = L0 - ( ( ~ I2 ) & 15 ) ;
-L51 : I1 = I1 + 1 ; goto L4 ;
-```
+- `(c ? 1 : 0)` 不是 pending 表达式，是 `whale_jit.c:9155`（`dst >= 0` 的槽写入）**已提交的完整语句**；`if` 再从那个槽读。所以我最初想的"在消费端剥掉 `? 1 : 0`"是错的——那条路我试过，因为 `wt('(')` 在 fold sink 打开时被缓冲、而 `JS_WhaleTokPush` 又绕过 sink 记账，混用导致 token 顺序错乱，生成出 `if ! typedef union {`。已回退。
+- 真正的来源是 **9199 的兜底**：`if_false` 的 compare+branch 融合（`9167`）要求 `whale_next_is_branch(...)` **且** `whale_fuse_span_clear(targets, from, to)`，后者要求区间 `[from, to)` 内**没有任何跳转目标**（`whale_jit.c:1040`）。`bitops` 的区间里恰好有 `L51`，于是融合被拒，退回"先物化成 0/1 再比较"。
 
-① **`(int)(long long)(x)` 的来源**在 `to_int32` 的发射（`whale_jit.c` 约 3232）：值是 `WHALE_T_I32`/`ICONST` 时发 `(int)(x)`，是普通 `WHALE_T_NUM` 时发 `(int)(long long)(x)`——后者是 double→int64→int 两趟转换，x64 上是 64 位操作。`L0` 在这里退化成 NUM：`L0 = L0 - ((~I2) & 15)` 是减法，把前面 `& 65535` 挣来的 I32 拉回去了。**改法**：让 `wn_bin` 的 I32/IBIT 传播对 `WB_SUB` + 非负操作数也成立，或至少在 `L0 - (x & 15)` 这种「I32 减一个小的非负整数」上保留 I32。动的是类型推导核心，风险中等。
-
-② **`(int)_wv0 | (I2 >> 1)` 被算了两遍**（`L0 =` 和 `_wv1 =` 各一次）——缺 CSE。生成器把源 JS 的两条语句折成一条逗号链时各算各的。
-
-③ **`((I2 & 1) == 0) ? 1 : 0` 又和 0 比一次**（见 `<179>`）。
-
-**三处都只是常数因子，解释不了 node 的 14ms vs 这里的 135ms（10 倍）。** 下一步该做的是**逐 case 的基线工具**：把生成的 core 抽出来，补 stub 后单独用 gcc -O2 编译运行（`<172>` 对 fib 手做过一次：生成 core 经 gcc 是 17ms、经 TinyCC 是 80-104ms），这样每个 case 都能拆成「代码形态的成本」和「TinyCC 编译质量的成本」两项。有了它才知道 10 倍里有多少该找 TinyCC、多少该找生成器。
+**改法**：给 `whale_fuse_span_clear` 一个"允许的目标"参数，区间内只有那个目标时也算清除。**没做的原因**：融合会改变发射形状，而 `9162` 的注释写明 "State machine mirrors the unfused push-plus-if"——两边的 `cur[]/sp/seen[]/snap[]` 必须完全一致，判错就是静默错答。做它需要先构造一个能触发该形状的最小用例（区间内含分支自身目标）并对照 check 值，这比我这一轮剩余的位置更合适开新一轮。
