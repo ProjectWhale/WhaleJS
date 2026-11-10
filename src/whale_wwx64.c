@@ -1485,7 +1485,13 @@ static int wwx64_walk(WWT *w)
         case OP_get_loc0: case OP_get_loc1: case OP_get_loc2:
         case OP_get_loc3:
         case OP_get_loc8: case OP_get_loc: {
-            int k = (op <= OP_get_loc3) ? op - OP_get_loc0
+            /* The index form is decided by the opcode, and the `_8` variants
+               sit BELOW the `_0.._3` ones in the opcode table (get_loc8 = 199,
+               get_loc0 = 203). So `op <= OP_get_loc3` is true for get_loc8 and
+               the subtraction yields a negative index - every function with a
+               local beyond slot 3 was declined on the spot. Anchor the range
+               from both sides. */
+            int k = (op >= OP_get_loc0 && op <= OP_get_loc3) ? op - OP_get_loc0
                 : (op == OP_get_loc8) ? (int)pc[pos + 1]
                 : (int)((uint32_t)pc[pos + 1] | ((uint32_t)pc[pos + 2] << 8));
 
@@ -1518,7 +1524,7 @@ static int wwx64_walk(WWT *w)
         case OP_put_loc8: case OP_put_loc: {
             int k, nd;
 
-            k = (op <= OP_put_loc3) ? op - OP_put_loc0
+            k = (op >= OP_put_loc0 && op <= OP_put_loc3) ? op - OP_put_loc0
                 : (op == OP_put_loc8) ? (int)pc[pos + 1]
                 : (int)((uint32_t)pc[pos + 1] | ((uint32_t)pc[pos + 2] << 8));
             if (k < 0 || k >= w->var_count || w->sp < 1)
@@ -1542,7 +1548,7 @@ static int wwx64_walk(WWT *w)
             int k, nd;
             WNode n;
 
-            k = (op <= OP_set_loc3) ? op - OP_set_loc0
+            k = (op >= OP_set_loc0 && op <= OP_set_loc3) ? op - OP_set_loc0
                 : (op == OP_set_loc8) ? (int)pc[pos + 1]
                 : (int)((uint32_t)pc[pos + 1] | ((uint32_t)pc[pos + 2] << 8));
             if (k < 0 || k >= w->var_count || w->sp < 1)
@@ -4263,7 +4269,12 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
         goto fail;
     memcpy(image, c.b.buf, code_len);
     {
-        uint64_t vec[2] = { 0, 0x8000000000000000ULL };
+        /* The sign bit has to sit in the LOW lane: ww_negsd uses xorpd, which
+           xors all 128 bits, and the value being negated lives in the low 64
+           (everything here is a scalar double). With the mask in the high lane
+           the xor hit the unused half and `-1e30` stayed `+1e30` - minmax's
+           `var hi = -1e30` came out positive and `hi - lo` returned ~1e30. */
+        uint64_t vec[2] = { 0x8000000000000000ULL, 0 };
 
         memcpy(image + vec_off, vec, 16);
         for (i = 0; i < c.pool_d_n; i++)
