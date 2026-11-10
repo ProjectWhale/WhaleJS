@@ -334,6 +334,25 @@ static const unsigned char REUSE_MODULE[] = {
     0x0b,
 };
 
+/* A function that grows the memory and then keeps using it.
+ *
+ *   (func (export "growStore") (param i32 i32 i32) (result i32)
+ *     local.get 0  memory.grow  drop      ;; grow by p0
+ *     local.get 1  local.get 2  i32.store ;; write at p1
+ *     local.get 1  i32.load)              ;; read it back
+ *
+ * 65 bytes. growStore(1, 70000, 12345) must be 12345: 70000 is
+ * past the first page, so the store only lands if the grow refreshed the
+ * generated function's own `mem` / `memsize`. */
+static const unsigned char GROW_MODULE[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01, 0x60,
+    0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x05, 0x03,
+    0x01, 0x00, 0x01, 0x07, 0x0d, 0x01, 0x09, 0x67, 0x72, 0x6f, 0x77, 0x53,
+    0x74, 0x6f, 0x72, 0x65, 0x00, 0x00, 0x0a, 0x15, 0x01, 0x13, 0x00, 0x20,
+    0x00, 0x40, 0x00, 0x1a, 0x20, 0x01, 0x20, 0x02, 0x36, 0x02, 0x00, 0x20,
+    0x01, 0x28, 0x02, 0x00, 0x0b,
+};
+
 static const unsigned char STORE_MODULE[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     /* types: (i32,i32)->(), (i32,f64)->(), (i32)->i32, (i32)->f64 */
@@ -892,6 +911,24 @@ int main(void)
             "var u = WebAssembly.instantiate(__reusemod, {}).instance.exports;\r\n"
             "String(u.reuse(10))",
             "15", "a pending local read survives a write to its slot");
+    }
+
+    /* ---- memory.grow from translated code, then keep using the memory ---- */
+    {
+        JSValue gg, gab;
+
+        gg = JS_GetGlobalObject(ctx);
+        gab = JS_NewArrayBufferCopy(ctx, GROW_MODULE, sizeof(GROW_MODULE));
+        JS_SetPropertyStr(ctx, gg, "__growmod", gab);
+        JS_FreeValue(ctx, gg);
+
+        /* 70000 is past the first page, so the store can only land if the grow
+           wrote the new block back into the generated function's own mem and
+           memsize locals. The old refusal cost the whole function. */
+        eval_and_check_string(ctx,
+            "var w = WebAssembly.instantiate(__growmod, {}).instance.exports;\n"
+            "String(w.growStore(1, 70000, 12345))",
+            "12345", "memory.grow then access");
     }
 
     /* ---- a real emcc module: shifts, a counted loop, a reused slot ---- */

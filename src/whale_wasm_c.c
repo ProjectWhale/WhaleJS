@@ -47,6 +47,9 @@
    signatures so the registration below can take their addresses. */
 extern int whale_wasm_trap(void);
 extern int whale_wasm_check_interrupt(void);
+extern int whale_wasm_memgrow(unsigned int);
+extern unsigned char *whale_wasm_mem_base(void);
+extern unsigned int whale_wasm_mem_size(void);
 extern void whale_wasm_note_interrupt(void);
 extern float whale_wasm_gget32(const unsigned long long *, unsigned int);
 extern void whale_wasm_gset32(unsigned long long *, unsigned int, float);
@@ -2391,10 +2394,50 @@ static void translate(FnCtx *f)
            told and the translated code's cached `mem` would go stale. The
            binding handles grow through its own exported wrapper, and a
            translated function that grows keeps its wasm3 body. */
-        case 0x40:
-            (void)rd_u8(f);
-            fail(f, "memory.grow not translated");
-            return;
+        case 0x40: {    /* memory.grow */
+            /* The `mem` and `memsize` parameters are this function's own view
+               of the linear memory, so the grow has to write the new block back
+               into them or every later access reads through the old one. That
+               is the whole reason this opcode used to be refused - and refusing
+               it took the entire function down to the interpreter, which is a
+               much bigger loss than the three statements below. */
+            int delta = pop_node(f, T_I32);
+            int r;
+
+            (void)rd_u8(f);             /* reserved memory index */
+            if (!f->ok)
+                return;
+            r = newreg(f, T_I32);
+            if (!f->ok)
+                return;
+            if (!f->quiet) {
+                put_assign(f, r);
+                id("whale_wasm_memgrow");
+                ch('(');
+                emit_expr(f, delta);
+                ch(')');
+                ch(';');
+                id("mem");
+                ch('=');
+                id("whale_wasm_mem_base");
+                ch('(');
+                ch(')');
+                ch(';');
+                id("memsize");
+                ch('=');
+                id("whale_wasm_mem_size");
+                ch('(');
+                ch(')');
+                ch(';');
+            }
+            {
+                int nid = new_node(f, N_TEMP, T_I32, r, 0, 0, NULL, 0, 0.0);
+
+                if (push_node(f, T_I32, nid) < 0)
+                    return;
+            }
+            break;
+        }
 
         /* Numeric conversions, in the spec's order:
              0xa7            i32.wrap_i64
@@ -2956,6 +2999,9 @@ typedef struct Helper {
 static const Helper helpers[] = {
     { "int",                 "whale_wasm_trap",  "" },
     { "int",                 "whale_wasm_check_interrupt", "" },
+    { "int",                 "whale_wasm_memgrow", "u" },
+    { "b",                   "whale_wasm_mem_base", "" },
+    { "u",                   "whale_wasm_mem_size", "" },
     { "void",                "whale_wasm_note_interrupt", "" },
     { "int",                 "whale_div_trapped", "" },
     { "int",                 "whale_wasm_trapped", "" },
@@ -3038,6 +3084,7 @@ static void put_sig_type(const char *sig)
     case 'd': kw(WK_DOUBLE); break;
     case 'f': kw(WK_FLOAT); break;
     case 'G': kw(WK_UNSIGNED); kw(WK_LONG); kw(WK_LONG); ch('*'); break;
+    case 'b': kw(WK_UNSIGNED); kw(WK_CHAR); ch('*'); break;
     default:  kw(WK_INT); break;
     }
 }
@@ -3498,6 +3545,9 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
             { "whale_wasm_trap", (void *)whale_wasm_trap },
             { "whale_wasm_reentry", (void *)whale_wasm_reentry },
             { "whale_wasm_check_interrupt", (void *)whale_wasm_check_interrupt },
+            { "whale_wasm_memgrow", (void *)whale_wasm_memgrow },
+            { "whale_wasm_mem_base", (void *)whale_wasm_mem_base },
+            { "whale_wasm_mem_size", (void *)whale_wasm_mem_size },
             { "whale_wasm_note_interrupt", (void *)whale_wasm_note_interrupt },
             { "whale_wasm_gget32", (void *)whale_wasm_gget32 },
             { "whale_wasm_gset32", (void *)whale_wasm_gset32 },

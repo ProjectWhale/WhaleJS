@@ -58,6 +58,47 @@ int whale_wasm_check_interrupt(void)
 /* ------------------------------------------------------------------ */
 /* traps                                                               */
 /* ------------------------------------------------------------------ */
+/* memory.grow from translated code                                    */
+/* ------------------------------------------------------------------ */
+/* A translated function holds the linear memory's base and size as locals, so a
+ * grow has to be handed back to it. This slot is the binding's grow routine; it
+ * leaves the new block in the two statics below, and the emitted code assigns
+ * them into its own `mem` / `memsize`. */
+typedef int (*WhaleMemGrowFn)(unsigned int delta);
+static WhaleMemGrowFn whale_memgrow_impl;
+static unsigned char *whale_mem_base;
+static unsigned int whale_mem_size;
+
+void whale_wasm_set_memgrow(WhaleMemGrowFn fn)
+{
+    whale_memgrow_impl = fn;
+}
+
+/* The old page count, or -1 when the grow failed - wasm's own sentinel. */
+int whale_wasm_memgrow(unsigned int delta)
+{
+    if (!whale_memgrow_impl)
+        return -1;
+    return whale_memgrow_impl(delta);
+}
+
+unsigned char *whale_wasm_mem_base(void)
+{
+    return whale_mem_base;
+}
+
+unsigned int whale_wasm_mem_size(void)
+{
+    return whale_mem_size;
+}
+
+void whale_wasm_mem_set(unsigned char *base, unsigned int size)
+{
+    whale_mem_base = base;
+    whale_mem_size = size;
+}
+
+/* ------------------------------------------------------------------ */
 /* Set while a translated function runs. The translated code returns 0 through
  * this on an out-of-bounds access; the caller checks the flag and raises the
  * JS exception, so a trap never has to unwind through generated code. */

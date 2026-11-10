@@ -58,6 +58,8 @@ extern void JS_WhaleWasmAllowReentry(int on);
 
 /* Installed into the runtime so translated code can call a sibling that kept
    its wasm3 body. */
+extern void whale_wasm_set_memgrow(int (*fn)(unsigned int));
+extern void whale_wasm_mem_set(unsigned char *base, unsigned int size);
 extern void whale_wasm_set_reentry(int (*fn)(unsigned int,
                                              const unsigned long long *,
                                              unsigned int,
@@ -877,6 +879,17 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val,
  *
  * Returns JS_EXCEPTION when a trap was raised, 0 for "no result", otherwise 1
  * with the value in *out. */
+/* The instance a translated call runs against, and the context it runs under.
+   Both are set for the duration of one translated call; the grow below needs
+   them, and so does re-entry. */
+static WasmCore *g_reentry_core;
+static JSContext *g_call_ctx;
+static int wasm_memgrow(unsigned int delta);
+static int wasm_reentry_call(unsigned int func_index,
+                             const unsigned long long *args,
+                             unsigned int nargs,
+                             unsigned long long *result);
+
 static int wasm_call_native(JSContext *ctx, WasmFn *wf, int argc,
                             JSValueConst *argv, JSValue *out)
 {
@@ -968,9 +981,13 @@ static int wasm_call_native(JSContext *ctx, WasmFn *wf, int argc,
        interpreter is seen, and push it back after so the interpreter sees what
        the native code did. */
     wasm_globals_load(core);
+    g_reentry_core = core;
+    g_call_ctx = ctx;
+    whale_wasm_set_memgrow(wasm_memgrow);
     ((void (*)(unsigned long long *, unsigned long long *, unsigned char *,
                unsigned int, unsigned long long *))wentry)(
         args, &rslot, mem, (unsigned int)memsize, core->globals);
+    g_call_ctx = NULL;
     wasm_globals_store(core);
 
     if (whale_wasm_trapped() || whale_div_trapped()) {
@@ -2074,7 +2091,39 @@ static JSValue wasm_instantiate_module(JSContext *ctx, JSValueConst module_obj,
  * same global cells, so nothing has to be copied either way - but the globals
  * shadow does, and the call boundary is exactly where it is synced.
  */
-static WasmCore *g_reentry_core;
+
+/* memory.grow from translated code.
+ *
+ * Returns the old page count, or -1 when the grow failed. The instance's cached
+ * block is refreshed here and left in the runtime's grow slot, because the
+ * generated function is about to read it back into its own `mem` / `memsize`
+ * locals - without that its next access would write through the old block. */
+static int wasm_memgrow(unsigned int delta)
+{
+    WasmCore *core = g_reentry_core;
+    IM3Memory mem;
+    uint64_t old_pages;
+    JSContext *ctx = g_call_ctx;
+
+    if (!core || !core->mod || core->mod->numMemories < 1)
+        return -1;
+    mem = core->mod->memories[0];
+    if (!mem)
+        return -1;
+    old_pages = mem->numPages;
+    if (delta > 0) {
+        if (ResizeMemory(core->rt, mem, old_pages + (uint64_t)delta))
+            return -1;
+        core->mem_ptr = NULL;
+        core->mem_size = 0;
+        if (ctx)
+            wasm_core_refresh_memory(ctx, core);
+        else
+            core->mem_ptr = m3_GetMemory(core->mod, &core->mem_size, 0);
+    }
+    whale_wasm_mem_set(core->mem_ptr, (unsigned int)core->mem_size);
+    return (int)old_pages;
+}
 
 static int wasm_reentry_call(unsigned int func_index,
                              const unsigned long long *args,

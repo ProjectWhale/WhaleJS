@@ -8478,3 +8478,46 @@ if (c->has_result) {
   正确的形状应当让 loop **直接是函数体里的那一层**（函数的 frame 就是 kind 3，
   结果直接作为返回值），或者让外层 block 也声明同样的结果类型。
 - 用 `temp/emccshift.wasm` 的 375 偏移那份真实 body 当参考，不要在脑子里推。
+
+## <168>: memory.grow 进入原生路径（21 次拒绝归零）
+
+用户点出关键：**性能提升的前提是代码进得了 JIT**。一个翻译器无法表达的特性会让整个
+函数退回解释器，那不是"这条指令慢"，是"这个函数全慢"。
+
+普查里 `memory.grow not translated` 占 **21 次**，而它原本是**有意拒绝**的：生成的
+C 函数把 `mem` 和 `memsize` 当作自己的**末尾参数**，函数内 grow 之后每一次访问都会
+走**旧的块**。拒绝是安全的，但代价是整个函数。
+
+### 改法
+
+让 grow 把新块写回那两个局部：
+
+```c
+v5 = whale_wasm_memgrow(l1);
+mem = whale_wasm_mem_base();
+memsize = whale_wasm_mem_size();
+```
+
+三条语句，但 grow 不是热 opcode，而正确性换来的是整个 malloc 密集的模块能走原生。
+
+宿主侧 `wasm_memgrow` 做三件事：`ResizeMemory`、清掉实例缓存的 `core->mem_ptr`
+（`wasm_core_refresh_memory` 据此重建 JS 可见的 ArrayBuffer 并 detach 旧视图）、
+把新 base/size 放进 runtime 的槽里供生成代码取回。
+
+### 负向对照（这一步是关键）
+
+把这个功能里"刷新 mem/memsize"的两行删掉，测试必须变红：
+
+```
+FAIL memory.grow then access: exception TypeError: wasm trap: out of bounds or integer divide
+```
+
+写 `70000`（第一页之外）会越界 trap——**证明这两行不是装饰**，而是这个特性的全部
+意义所在。恢复后 `growStore -> native`，`whale wasm test: ok`。
+
+### 顺带的一个 opcode 表陷阱
+
+新增三个 helper 要**同步四处**：`extern` 原型、`Helper` 原型表、`put_sig_type` 的
+签名字母（指针返回需要新字母 `b` = `unsigned char *`）、宿主符号注册表。
+**漏任何一处，生成的 C 编译失败，函数静默退回 wasm3** —— 而值仍然正确，所以不会
+有任何测试报警。这是 `<167>` 那条"失败必须可见"的又一次印证。
