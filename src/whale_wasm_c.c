@@ -737,7 +737,13 @@ static void emit_expr_call2(FnCtx *f, struct WNode *n)
         else if (arith)
             op(OP_SAR);
         else
-            op(OP_SHR);
+            /* Plain `>>`, not `>>>`. The operand is `unsigned int` /
+               `unsigned long long` in the generated C, so `>>` already is the
+               logical shift wasm asks for. TCC has no lexer token for `>>>`:
+               TOK_SHR is only ever built inside gen_op, so no precedence level
+               in the parser accepts it and the whole translation unit failed -
+               which the wasm3 fallback hid, values stayed correct. */
+            op(OP_SAR);
         ch('(');
         emit_expr(f, n->b);
         ch('&');
@@ -902,6 +908,52 @@ static int materialize(FnCtx *f, int nid)
     n->b = 0;
     n->c = 0;
     return r;
+}
+
+/* Does the tree rooted at `nid` read slot `idx` of `kind` (N_LOCAL or
+   N_GLOBAL)? Only the kinds with operand children recurse - for the leaf kinds
+   `a` means something else (a local index, a global index, a register), so it
+   must not be walked as if it were a child node. */
+static int node_reads_slot(FnCtx *f, int nid, int kind, int idx)
+{
+    struct WNode *n;
+
+    if (nid < 0 || nid >= f->nnode)
+        return 0;
+    n = &f->node[nid];
+    switch (n->kind) {
+    case N_LOCAL:
+    case N_GLOBAL:
+        return n->kind == kind && n->a == idx;
+    case N_CONST:
+    case N_TEMP:
+    case N_MEMSIZE:
+        return 0;
+    default:
+        break;
+    }
+    return node_reads_slot(f, n->a, kind, idx) ||
+           node_reads_slot(f, n->b, kind, idx) ||
+           node_reads_slot(f, n->c, kind, idx);
+}
+
+/* Turn every pending read of a slot into a value, before the slot is written.
+   A deferred `local.get` prints the slot where its value is finally used, so
+   without this it would read whatever the slot holds by then - not what was on
+   the wasm stack when the get ran. */
+static void spill_reads_of(FnCtx *f, int kind, int idx)
+{
+    int i;
+
+    for (i = 0; i < f->sp; i++) {
+        if (node_reads_slot(f, f->stk_node[i], kind, idx)) {
+            int r = materialize(f, f->stk_node[i]);
+
+            if (!f->ok)
+                return;
+            f->stk_reg[i] = r;
+        }
+    }
 }
 
 /* A node whose text is cheap enough to print twice - a local, a constant, a
@@ -1260,6 +1312,15 @@ static void close_ctrl(FnCtx *f, int emit_label)
         put_reg(f, r);
         put_semi(f);
     }
+    /* A loop's body is `for(;;)`, and falling off the end of one restarts it.
+       That is what `br 0` means, but it is not an exit: a body whose back edge
+       is conditional (`if (c) goto Lb;`) would spin forever once `c` goes
+       false. The `break` gives that path somewhere to go. A body that ends in
+       an unconditional `br 0` simply gets an unreachable `break`. */
+    if (c->kind == 1)
+        put_cstr(f, "break");
+    if (c->kind == 1)
+        put_semi(f);
     put_ch(f, '}');
     /* A loop's label is at the top of its body, so `br 0` and falling off the
        end both reach it; a block's label marks where a forward branch lands,
@@ -1879,6 +1940,13 @@ static void translate(FnCtx *f)
             nid = pop_node(f, f->local_type[idx]);
             if (!f->ok)
                 return;
+            /* The popped tree is the right-hand side, so a read of this local
+               inside it is still the old value in C (`p0 = (p0 + 1)`). Reads
+               left *below* it on the stack were pushed earlier and must not
+               see the write. */
+            spill_reads_of(f, N_LOCAL, (int)idx);
+            if (!f->ok)
+                return;
             if (!f->quiet) {
                 id(f->local_name[idx]);
                 ch('=');
@@ -1905,6 +1973,11 @@ static void translate(FnCtx *f)
             if (!f->ok)
                 return;
             f->stk_reg[f->sp - 1] = r;
+            /* The top is a temporary already; anything below it that read this
+               local was pushed before the write and has to be frozen. */
+            spill_reads_of(f, N_LOCAL, (int)idx);
+            if (!f->ok)
+                return;
             if (!f->quiet) {
                 id(f->local_name[idx]);
                 ch('=');
@@ -1955,13 +2028,19 @@ static void translate(FnCtx *f)
                 fail(f, "global.get on an unsupported global");
                 return;
             }
-            /* Deferred like a local read: the slot is printed where the value
-               is used. A float goes through a helper because the bits in the
-               i64 slot have to come out unchanged, which a cast would not do. */
+            /* Written out where it appears, not deferred like a local read: a
+               callee can change a global, so a deferred read would print
+               whatever the slot holds by then. A float goes through a helper
+               because the bits in the i64 slot have to come out unchanged,
+               which a cast would not do. */
             t = f->mod->global_type[gi];
             nid = new_node(f, N_GLOBAL, (WType)t, (int)gi, 0, 0,
                            (t == T_F32) ? "whale_wasm_gget32" :
                            (t == T_F64) ? "whale_wasm_gget64" : NULL, 0, 0.0);
+            if (nid < 0)
+                return;
+            if (materialize(f, nid) < 0)
+                return;
             if (push_node(f, (WType)t, nid) < 0)
                 return;
             break;
