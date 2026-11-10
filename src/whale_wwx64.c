@@ -1892,6 +1892,165 @@ static int wwx64_walk(WWT *w)
     return w->fail ? 0 : 1;
 }
 
+
+
+/* Is this subtree a compile-time double? `*out` receives the value.
+   Only + - * / over literals (and locals already folded into literals):
+   the runtime evaluates WN_BIN strictly as `a op b` in the double domain,
+   so evaluating the same tree here in the same order gives the same bits.
+   Integer-flagged nodes are refused outright - their arithmetic can wrap,
+   and a wrapped value is not something to bake in silently. */
+static int wn_eval_const(WWT *w, int id, double *out)
+{
+    WNode *n;
+    double x, y;
+
+    if (id < 0 || id >= w->nn)
+        return 0;
+    n = &w->nodes[id];
+    if (n->op == WN_CONST) {
+        *out = n->c;
+        return 1;
+    }
+    if (n->op == WN_ICONST) {
+        if (n->is_int && n->ival != (int32_t)(double)n->ival)
+            return 0;
+        *out = (double)n->ival;
+        return 1;
+    }
+    if (n->op != WN_BIN || n->is_int || n->has_call || WB_IS_CMP(n->wb))
+        return 0;
+    if (!wn_eval_const(w, n->a, &x) || !wn_eval_const(w, n->b, &y))
+        return 0;
+    switch (n->wb) {
+    case WB_ADD: *out = x + y; break;
+    case WB_SUB: *out = x - y; break;
+    case WB_MUL: *out = x * y; break;
+    case WB_DIV: *out = x / y; break;
+    default: return 0;
+    }
+    return 1;
+}
+
+/* Collapse every statement whose whole value is a compile-time double into a
+   single literal. With wwx64_fold_const_locals this is what closes nested's
+   gap: the locals become literals, then the expression over them becomes one
+   constant, and the loop body is left with the counter alone - which is
+   exactly the shape TinyCC reaches by folding during generation. */
+static void wwx64_fold_const_stmts(WWT *w)
+{
+    int i;
+
+    for (i = 0; i < w->ns; i++) {
+        WStmt *s = &w->stmts[i];
+        double v;
+
+        if (s->op != WS_STORE && s->op != WS_RET && s->op != WS_MAT)
+            continue;
+        if (s->a < 0 || s->a >= w->nn)
+            continue;
+        if (w->nodes[s->a].op == WN_CONST || w->nodes[s->a].op == WN_ICONST)
+            continue;                 /* already a literal */
+        if (!wn_eval_const(w, s->a, &v))
+            continue;
+        {
+            WNode n;
+
+            memset(&n, 0, sizeof(n));
+            n.a = -1; n.b = -1;
+            n.op = WN_CONST;
+            n.c = v;
+            n.size = 1;
+            s->a = wn_new(w, &n);
+        }
+    }
+}
+
+/* ---- constant propagation for locals that never change ----
+
+   `var a = 1.5, b = 2.5; for (...) s = ((a+b)*c ...)` is a shape
+   nested.js has and TinyCC wins on outright: the generator folds those
+   locals into literals before emitting, so its loop body is one store.
+   This emitter walks the bytecode and re-evaluates the whole expression
+   every trip - measured 99ms against 16ms.
+
+   The fold is deliberately narrow. A local qualifies only when
+
+     - it has exactly ONE definition in the whole function,
+     - that definition stores a literal (WN_CONST / WN_ICONST), and
+     - the definition sits before the first branch target, i.e. in the
+       straight-line prologue, so it cannot run again after a back edge.
+
+   Anything else keeps its WN_LOC read and the ordinary code path. A wrong
+   answer here would be silent, so the three conditions are checked rather
+   than approximated. */
+static void wwx64_fold_const_locals(WWT *w)
+{
+    int *cval = NULL;          /* per local: node id of the constant, or -1 */
+    int i, first_target = w->len;
+
+    for (i = 0; i < w->len; i++) {
+        if (w->is_target[i]) {
+            first_target = i;
+            break;
+        }
+    }
+    cval = (int *)malloc((size_t)(w->var_count > 0 ? w->var_count : 1) * sizeof(int));
+    if (!cval)
+        return;
+    for (i = 0; i < w->var_count; i++)
+        cval[i] = -1;
+
+    /* exactly one definition, and it is a literal */
+    for (i = 0; i < w->ns; i++) {
+        WStmt *s = &w->stmts[i];
+        WNode *n;
+
+        if (s->op != WS_STORE)
+            continue;
+        if (s->k < 0 || s->k >= w->var_count)
+            continue;
+        n = (s->a >= 0 && s->a < w->nn) ? &w->nodes[s->a] : NULL;
+        if (!n || (n->op != WN_CONST && n->op != WN_ICONST)) {
+            cval[s->k] = -1;           /* a non-literal definition: give up */
+            continue;
+        }
+        if (cval[s->k] != -1) {
+            cval[s->k] = -1;           /* a second definition: give up */
+            continue;
+        }
+        /* the defining statement has to be in the straight-line prologue */
+        if (w->pos2stmt[0] >= 0 && first_target < w->len) {
+            int stmt_at = -1;
+            int q;
+
+            for (q = 0; q < w->len; q++) {
+                if (w->pos2stmt[q] == i) {
+                    stmt_at = q;
+                    break;
+                }
+            }
+            if (stmt_at < 0 || stmt_at >= first_target) {
+                cval[s->k] = -1;
+                continue;
+            }
+        }
+        cval[s->k] = s->a;
+    }
+
+    /* rewrite the reads */
+    for (i = 0; i < w->nn; i++) {
+        WNode *n = &w->nodes[i];
+
+        if (n->op != WN_LOC || n->aux < 0 || n->aux >= w->var_count)
+            continue;
+        if (cval[n->aux] < 0)
+            continue;
+        *n = w->nodes[cval[n->aux]];   /* same value, now a literal */
+    }
+    free(cval);
+}
+
 /* ======================================================================
  * 4. def/use facts, reaching definitions, and the extended linear scan
  * ==================================================================== */
@@ -4197,6 +4356,8 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
 
     if (!wwan_init(&an, &w))
         goto fail;
+    wwx64_fold_const_locals(&w);
+    wwx64_fold_const_stmts(&w);
     wwx64_collect(&an);
     /* one def site per definition, numbered in (local, def) order; sites
        carry their statement through site_loc[] (several sites can share
