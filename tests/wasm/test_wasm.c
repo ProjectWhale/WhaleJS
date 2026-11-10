@@ -353,6 +353,30 @@ static const unsigned char GROW_MODULE[] = {
     0x01, 0x28, 0x02, 0x00, 0x0b,
 };
 
+/* An i64 constant whose high half matters.
+ *
+ *   (func (export "mask64") (param i64) (result i64)
+ *     local.get 0  i64.const 0xfffffffc  i64.and)
+ *   (func (export "allone") (result i64) i64.const -1)
+ *
+ * 66 bytes. mask64(0x123456789) must be 0x123456788: the constant is
+ * `fc ff ff ff 0f`, i.e. -4 sign-extended, and clang emits exactly this to
+ * round a count down to a multiple of four. Two things used to lose it - the
+ * immediate was read into an int32_t (so the high half vanished) and the
+ * emitter printed 64-bit constants through a `double` literal, where anything
+ * above 2^53 rounds. Either one turns the mask into 2^64-4 and a
+ * `for (i = 0; i < n; i += 4)` loop never terminates - which is what mix64
+ * in EMCC_MODULE did.
+ */
+static const unsigned char MASK64_MODULE[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
+    0x01, 0x7e, 0x01, 0x7e, 0x60, 0x00, 0x01, 0x7e, 0x03, 0x03, 0x02, 0x00,
+    0x01, 0x07, 0x13, 0x02, 0x06, 0x6d, 0x61, 0x73, 0x6b, 0x36, 0x34, 0x00,
+    0x00, 0x06, 0x61, 0x6c, 0x6c, 0x6f, 0x6e, 0x65, 0x00, 0x01, 0x0a, 0x12,
+    0x02, 0x0b, 0x00, 0x20, 0x00, 0x42, 0xfc, 0xff, 0xff, 0xff, 0x0f, 0x83,
+    0x0b, 0x04, 0x00, 0x42, 0x7f, 0x0b,
+};
+
 static const unsigned char STORE_MODULE[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     /* types: (i32,i32)->(), (i32,f64)->(), (i32)->i32, (i32)->f64 */
@@ -953,6 +977,24 @@ int main(void)
             "String(q.sum8(1000)) + ':' + String(q.sum8(0)) + ':' +"
             " String(q.sum8(1))",
             "124716:0:0", "emcc: a counted loop terminates");
+    }
+
+    /* ---- an i64 constant whose high half matters ---- */
+    {
+        JSValue gk, kab;
+
+        gk = JS_GetGlobalObject(ctx);
+        kab = JS_NewArrayBufferCopy(ctx, MASK64_MODULE, sizeof(MASK64_MODULE));
+        JS_SetPropertyStr(ctx, gk, "__mask64", kab);
+        JS_FreeValue(ctx, gk);
+
+        /* 0xfffffffc has to survive as a 64-bit -4. Truncated to 32 bits it
+           becomes 0, and printed through a double it becomes 2^64-4; either
+           way the `i < (n & ~3)` loop it exists for stops terminating. */
+        eval_and_check_string(ctx,
+            "var k = WebAssembly.instantiate(__mask64, {}).instance.exports;\n"
+            "String(k.mask64(0x123456789n)) + ':' + String(k.allone())",
+            "591751048:-1", "i64.const with the high half set");
     }
 
     /* ---- cross-function calls, globals, wide signatures ---- */

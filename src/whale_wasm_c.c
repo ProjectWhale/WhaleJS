@@ -903,10 +903,39 @@ static void emit_expr(FnCtx *f, int nid)
         if (n->type == T_I32) {
             inum((int)(int32_t)n->ival);
         } else if (n->type == T_I64) {
+            uint64_t u = (uint64_t)n->ival;
+
+            /* A literal cannot spell every 64-bit value here: the token
+               interface carries numbers as `double`, so anything above 2^53
+               comes back rounded (`0xfffffffc` was emitted as
+               1.8446744073709552e+019, i.e. as a mask of 2^64-4 instead of
+               2^32-4), and a negative literal after a cast is rejected by the
+               parser outright. Rebuilding the value from 16-bit pieces avoids
+               both: every piece is a small non-negative int, and the shifts
+               put them back in place. */
             ch('(');
-            kw(WK_UNSIGNED); kw(WK_LONG); kw(WK_LONG);
+            {
+                int shift, first = 1;
+
+                for (shift = 48; shift >= 0; shift -= 16) {
+                    unsigned int seg = (unsigned int)((u >> shift) & 0xffffu);
+
+                    if (!seg && (shift != 0) && first)
+                        continue;       /* no leading zero pieces */
+                    if (!first)
+                        ch('|');
+                    ch('(');
+                    kw(WK_UNSIGNED); kw(WK_LONG); kw(WK_LONG);
+                    ch(')');
+                    inum((int)seg);
+                    if (shift) {
+                        op(OP_SHL);
+                        inum(shift);
+                    }
+                    first = 0;
+                }
+            }
             ch(')');
-            dnum((double)(uint64_t)n->ival);
         } else {
             dnum(n->dval);
         }
@@ -1189,21 +1218,23 @@ static const OpDef ops[] = {
     { 0x4d, T_I32, NULL, "whale_le32", 1 },
     { 0x4e, T_I32, NULL, "whale_ges32", 1 },
     { 0x4f, T_I32, NULL, "whale_ge32", 1 },
-    /* 0x50 is i64.eqz, which is unary and has its own case - it used to sit
-       here as a binary compare, so it popped two operands and drove the value
-       stack under on every `(i64.eqz)` clang emits for a loop counter. */
-    { 0x51, T_I64, "ne", NULL, 1 },
-    { 0x52, T_I64, NULL, "whale_lts64", 1 },
-    { 0x53, T_I64, NULL, "whale_lt64", 1 },
-    { 0x54, T_I64, NULL, "whale_gts64", 1 },
-    { 0x55, T_I64, NULL, "whale_gt64", 1 },
-    { 0x56, T_I64, NULL, "whale_les64", 1 },
-    { 0x57, T_I64, NULL, "whale_le64", 1 },
-    { 0x58, T_I64, NULL, "whale_ges64", 1 },
-    { 0x59, T_I64, NULL, "whale_ge64", 1 },
-    { 0x5a, T_F32, "eq", NULL, 1 }, { 0x5b, T_F32, "ne", NULL, 1 },
-    { 0x5c, T_F32, "lt", NULL, 1 }, { 0x5d, T_F32, "gt", NULL, 1 },
-    { 0x5e, T_F32, "le", NULL, 1 }, { 0x5f, T_F32, "ge", NULL, 1 },
+    /* The comparison run used to be numbered from 0x50, i.e. every entry sat
+       one opcode too early, so i64.ne ran i64.eq and the whole 64-bit compare
+       family was shifted. A loop `local.get i; i64.const k; i64.ne; br_if 0`
+       therefore exited on equality and mix64 came out wrong from n = 8 up.
+       0x50 is i64.eqz: unary, and it has its own case below. */
+    { 0x51, T_I64, "eq", NULL, 1 }, { 0x52, T_I64, "ne", NULL, 1 },
+    { 0x53, T_I64, NULL, "whale_lts64", 1 },
+    { 0x54, T_I64, NULL, "whale_lt64", 1 },
+    { 0x55, T_I64, NULL, "whale_gts64", 1 },
+    { 0x56, T_I64, NULL, "whale_gt64", 1 },
+    { 0x57, T_I64, NULL, "whale_les64", 1 },
+    { 0x58, T_I64, NULL, "whale_le64", 1 },
+    { 0x59, T_I64, NULL, "whale_ges64", 1 },
+    { 0x5a, T_I64, NULL, "whale_ge64", 1 },
+    { 0x5b, T_F32, "eq", NULL, 1 }, { 0x5c, T_F32, "ne", NULL, 1 },
+    { 0x5d, T_F32, "lt", NULL, 1 }, { 0x5e, T_F32, "gt", NULL, 1 },
+    { 0x5f, T_F32, "le", NULL, 1 }, { 0x60, T_F32, "ge", NULL, 1 },
     { 0x61, T_F64, "eq", NULL, 1 }, { 0x62, T_F64, "ne", NULL, 1 },
     { 0x63, T_F64, "lt", NULL, 1 }, { 0x64, T_F64, "gt", NULL, 1 },
     { 0x65, T_F64, "le", NULL, 1 }, { 0x66, T_F64, "ge", NULL, 1 },
@@ -2153,9 +2184,11 @@ static void translate(FnCtx *f)
         case 0x42:      /* i64.const */
         case 0x43:      /* f32.const */
         case 0x44: {    /* f64.const */
-            /* A constant is not a temporary: it is printed where it is used,
-               so `local.get 1 i32.const 3 i32.mul` adds no C statement. */
-            int32_t iv = 0;
+            /* Only the i32 case narrows. `i64.const` keeps all 64 bits: it
+               was read into an int32_t too, so `i64.const -4` (fc ff ff ff
+               0f) lost its high half and every mask clang emits for a 4-way
+               unrolled loop came out as ~2^63 instead of ~3. */
+            int64_t iv = 0;
             double dv = 0.0;
             WType t = (opcode == 0x41) ? T_I32 : (opcode == 0x42) ? T_I64 :
                       (opcode == 0x43) ? T_F32 : T_F64;
@@ -2164,15 +2197,14 @@ static void translate(FnCtx *f)
             if (opcode == 0x41)
                 iv = (int32_t)rd_s64(f);
             else if (opcode == 0x42)
-                iv = (int32_t)rd_s64(f);
+                iv = rd_s64(f);
             else if (opcode == 0x43)
                 dv = rd_f32(f);
             else
                 dv = rd_f64(f);
             if (!f->ok)
                 return;
-            nid = new_node(f, N_CONST, t, 0, 0, 0, NULL,
-                           (int64_t)(uint64_t)iv, dv);
+            nid = new_node(f, N_CONST, t, 0, 0, 0, NULL, iv, dv);
             if (push_node(f, t, nid) < 0)
                 return;
             break;
@@ -2372,18 +2404,19 @@ static void translate(FnCtx *f)
                 return;
             break;
         }
-        case 0x50: {    /* i64.eqz */
-            /* Unary, not the binary compare it used to be modelled as - that
-               popped two operands and drove the value stack under. The unary
-               form is correct on its own (see the shift tests), but the bodies
-               that contain it in a counted loop still translate to wrong code:
-               mix64 matches the interpreter for n = 1..3 and diverges at
-               n = 10, so the unrolled remainder loop is not modelled right.
-               Refusing keeps the interpreter, which is slow and correct;
-               translating gives fast and wrong. */
-            (void)pop_node(f, T_I64);
-            fail(f, "i64.eqz in a shape the translator does not model yet");
-            return;
+        case 0x50: {    /* i64.eqz - unary, unlike the 0x51..0x59 run */
+            int a = pop_node(f, T_I64);
+            int nid;
+
+            if (!f->ok)
+                return;
+            /* `!` on the 64-bit value: zero gives 1, anything else 0. It sat
+               in the binary-compare run of the table for a while, where it
+               popped a second operand and drove the value stack under. */
+            nid = new_node(f, N_NOT, T_I32, a, 0, 0, NULL, 0, 0.0);
+            if (push_node(f, T_I32, nid) < 0)
+                return;
+            break;
         }
 
         /* memory.grow moves the linear memory block, so the host has to be
