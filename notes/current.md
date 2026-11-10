@@ -8566,3 +8566,48 @@ whale wasm: 1 function(s) kept the interpreter (0 unsupported opcode,
 携带参数而非结果），但还没有能验证它的最小模块。
 
 性能无回退：memsum 37ms / LCG 37ms（best of 3）。
+
+### <169> 补充：mix64 的真实控制流（逐字节解出，推翻上一轮的推算）
+
+`<167>` 补充 2 里我推断"外层 loop 声明的结果只由 fall-through 交付"。**解出真实
+字节码后，那个推断是错的。**下面是 emcc `mix64` 本体（`temp/emccshift.wasm`，
+body 起点处的局部声明是 `126 x 0x02` 那种误读——真实是 `localdecl(3 groups)`，
+代码段从 body+8 开始）的完整 CFG：
+
+```
+  16 i32.ge_u ; 17 if bt=0x40          ← if (n >= 4)
+  19..28   local 4 = n - 4              (i64)
+  30..32   local 2 = 0                  (i64, 展开计数)
+  34 loop bt=0x40                       ← 主展开循环（每轮 +4）
+ 118..125  local 2 += 4
+ 125..128  local 4  -> i32.wrap -> br_if 0     (continue)
+ 130 end                                ← 主循环结束（fall-through 退出）
+ 131..134  local.get 3 ; i64.eqz ; br_if 1      ← ★ 关键：目标是外层 loop
+ 136 end                                ← 关闭 if
+ 137..139  local 2 = 0
+ 141 loop bt=0x40                       ← 余数循环（每轮 +1）
+ 165..175  local 2 += 1 ; local 3 -> i32.wrap -> br_if 0
+ 177 end
+ 178 end                                ← 关闭外层 loop (bt=0x7e)
+ 179 local.get 0 ; 181 end              ← 函数返回 local 0
+```
+
+结论有两条，都和我之前写的不一致：
+
+1. **外层 loop 的 fall-through 确实不交付结果**。它在 178 处 `end`，落出循环体
+   就回到 `for(;;)` 的头部——**外层循环是无限的**，它的"结果"永远用不到。
+   我上一轮说"fall-through 是唯一交付点"是错的。
+2. **`br_if 1`（offset 134）确实指向那个 `bt=0x7e` 的 loop**，且**不携带值**
+   （条件由 `i64.eqz` 提供，i32）。所以"对 loop 目标不弹结果"这条规则是对的。
+
+### 为什么上一轮改了还是错
+
+因为在"对 loop 目标不弹结果"之外，还要**放宽 `close_ctrl` 对 loop+结果的拒绝**，
+而放宽之后 `result_written` 标志太宽：一个**不携带值的 br** 也会把它置 1，于是
+"fall-through 没交付"不再报错。对这个函数恰好无害（结果没人用），但对
+`<167>` 描述的那种 sha256 形状就是真错——那正是拒绝存在的理由。
+
+**也就是说：这个函数需要的是"loop 的结果无人使用 ⇒ 可以丢弃"的判定，而不是
+"谁写过 result_reg"的判定。**下次的起点就在这里：`close_ctrl` 在 loop 帧上，
+若 loop 的结果从未被任何 `br` 携带、且循环体是无限的（fall-through 不可达），
+则整个 loop 可作为语句处理、result_reg 不必存在。
