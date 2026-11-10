@@ -8637,3 +8637,23 @@ body 起点处的局部声明是 `126 x 0x02` 那种误读——真实是 `local
 
 - `WHALE_JIT_SRC` 的 `fopen` 在 `#ifdef WHALE_DEBUG` 里。不开 `--whale_debug=y` 时这个环境变量**静默无效**（`whale_mirror_tried = 1` 但 fp 为空），看起来像"已经支持但没生效"。
 - `xmake` 的依赖追踪在 `git stash pop` 之后认为源文件没变，于是不重编。验证性能数字前必须 `touch src/whale_wasm_c.c`。本轮因此测出过一次假的"653ms vs 1564ms"——那次跑的是 stash 期间的旧库，其实两边都是 wasm3。
+
+### <171> 补充：剩下的编译失败分布（下一轮的起点）
+
+修完 fib 后重新普查 25 个 case，仍然有 14 个不进编译代码。按第一条 bail 分组：
+
+| 站点 | case | 原因 |
+|---|---|---|
+| `push_atom_value` line~10319 | sieve / object / string | **对象槽耗尽**：可编码槽只有 15（`WHALE_OBJ_MAX`），`whale_objs >= WHALE_CALL_BASE` |
+| `get_field2` line~11025 | array / sieve / object / string | 接在上一条之后；`!WHALE_IS_SLOT(ta)` |
+| `array_from` line~11290 | objshape | 未支持 |
+| `mod` line~13382 | props_diff / list_reconcile | `%` 在 sp>=3 时的形状 |
+| `get_field2` line~11019 | 多个 | struct 形状集未稳定 |
+
+**对象槽上限是结构性的**：`cur[]` 是 `uint8_t`，每到一个跳转目标就整体快照，所以槽号只能塞进类型字节的高 4 位（slot+1），上限正好 15。`whale_jit.h` 里有 `#if WHALE_CALL_BASE > WHALE_OBJ_MAX #error` 静态断言把两个常量锁在一起，文档也写明"单独抬高任何一个会变成静默错答"。放宽它要动快照机制本身，不是小改。
+
+**所以下一步的取舍**：与其抬槽上限，不如先看 `sieve` 编译后到底能快多少——它现在是 119-145ms（解释器），node 53ms。如果编译后仍在 100ms 量级，说明瓶颈不在"有没有编译"，那就该换方向。
+
+### 一个测量方法上的坑
+
+`node perftest/main.js` 的引擎一栏对比的是**整体**，而整体里大半 case 走解释器；要判断 JIT 的真实状态必须逐 case 看 `[bail-step]`。同理 `node -e` 在这个环境的 stdout 是坏的（`Error: open EISDIR`），探针脚本要写成文件再跑。
