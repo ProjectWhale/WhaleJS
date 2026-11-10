@@ -126,6 +126,79 @@ static int whale_wasm_c_dbg(void)
     return on;
 }
 
+/* Why the last translation was refused, and how many were refused.
+ *
+ * A refusal is silent on purpose - the function keeps its wasm3 body and the
+ * answers stay correct - but that is also how three bugs stayed hidden: the
+ * module worked, only slowly. The reason is kept per attempt so the binding can
+ * report it, and the causes are counted so a module's coverage is one line
+ * rather than a debug log.
+ */
+static char g_decline[160];
+static int g_declines;
+static int g_decline_unsupported;
+static int g_decline_call;
+static int g_decline_other;
+
+static void note_decline(const char *why)
+{
+    if (why && *why)
+        snprintf(g_decline, sizeof(g_decline), "%s", why);
+    g_declines++;
+    if (why && !strncmp(why, "unsupported opcode", 18))
+        g_decline_unsupported++;
+    else if (why && !strncmp(why, "call to a function", 18))
+        g_decline_call++;
+    else
+        g_decline_other++;
+}
+
+/* The reason the most recent translation was refused, or "" if it was not. */
+const char *JS_WhaleWasmTranslateDecline(void)
+{
+    return g_decline;
+}
+
+void JS_WhaleWasmTranslateDeclineReset(void)
+{
+    g_decline[0] = 0;
+    g_declines = 0;
+    g_decline_unsupported = 0;
+    g_decline_call = 0;
+    g_decline_other = 0;
+}
+
+int JS_WhaleWasmTranslateDeclineCount(void)
+{
+    return g_declines;
+}
+
+int JS_WhaleWasmTranslateDeclineUnsupported(void)
+{
+    return g_decline_unsupported;
+}
+
+int JS_WhaleWasmTranslateDeclineCall(void)
+{
+    return g_decline_call;
+}
+
+int JS_WhaleWasmTranslateDeclineOther(void)
+{
+    return g_decline_other;
+}
+
+
+/* Every refusal goes through here, so no path can be added that skips the
+   bookkeeping. */
+static int decline(const char *why)
+{
+    note_decline(why);
+    if (whale_wasm_c_dbg())
+        fprintf(stderr, "[wasm-c] declined: %s\n", why ? why : "?");
+    return 0;
+}
+
 /* Token emission, provided by the engine (src/tcc/whale_tcc_iface.c). */
 extern void JS_WhaleTokReset(void);
 extern void JS_WhaleTokPush(int t, double val);
@@ -197,6 +270,7 @@ typedef struct WasmCModule {
 
 typedef struct FnCtx {
     const uint8_t *body;
+    const uint8_t *body_start;
     const uint8_t *end;
     int ok;
     int quiet;                  /* pass 1: count only, emit nothing */
@@ -299,7 +373,10 @@ static void fail(FnCtx *f, const char *msg)
 {
     if (f->ok) {
         f->ok = 0;
-        snprintf(f->err, sizeof(f->err), "%s", msg);
+        /* The offset of the opcode that failed, relative to the body start: the
+           message alone does not say which one it was. */
+        snprintf(f->err, sizeof(f->err), "%s at +%d", msg,
+                 f->body ? (int)(f->body - f->body_start) : -1);
     }
 }
 
@@ -483,7 +560,7 @@ static int popreg(FnCtx *f, WType expect)
     int nid = f->sp > 0 ? f->stk_node[f->sp - 1] : -1;
 
     if (f->sp <= 0) {
-        fail(f, "value stack underflow");
+        fail(f, "value stack underflow in popreg");
         return 0;
     }
     f->sp--;
@@ -668,6 +745,20 @@ static const char *shift_form(const char *name, int *bits, int *arithmetic)
 
 static void emit_expr(FnCtx *f, int nid);
 
+/* Emit a cast type. These are multi-word C types, and `id()` pushes exactly one
+   identifier token - a single "long long" is not a type the parser knows, so
+   the expression that followed it failed to parse and the whole function
+   silently fell back to wasm3. Each word is its own keyword token. */
+static void put_cast_type(FnCtx *f, int bits)
+{
+    if (bits == 32) {
+        kw(WK_INT);
+    } else {
+        kw(WK_LONG);
+        kw(WK_LONG);
+    }
+}
+
 static void emit_cmp_op(FnCtx *f, int a, int b, const char *c_op)
 {
     if (!strcmp(c_op, "<")) op(OP_LT);
@@ -694,14 +785,16 @@ static void emit_expr_cmp_helper(FnCtx *f, int nid, struct WNode *n)
 
         c_op = signed_cmp_form(n->name, &cast);
         if (c_op) {
+            int bits = cast[0] == 'i' ? 32 : 64;
+
             ch('(');
             ch('(');
-            id(cast);
+            put_cast_type(f, bits);
             ch(')');
             emit_expr(f, n->a);
             emit_cmp_op(f, n->a, n->b, c_op);
             ch('(');
-            id(cast);
+            put_cast_type(f, bits);
             ch(')');
             emit_expr(f, n->b);
             ch(')');
@@ -728,7 +821,7 @@ static void emit_expr_call2(FnCtx *f, struct WNode *n)
         ch('(');
         if (arith) {
             ch('(');
-            id(bits == 32 ? "int" : "long long");
+            put_cast_type(f, bits);
             ch(')');
         }
         emit_expr(f, n->a);
@@ -979,7 +1072,7 @@ static int pop_node(FnCtx *f, WType expect)
     int nid;
 
     if (f->sp <= 0) {
-        fail(f, "value stack underflow");
+        fail(f, "value stack underflow in pop_node");
         return -1;
     }
     if (f->stk_type[f->sp - 1] != expect) {
@@ -1069,7 +1162,10 @@ static const OpDef ops[] = {
     { 0x4d, T_I32, NULL, "whale_le32", 1 },
     { 0x4e, T_I32, NULL, "whale_ges32", 1 },
     { 0x4f, T_I32, NULL, "whale_ge32", 1 },
-    { 0x50, T_I64, "eq", NULL, 1 }, { 0x51, T_I64, "ne", NULL, 1 },
+    /* 0x50 is i64.eqz, which is unary and has its own case - it used to sit
+       here as a binary compare, so it popped two operands and drove the value
+       stack under on every `(i64.eqz)` clang emits for a loop counter. */
+    { 0x51, T_I64, "ne", NULL, 1 },
     { 0x52, T_I64, NULL, "whale_lts64", 1 },
     { 0x53, T_I64, NULL, "whale_lt64", 1 },
     { 0x54, T_I64, NULL, "whale_gts64", 1 },
@@ -1303,6 +1399,18 @@ static void close_ctrl(FnCtx *f, int emit_label)
     c = &f->ctrl[f->depth - 1];
     label = c->label;
 
+    /* A `loop` with a result type is the one shape this translator does not
+       model. Its result exists only on the fall-through path, while `br 1` out
+       of an inner block also targets it and writes `result_reg` - so the two
+       paths disagree about who owns the value, and the slot ends up holding
+       either a stale value or nothing. Clang emits this for a loop whose body
+       always exits by `br` but whose type still names a result (see the emcc
+       sha256 body in the tests). Refusing it keeps the wasm3 fallback, which
+       is correct; emitting the disagreeing code is not. */
+    if (c->has_result && c->kind == 1) {
+        fail(f, "loop with a result type");
+        return;
+    }
     if (c->has_result && f->sp > c->sp_at_entry) {
         int r = materialize(f, f->stk_node[f->sp - 1]);
 
@@ -2104,6 +2212,19 @@ static void translate(FnCtx *f)
             if (push_node(f, T_I32, nid) < 0)
                 return;
             break;
+        }
+        case 0x50: {    /* i64.eqz */
+            /* Unary, not the binary compare it used to be modelled as - that
+               popped two operands and drove the value stack under. The unary
+               form is correct on its own (see the shift tests), but the bodies
+               that contain it in a counted loop still translate to wrong code:
+               mix64 matches the interpreter for n = 1..3 and diverges at
+               n = 10, so the unrolled remainder loop is not modelled right.
+               Refusing keeps the interpreter, which is slow and correct;
+               translating gives fast and wrong. */
+            (void)pop_node(f, T_I64);
+            fail(f, "i64.eqz in a shape the translator does not model yet");
+            return;
         }
 
         /* memory.grow moves the linear memory block, so the host has to be
@@ -2931,6 +3052,7 @@ static void run_pass(FnCtx *f, int quiet)
     f->ok = 1;
     f->quiet = quiet;
     f->body = j->body;
+    f->body_start = j->body;
     f->end = j->body + j->body_len;
     f->mod = j->mod;
     f->func_index = j->func_index;
@@ -3285,10 +3407,23 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
                 fprintf(stderr, " %02x", body[k]);
             fprintf(stderr, "\n");
         }
-        return 0;
+        /* `g_lazy.err` is the translator's own reason when the body was
+           refused before the C compile even ran; otherwise the C compile
+           itself failed, which the token dump above diagnoses. */
+        return decline(g_lazy.ok ? "the generated C did not compile"
+                                 : g_lazy.err);
     }
-    if (!g_lazy.ok)
-        return 0;
+    if (!g_lazy.ok) {
+        if (whale_wasm_c_dbg()) {
+            size_t k;
+
+            fprintf(stderr, "[wasm-c] %s: %s\n  body:", name, g_lazy.err);
+            for (k = 0; k < body_len && k < 64; k++)
+                fprintf(stderr, " %02x", body[k]);
+            fprintf(stderr, "\n");
+        }
+        return decline(g_lazy.err);
+    }
     if (whale_wasm_c_dbg())
         fprintf(stderr, "[wasm-c] %s translated\n", name);
     return 1;

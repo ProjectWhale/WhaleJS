@@ -43,6 +43,16 @@
    the engine's TCC state; the address only exists after the batch relocate.
    `mod_ctx` is the translator's own per-module table (opaque here), and
    `func_index` is the function's index in the module's function space. */
+/* What the translator refused, and why. A refusal is not an error - the
+   function keeps its wasm3 body and stays correct - but it must be visible, or
+   a translator gap looks like a working module that is merely slow. */
+extern const char *JS_WhaleWasmTranslateDecline(void);
+extern void JS_WhaleWasmTranslateDeclineReset(void);
+extern int JS_WhaleWasmTranslateDeclineCount(void);
+extern int JS_WhaleWasmTranslateDeclineUnsupported(void);
+extern int JS_WhaleWasmTranslateDeclineCall(void);
+extern int JS_WhaleWasmTranslateDeclineOther(void);
+
 extern int JS_WhaleWasmTranslate(const char *name, const uint8_t *body,
                                  size_t body_len, int nparams,
                                  const int *params, int nresults,
@@ -1652,6 +1662,25 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
                     break;
             }
             JS_WhaleWasmModuleFree(tmod);
+
+            /* One line per module. Silent when everything translated, so a
+               clean run stays clean; otherwise it names the cause, which is
+               what turns "it works but it is slow" into a bug report. */
+            if (JS_WhaleWasmTranslateDeclineCount() > 0) {
+                /* `offered` counts *attempts* over every pass, so a function
+                   that succeeded on the second pass is counted twice here -
+                   which is why this reports the refusals by cause rather than
+                   trying to turn the two numbers into a ratio. */
+                fprintf(stderr,
+                        "whale wasm: %d function(s) kept the interpreter "
+                        "(%d unsupported opcode, %d a call to an untranslated "
+                        "callee, %d other); last: %s\n",
+                        JS_WhaleWasmTranslateDeclineCount(),
+                        JS_WhaleWasmTranslateDeclineUnsupported(),
+                        JS_WhaleWasmTranslateDeclineCall(),
+                        JS_WhaleWasmTranslateDeclineOther(),
+                        JS_WhaleWasmTranslateDecline());
+            }
 
             /* One relocate for the whole module. Doing it per function would
                move every function compiled before it, and the pointers already
