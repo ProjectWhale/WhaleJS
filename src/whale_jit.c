@@ -1298,6 +1298,11 @@ static int    *whale_out_len = &go_len;
 static int whale_selfjump_tgt = -1;   /* -1: no candidate */
 static int whale_selfjump_after;      /* output length right after the jump */
 static int whale_selfjump_before;     /* output length right before it */
+/* Which buffer whale_selfjump_after indexes. Inlining redirects whale_out_len
+   at whale_inline_len while a callee body is being built, and the lengths of
+   two different buffers can coincide - comparing them without this would
+   truncate the wrong one. */
+static int *whale_selfjump_buf;
 
 /* ---- loop buffering ------------------------------------------------------
  * A loop body is built in its own buffer and emitted in one go. Nothing is
@@ -8995,7 +9000,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                to materialise, and asking for one emits `v[k] = () ;`, which TinyCC
                refuses. That is exactly the shape a `catch` produces, since it parks
                undefined where the handler will look for the exception. */
-            if (whale_selfjump_tgt == pos && *whale_out_len == whale_selfjump_after) {
+            if (whale_selfjump_tgt == pos && whale_selfjump_buf == whale_out_len &&
+                *whale_out_len == whale_selfjump_after) {
                 *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */
                 whale_selfjump_tgt = -1;
             }
@@ -13864,6 +13870,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 fold_commit(fm);
                 whale_selfjump_tgt = tgt;
                 whale_selfjump_after = *whale_out_len;
+                whale_selfjump_buf = whale_out_len;
                 sp--;
                 /* the edge leaving this jump defines the target state */
                 if ((tgt >= 0) && (tgt <= len) && (!seen[tgt])) {
