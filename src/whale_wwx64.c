@@ -4534,15 +4534,19 @@ int whale_wwx64_enabled(void)
 
     if (!wwx64_isa_ready)
         wwx64_isa_detect();
-    /* Opt-in, because the emitter is still behind the TinyCC path on the
-       integer-loop shapes (ident / branch / loop_sum): those become fast under
-       TCC because the generator unrolls their loops 4x and mirrors the counter
-       into a GPR, and this emitter does neither yet. Everything else it does is
-       either at parity or ahead - see notes <160>.
+    /* Opt-in. This used to be because the emitter was behind on the
+       integer-loop shapes (ident / branch / loop_sum) - TCC unrolls those
+       loops 4x and mirrors the counter into a GPR, which this emitter did not
+       do. That no longer holds: after <173> (the local-index decode, which had
+       been declining every function with a local past slot 3) and <175>
+       (constant propagation), the measured numbers are ident 7ms vs 13,
+       branch 42 vs 48, loop_sum 45 vs 47 - the emitter is ahead on all three,
+       and ahead or at parity on every other case it takes over (arith 61 vs
+       TCC 97, minmax 41 vs 61, fib 47 vs 91; perftest, WHALE_NO_MEMO=1).
 
-       WHALE_WWX64=1 opts in; the TinyCC path stays the default until the
-       integer-loop gap is closed, so a perftest run cannot regress by
-       accident. */
+       It stays opt-in because flipping the default changes behaviour for
+       every embedder, and that is not this file's decision to make. Turning it
+       on is a one-line change here. */
     s = getenv("WHALE_WWX64");
     return s && *s && *s != '0';
 }
