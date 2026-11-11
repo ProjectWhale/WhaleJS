@@ -1137,3 +1137,36 @@ double core(void *ctx, JSValue *args, double *An, int *deopt,
 **所以 `<204>` 列的工单还要再加一层**：要么给 core 增加一条 `JSValue` 参数通道（新 ABI、新的解箱/装箱路径、所有嵌入方都要适配），要么维持"只收纯数值签名"的现状。后者意味着 **11/25 就是这个后端的天花板**，与 IR 是否丰富无关。
 
 **这条比前面所有结论都更值得记住**：评估"能否扩展覆盖"时，第一个该看的是**函数签名**（参数/返回值是否全是数值），而不是 opcode 覆盖。opcode 是第二层过滤。
+
+<207>(试过并回退，两个重要发现): **`put_var_ref0` 实现成功但让 `closure` 从 9ms 变 48ms；顺带挖出 `ww_cmp_cell_tag` 潜伏的编码 bug**。
+
+目标：`<202>` 说 `put_var_ref0`(231) 只挡 `closure`，而 `<206>` 说它签名是纯数值。这次读 `temp/closure_gen.c` 确认了——内层函数 `An[0]` 是 double、返回 double，只差一个写 cell 的 opcode。
+
+**实现**（约 60 行）：
+- 新增 `WS_CREF_ST` 语句类型；walk 里加 `OP_put_var_ref0..3` + `OP_put_var_ref`；
+- `wwx64_collect` 把 cell 写记成 def，id 用 `var_count + arg_count + k`（与 `wwx64_node_local` 给 `WN_CREF` 的 id 一致）；
+- `wwx64_collect_uses` 把 `WS_CREF_ST` 的 RHS 纳入；
+- 发射器：`ptr = cells[k]`; `[ptr+0] = v`; `[ptr+8] = 8`，与 TinyCC 的 `_p0->u.float64 = v; _p0->tag = 8;` 等价。
+
+**顺带修掉两个编码 bug**，都是 `ww_cmp_cell_tag` / `ww_set_cell_tag` 的，且**此前从未被执行过**（没有任何接管 case 读过闭包 cell）：
+1. `ww_cmp_cell_tag` 少发 `disp8`——`48 83 /7 ib` 是 modrm + disp8 + imm8，代码只发 modrm 和 imm，于是 tag 值被当 disp8、下一条 `jne` 的操作码被当 imm8。反汇编里表现为 `cmp qword [rax+0x8],0x75`（0x75 是 jne）。
+2. `ww_set_cell_tag` 的 modrm 用了 `reg=7`（那是 `/7 cmp` 的扩展），`48 C7 /0` 必须是 `reg=0`。用 7 会解成 `xbegin` 之类。
+
+修好后 `closure` 跑通、check=1001000 与 TCC 一致。
+
+**但性能从 9ms 掉到 48ms，回退。**
+
+原因不是新代码慢，而是**接管了错误的函数**：
+
+| | 接管的 core | 耗时 |
+|---|---|---:|
+| 基线 | **0 个**（`closure` 完全走 TinyCC） | 9ms |
+| 改后 | 1 个（外层 `makeCounter` 工厂） | **48ms** |
+
+热循环在**内层** `c(steps)` 里，而内层函数**在 TinyCC 路径下也编译失败**（`whale_jit: 1 compilation(s) failed ... whale_jit_core_2`，`WHALE_WWX64=0` 时同样出现）。所以：
+
+**`put_var_ref0` 让 wwx64 接管了唯一能接管但不该接管的那个函数**——`makeCounter` 只调用一次，而它内部要回调那个仍然走解释器的内层闭包。接管它等于把"工厂 + 一次性建闭包"从 TinyCC 换成 wwx64，没有任何热路径收益，反而因为 `core_2` 仍失败而整体变慢。
+
+**教训**：`<202>`/`<206>` 的"opcode / 签名"两层过滤还不够，还有**第三层——接管这个函数是否能覆盖热路径**。补一个 opcode 让某个 case "进得来"不等于让它"变快"；`closure` 是反例：进来了，慢了 5 倍。
+
+已全部回退，树回到 `f350070`，`chk.js` 11/11 一致。
