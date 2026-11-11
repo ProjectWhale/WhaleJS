@@ -1019,3 +1019,27 @@ if (groups[i].lo <= last_hi[groups[i].local]) {
 **这条推翻了我前两轮写在 notes 里的规则，应该按本条修正**：对齐到 16 字节不够，也不能只数跨行；要看 `start % 64`。而且没有证据表明某个固定余数总是最好——`0x90`（余 0x10）快，`0x70`（余 0x30）慢，但两者都是同一个 core 上不同长度的 prologue 造成的，无法从原理推导，只能测。
 
 工具留在 `temp/layout.js`，下次改布局先跑它看 `start % 64`，再跑 A/B。
+
+<202>(普查，重新确认覆盖缺口): **14 个未接管 case 的阻塞 opcode 重新点名**（用 `temp/gaps.bat` + `temp/opmap.js`，后者按引擎自己的编号规则还原名字：DEF 段 0..251，临时 `def()` 段从 `OP_nop+1 = 185` 起）。
+
+| opcode | 名字 | 阻塞的 case | 数量 |
+|---|---|---|---:|
+| 38 | `array_from` | arr_methods, array, list_reconcile, nested2d, objshape, string | **6** |
+| 11 | `object` | immutable_update, object, objshape, props_diff, vnode_build | **5** |
+| 70 | `get_array_el` | list_reconcile, nested2d | 2 |
+| 64 | `get_field` | props_diff | 1 |
+| 66 | `put_field` | objfields | 1 |
+| 56 | `get_var` | sieve | 1 |
+| 231 | `put_var_ref0` | closure | 1 |
+| 239 | `get_length` | arr_methods, array | 2 |
+| 198 | `scope_in_private_field` | stringcat | 1 |
+
+**结论和 `<176>` 一致，但现在有精确数字**：这不是"一堆小缺口"，而是**一个特性——对象/数组访问**。`array_from`(38) 和 `object`(11) 加起来覆盖 11 个 case（有重叠），而要支持它们得在 `WN_*` 里新增内存访问节点、在发射器里实现 GPR 地址计算、边界检查、JSValue tag 分支——和 TinyCC 路径那 100 多行 `OP_get_array_el` 等价。
+
+**两个"便宜"项的实际价值比想象的更低**：
+- `put_var_ref0`(231) 只解锁 `closure`，而它是全部 25 个 case 里最小的之一（9-11ms）。
+- `get_var`(56) 名义上只挡在 `sieve` 门口，但 `sieve` 的实现立刻就要 `new Uint8Array(n+1)`、`flags[i] = 1`、`if (flags[p])`——**类型化数组的指针缓存 + 边界检查 + 元素读写**，比 `get_var` 本身重得多。补 56 不会让 `sieve` 进得来。
+
+**所以"扩展覆盖"这件事没有中间档可走**：要么做完整的对象/数组访问（一整个工单），要么维持现状。`<176>` 当时的判断是对的，这次只是把数字钉死了。
+
+在只做 `bitops`/`loop_sum` 这类纯数值 case 的前提下，wwx64 当前的 11/25 覆盖已经是这个 IR 形状的上限。
