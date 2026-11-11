@@ -901,12 +901,20 @@ static int ww_movsd_arg(WWC *c, int xmm, int32_t byte_disp, int store)
 }
 
 
-/* cmp qword [rax+8], imm8 (the JSValue tag field of a closure cell) */
+/* cmp qword [rax+8], imm8 (the JSValue tag field of a closure cell).
+
+   48 83 /7 ib takes modrm, then disp8, then the immediate. The disp8 was
+   missing, so the tag went into the displacement and the next instruction's
+   first byte became the immediate - a closure read therefore compiled to a
+   comparison against an unrelated value and returned wrong numbers. No case
+   in perftest reads a captured variable, which is why it survived. */
 static int ww_cmp_cell_tag(WWC *c, int32_t tag)
 {
     if (!ww_b(c, 0x48) || !ww_b(c, 0x83))
         return 0;
     if (!ww_b(c, (uint8_t)(0x78 | (7 << 3))))       /* mod=01, reg=/7(cmp), rm=rax */
+        return 0;
+    if (!ww_b(c, 8))                                /* disp8: the tag field */
         return 0;
     return ww_b(c, (uint8_t)tag);
 }
@@ -3561,12 +3569,12 @@ static int em_dbl(WWEmit *e, int node)
         }
         /* rax = cell; tag 8 -> double, tag 0 -> int32, else deopt.
            movsd_gpr is 6 bytes (F2 REX 0F op modrm d8): jne skips 6+2 = 8;
-           jmp skips cmp(5) + jcc32(6) + cvtsi2sd(5) = 16 */
+           jmp skips cmp(6) + jcc32(6) + cvtsi2sd(5) = 17 */
         if (!ww_mov64_rsp(c, g, cell, 0)
             || !ww_cmp_cell_tag(c, 8)
             || !ww_b(c, (uint8_t)(0x70 | CC_NE)) || !ww_b(c, 8)
             || !ww_movsd_gpr(c, r, g, 0, 0)
-            || !ww_b(c, 0xEB) || !ww_b(c, 16)
+            || !ww_b(c, 0xEB) || !ww_b(c, 17)
             || !ww_cmp_cell_tag(c, 0)
             || !ww_jcc_label(c, CC_NE, e->deopt_stmt)
             || !ww_cvtsi2sd_gpr(c, r, g))

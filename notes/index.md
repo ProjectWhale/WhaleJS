@@ -1170,3 +1170,34 @@ double core(void *ctx, JSValue *args, double *An, int *deopt,
 **教训**：`<202>`/`<206>` 的"opcode / 签名"两层过滤还不够，还有**第三层——接管这个函数是否能覆盖热路径**。补一个 opcode 让某个 case "进得来"不等于让它"变快"；`closure` 是反例：进来了，慢了 5 倍。
 
 已全部回退，树回到 `f350070`，`chk.js` 11/11 一致。
+
+<208>(**正确性修复，已提交**): **`ww_cmp_cell_tag` 少发 `disp8`，读取闭包变量的代码全部算错**。
+
+`<207>` 里修过这个 bug，但当时是和 `put_var_ref0` 一起改的，回退时一起退掉了——那是个错误：`put_var_ref0` 没有收益，但**这个编码 bug 是独立的、影响普通用户代码的正确性缺陷**。
+
+构造最小复现 `temp/cref_probe.js`：
+
+```js
+function makeAdder() {
+    var k = 7;
+    return function (x) { return x + k; };   // 读捕获变量 -> WN_CREF
+}
+var add7 = makeAdder();
+for (var i = 0; i < 200000; i++) check = add7(i);
+```
+
+| 模式 | check | 耗时 |
+|---|---|---|
+| TinyCC（`WHALE_WWX64=0`） | **200006** | 30ms |
+| wwx64 修前 | **199999.0000000002** | 446ms |
+| wwx64 修后 | **200006** | 437ms |
+
+**修前算错。** 原因：`48 83 /7 ib` 是 modrm + disp8 + imm8 三段，`ww_cmp_cell_tag` 只发了 modrm 和 imm，于是 tag 值进了 displacement、**下一条指令的首字节被当成立即数**。反汇编里表现为 `cmp qword [rax+0x8],0x75`（0x75 是紧随其后的 `jne` 操作码）。对 tag 的比较因此总是错，走了错误的取值分支。
+
+连带要改的是 `WN_CREF` 读路径里内联 `jmp` 的跳距：`cmp` 从 5 字节变 6 字节，`jmp` 从 16 变 **17**（`cmp(6) + jcc32(6) + cvtsi2sd(5)`）。
+
+**为什么一直没被发现**：`WN_CREF` 是读闭包变量的唯一路径，而 **perftest 的 25 个 case 里没有任何一个读捕获变量**。`closure` 虽然在读，它的内层函数在 TinyCC 路径下也编译失败（`<207>`），所以从未走到这条代码。这个 bug 从 wwx64 引入 `WN_CREF` 起就在，只是缺一个能触发的输入。
+
+验证：`cref_probe` 的 check 与 TCC 一致；11 个接管 case 的 check 全一致；`whale_test`/`whale_wasm_test` 全过；二进制 A/B 对 11 个 case **零回归**（全部在 ±3% 噪声内）。
+
+**这条的教训**：`<207>` 里把"没有性能收益"和"修复正确性 bug"打包在一起回退，是错的判断。两者的取舍标准不同——性能收益不达标该回退，正确性 bug 必须修。以后遇到混合改动，应拆开分别评估。
