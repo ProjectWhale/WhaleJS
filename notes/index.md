@@ -802,3 +802,15 @@ delta = +0.0%   (0.000 ns/iter)
 对 TCC 核心的比值从 **-32.1%** 变为 **-33.6%**（5870 vs 8840）。`bitops` 仍然大 34.4%，是唯一膨胀的 case；`loop_sum`/`minmax` 持平。
 
 同轮还试了**把池寄存器从 8 个扩到 10 个**（xmm14/xmm15），想让 `bitops` 的 `spilled=2` 归零。**无效，已回退**：从 `WHALE_WWX64_DBG` 看，`bitops` 只有 4 个 group 而 `freem` 始终非零，`xmm=7` 是位掩码、意思是**只用了 3 个槽**——池根本不紧张。那 2 个 spill 来自 `spilled_groups++` 的另一处：**同一 local 的多个 group 活跃区间重叠**（`groups[i].lo <= last_hi[local]` 时退化到内存），扩池不可能改变它。这条也顺带解释了 `<188>` 参数驻留为什么危险：重叠判定只看区间、不看是否真的需要共用寄存器，而 prologue 里对寄存器的写入不在这个模型里。
+
+<194>(查证，否掉一条猜测): **`bitops` 那 40 条 `movsd` 不是 `WS_MAT` 的 int 重复逻辑**。
+
+按指令类别数了 `bitops` 的 dump（`objdump | awk '{print $3}' | sort | uniq -c`）：`movsd` 40、`mov` 22、`movaps` 12、`jne` 10、`call` 10、`ucomisd` 8、`cvttsd2si` 8、`cmp` 8。`movsd` 是最大项，直觉上该有对应的冗余。
+
+猜的是"`WS_MAT` 里还有一份和 `WS_STORE` 相同的 int 常量逻辑"（`<193>` 刚把 `WS_STORE` 那份收敛掉）。把它也统一走 `em_dbl` 之后——**体积一个字节都没变**（arith 350、bitops 1011、nested 416 全部不变）。说明这些 case 的 `WS_MAT` 节点没有一个是 int 标记的，那段代码在这条路径上从不命中。已回退。
+
+实际数出来只有 **2 处**"存进槽立刻读回"（`0x142`/`0x14b` 和 `0x19d`/`0x1a6`），每处 9 字节，共 18 字节 = `bitops` 1011 字节的 1.8%。修它不划算。
+
+另一处数出来的真东西：`ab: movsd xmm7,[rip+0x365]` 与 `b3: movsd xmm8,[rip+0x35c]` **装的是同一个池地址 0x418**，同一个常量被装进两个 group 的寄存器各一次（9 字节）。同样是零头。
+
+**结论**：`bitops` 的体积大头是 ToInt32 的规范化序列本身（每条 `cvttsd2si` + `cmp` + `jne` + `call` 快慢路径检查，8 条 = 约 260 字节），那是正确性要求（JS 的 `|`/`&`/`>>` 必须走 spec ToInt32，裸 cast 在回绕和非有限值上结果不同），**不能靠删指令缩小**。要继续压它只能改算法（比如把 canary 检查改成把 double 先 `cvttsd2si` 到 64 位再比较范围），那属于重写 ToInt32 序列，不是零头清理。
