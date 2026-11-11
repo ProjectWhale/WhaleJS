@@ -4226,7 +4226,13 @@ static int ww_emit_prologue(WWEmit *e)
         if (!ww_mov_r64_imm64(c, X_R12, 0x8000000000000000ULL))
             return 0;
     }
+    /* Save only the pool registers this function actually uses. Saving all
+       ten costs 11 bytes each here and another 11 in the epilogue, and most
+       cores use three or four. The epilogue below reads the same mask, so the
+       two halves stay symmetric. */
     for (i = 0; i < WW_POOL_REGS; i++) {
+        if (!(fr->xmm_used & (1u << i)))
+            continue;
         if (!ww_movaps_save(c, WW_POOL_FIRST + i, fr->off_xmm + i * 16, 1))
             return 0;
     }
@@ -4270,8 +4276,9 @@ static int ww_emit_epilogue(WWEmit *e)
     WWC *c = e->c;
     WWFrame *fr = e->fr;
     int i;
-
     for (i = WW_POOL_REGS - 1; i >= 0; i--) {
+        if (!(fr->xmm_used & (1u << i)))
+            continue;
         if (!ww_movaps_save(c, WW_POOL_FIRST + i, fr->off_xmm + i * 16, 0))
             return 0;
     }

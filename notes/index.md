@@ -843,3 +843,30 @@ if (groups[i].lo <= last_hi[groups[i].local]) {
 **二进制 A/B（`temp/ab2.js`，21 轮交替，改前/改后两个 exe）**：`bitops` **−10.1%**（139ms → 125ms）。这是少见的体积和性能同向收益——因为去掉的是循环体内的两次访存往返。
 
 11 个被接管 case 的 check 全部一致，`whale_test` / `whale_wasm_test` 全过。
+
+<196>(实现，体积大胜): **prologue/epilogue 无条件保存全部 10 个池寄存器，改成按 `fr->xmm_used` 裁剪**。
+
+两边都是 `for (i = 0; i < WW_POOL_REGS; i++) movaps_save(...)`，不管这个函数实际用了几个。`fr->xmm_used` 在 prologue 里已经算好（来自每个节点的 `node_reg` 和每条语句的 `store_group`），但只有 stats 打印在用。而大多数 core 只用 3-5 个槽——`bitops` 的掩码是 31（5 个），`branch`/`floatlit`/`ident`/`loop_sum`/`nested` 是 7（3 个）。
+
+每个 `movaps` 是 11 字节，一对一寄存器的保存+恢复是 22 字节。裁剪后：
+
+| case | 改前 | 改后 | 省 |
+|---|---:|---:|---:|
+| arith | 350 | 291 | −59 |
+| bitops | 991 | 948 | −43 |
+| branch | 552 | 459 | −93 |
+| fib | 490 | 364 | −126 |
+| floatlit | 344 | 251 | −93 |
+| ident | 413 | 320 | −93 |
+| locals | 467 | 408 | −59 |
+| loop_sum | 896 | 803 | −93 |
+| minmax | 538 | 479 | −59 |
+| mixed | 393 | 325 | −68 |
+| nested | 416 | 339 | −77 |
+| **合计** | **5850** | **4987** | **−863（−14.8%）** |
+
+**对 TCC 核心的比值从 −33.8% 变成 −43.6%**（4987 vs 8840）。现在 **10/11 个 case 都比 TCC 小**，`bitops` 是唯一还大的（+26.1%，从 +31.8% 改善）。
+
+**二进制 A/B（15 轮交替）**：性能没有退化，反而几个 case 变快——`branch` −18.9%、`fib` −33.3%、`ident` −14.3%、`minmax` −8.3%，其余持平。省掉的是函数入口/出口各十几条 `movaps`，它们本来就在热代码之外，所以这属于 `<187>` 那类**布局收益**而不是指令数收益。
+
+验证：25 个 perftest case 的 check 全部一致（含 wwx64 未接管的 14 个），`whale_test` / `whale_wasm_test` 全过。
