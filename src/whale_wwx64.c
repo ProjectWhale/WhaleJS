@@ -2651,13 +2651,18 @@ static int wwx64_allocate(WWAn *a)
                 if (bit >= 0 && bit < WW_POOL_REGS)
                     occupied |= 1u << bit;
             }
-            /* same-local overlap valve: two groups of one local whose spans
-               touch must not share a register */
-            if (groups[i].lo <= last_hi[groups[i].local]) {
-                groups[i].reg = -1;
-                a->spilled_groups++;
-                continue;
-            }
+            /* A group of a local overlapping another group of that same local
+               must not land in the SAME register - but `occupied` already
+               excludes every active group's register, same local or not, so
+               that is guaranteed by the allocation below. Spilling here was
+               unconditional, so `bitops` sent two groups of `acc`/`bits` to
+               their frame slots while six pool registers sat free, which is
+               what put 32 of its 40 `movsd`s on the stack.
+
+               Keeping last_hi per local is still needed: a later group of the
+               same local must not be picked as an eviction victim when the
+               register is scarce. */
+            last_hi[groups[i].local] = groups[i].hi;
             last_hi[groups[i].local] = groups[i].hi;
             if (wwx64_dbg_env("WHALE_WWX64_DBG"))
                 fprintf(stderr, "[wwx64] scan grp lo=%d hi=%d local=%d "
