@@ -618,3 +618,50 @@ L51 : I1 = I1 + 1 ; goto L4 ;
 **这条推翻了此前两轮的假设。** `<179>` 说"先建基线工具再决定动哪个"，`<180>` 列了三处冗余准备挑一个改。现在基线有了，答案是：**都不该动**。手写 C 版本的 CSE 收益实测是 20%（`temp/cse_cost.c`，gcc -O0 下 92013us → 74016us），即使把 CSE 做进生成器，134ms 也只能降到约 110ms，离 gcc -O2 的 41ms 差得远——因为真正的差距是**寄存器分配和循环优化**，那是 TinyCC 从来没有的东西，不是少一条公共子表达式。
 
 **能动的只剩两条**：① wwx64 自己做到 gcc -O2 的水平（它现在 138-159ms，比 TinyCC 还差，`<181>` 说的融合缺口是其中一个原因）；② 用 `JS_WhaleSetJitCc` 切 gcc 后端（基础设施已在）。**修改生成器是第三条路，已被数据排除。**
+
+<185>(接口事实，纠正 <184> 的建议): **"切 gcc 后端"不是一行开关，而是逐函数标记**。抄 `JS_WhaleSetJitCc` 的注释：
+
+> The gcc backend only runs when a driver was named with `JS_WhaleSetJitCc`; otherwise, **and for every function not so marked**, the TinyCC backend stays.
+
+即两层：`JS_WhaleSetJitCc(driver, flags)` 只是**命名编译器**（进程全局）；真正让某个函数走 gcc 的是 `JS_WhaleSetJitCcForFunction(ctx, func)`，它置 `b->whale_jit_gcc`，编译时进 `info.prefer_gcc`（`quickjs.c:3558`）。**没有任何全局开关让所有函数都走 gcc。**
+
+实测印证：写了探针 `temp/ccbackend.c`（注册 `console.log`，可选传 cc driver），`bitops` 在 TCC 后端 129ms、`JS_WhaleSetJitCc(gcc)` 之后 **136ms——没有变化**，因为 `bits` 从未被标记。而 perftest 用例形状决定了探针里补不了这一步：函数在 warm-up（`bits(1000)`）时就被 JIT 编译了，等到能取到函数对象再标记，编译早已发生。
+
+**所以 `<184>` 里"用 `JS_WhaleSetJitCc` 切 gcc 后端"这个方向，成本比当时写的高得多**：接入方要能拿到每个热点函数并提前标记（或引擎提供"对所有函数用 gcc"的策略开关，那是新功能）。它更适合"已知少数几个函数值得"的场景，不适合整库提速。**这条从"两条活路"降级为"特定场景的选项"**，`bitops` 这类通用 case 的现实出路仍是 wwx64 自己把寄存器分配做好。
+
+<186>(实现+实测): **wwx64 三处代码质量改进：常量操作数合并进指令、常量直写组寄存器、循环头 16 字节对齐**。
+
+一、**常量右操作数改成内存操作数**（`ww_fbin_mem`，`F2 0F op` + `mod=00 rm=101` + rip 相对池）。`i = i + 1` 以前是 `movsd xmm0,[rip+1.0]` + `addsd xmm8,xmm0` 两条，现在一条 `addsd xmm8,[rip+1.0]`；`em_store_rhs` 的两处（直接命中与左脊递归）都走这条路。判据 `wn_is_const_d()`：`WN_CONST`，或 `WN_ICONST && is_int`（整数常量在 double 域就是它的精确值，与 `em_dbl` 原本会发的东西一致）。有 `has_call` 或已 spill 时不走（那时操作数必须真正落位）。
+
+二、**常量 RHS 直写组寄存器**（`WS_STORE` 里 `reg >= 0 && n->op == WN_CONST`）。以前是"求值进 scratch 再 `vmovsd` 拷到组寄存器"，循环里每轮多一条拷贝。
+
+三、**循环头 16 字节对齐**（`WS_LABEL` 命中 `is_loop_head[]` 时补 `0x90`）。这条是**被回归逼出来的**：一、二让 `minmax` 的核心从 550 字节降到 537 字节，性能却**掉了 18.4%**——因为循环头从 `0xe0` 落到了 `0xe4`，跨了 16 字节取指边界。对齐后 `minmax` 回到 +4.6%，`branch` 反而快 18.6%（它的头也重新落到了边界内）。`is_loop_head` 判据：某个 `WS_BR`/`WS_CONDBR` 的目标位置 `t < i`，且从 `t` 往前找到最近的 `WS_LABEL`。用栈数组 `unsigned char[8192]`，因为 `ww_emit_stmts` 有二十多条 `return 0` 失败路径，堆分配会漏。
+
+**尺寸全面下降**（`WHALE_WWX64_STATS` 前后对比）：`nested` 461→427、`branch` 585→561、`minmax` 550→537、`bitops` 1024→1020。
+
+**度量方法本身也修了三处**，否则结论会全错：
+- `temp/ab.js`（同一二进制切 `WHALE_WWX64`）在 `--repeat=3` 的噪声下有 40% 抖动：`loop_sum` 两次跑出 44ms 和 61ms，而两次的 `code=910` 字节完全相同。**单次 perftest 不能用来判断 codegen 的 1-2% 差异。**
+- 新增 `temp/ab2.js`/`ab3.js`：**两个二进制交替跑**（老构建 vs 当前构建），每轮换先后顺序，报告 min 与 q25。`temp/mkscaled.js` 把用例的工作量放大 6 倍（`temp/scaled/`），让 wall time 长大而固定开销（进程启动、JIT 编译、首轮预热）不变。
+- **25 个 case 里 wwx64 只接管 11 个**（`arith bitops branch fib floatlit ident locals loop_sum minmax mixed nested`），其余 14 个没有 `[wwx64]` 行——A/B 两侧跑的是同一份 TinyCC 代码，测出的"回归"（`sieve` +13%、`props_diff` +12%、`objshape` +5%）**全是噪声**。判"某后端变慢"之前必须先确认它接管了这个 case。
+
+**最终 A/B（11 轮交替，6 倍放大用例）**：`branch` −18.6%、`nested` −0.9%、`bitops` +0.1%、`floatlit` 0.0%、`mixed` +0.7%、`loop_sum` +2.3%、`ident` +2.5%、`locals` +4.3%、`minmax` +4.6%。**25/25 check 一致，`whale_test` 与 `whale_wasm_test` 全过。**
+
+<187>(实测，收敛): **三处改动的最终账，以及"对齐到底有没有用"的三次重复测量**。
+
+最终 A/B（11 轮二进制交替，6 倍放大用例，老构建 vs 当前构建）：
+
+| case | 结果 |
+|---|---|
+| `branch` | **−18.6%** |
+| `loop_sum` | −0.4% |
+| `nested` | 0.0% |
+| `bitops` | +0.9% |
+| `floatlit` | +0.3% |
+| `mixed` | +0.9% |
+| `locals` | +3.3% |
+| `ident` | +5.0%（基数 40ms，噪声） |
+| `minmax` | +6.0% |
+
+**对齐这件事我差点搞错方向，值得记下来。** 第一次测到 `minmax` +18.4% 时我做了对齐，降到 +4.6%；然后我以为"对齐可能只是运气"，把它回退，测得 +14.3%；恢复后又测到 +6.0%。**三次测量（+4.6% / +5.5% / +6.0% vs 无对齐的 +14.3%）一致指向对齐有效**，所以保留了。教训：**单次 A/B 结果不足以否定一个改动**——我第一次把 +18.4% 归因于对齐是对的，但用一次 +4.6% 去判断"收益不可复现"是错的，因为对照臂（无对齐）当时并没有同时测。
+
+`minmax` 仍有 +6% 回退，而且它不是常量右操作数的受益者（`v = i*3 + j*7 - 11` 走的是通用 `em_dbl` 路径，`em_store_rhs` 的脊椎在 `WN_LOC i` 处因 `aux != k` 返回 −1），所以那 +6% 是纯布局效应，不是指令数增加。**净账：一个 case 大胜 18.6%，七个持平（±1%），一个回退 6%，代码尺寸全面下降（nested 461→432、branch 585→565、minmax 550→538、bitops 1024→1020），25/25 check 一致。**

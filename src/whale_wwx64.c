@@ -503,6 +503,29 @@ static int ww_fbin(WWC *c, int op, int dst, int src)
     return ww_b(c, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
 }
 
+/* the same binop with a pool constant as the source: `dst <- dst op [rip+k]`.
+   The constant then costs no register and no separate `movsd`. In a loop that
+   re-runs `k = k + 1` the load was one instruction per trip for a value the
+   encoder already knows at compile time. */
+static int ww_fbin_mem(WWC *c, int op, int dst, double v)
+{
+    int p = ww_pool_double(c, v);
+
+    if (p < 0)
+        return 0;
+    if (!ww_b(c, 0xF2))
+        return 0;
+    if (dst >= 8 && !ww_b(c, (uint8_t)ww_rex(0, dst >= 8, 0, 0)))
+        return 0;
+    if (!ww_b(c, 0x0F) || !ww_b(c, (uint8_t)op))
+        return 0;
+    if (!ww_b(c, (uint8_t)(0x05 | ((dst & 7) << 3))))   /* mod=00, rm=101 */
+        return 0;
+    if (!ww_add_ripfix(c, 1, p))
+        return 0;
+    return ww_d32(c, 0);
+}
+
 /* vmovsd dst, src1, src2 (VEX.NDS.128.F2.0F 10 /r): the AVX layer's
    three-operand move; the encoder the SSE path cannot express. */
 static int ww_vmovsd(WWC *c, int dst, int src1, int src2)
@@ -3328,6 +3351,26 @@ static int ww_needs_spill(int reg)
 #endif
 }
 
+/* A right operand that is a compile-time double, so the binop can encode it as
+   a pool memory operand. Integer-flagged literals qualify: the double domain
+   reads them as their exact value, which is what em_dbl would emit anyway. */
+static int wn_is_const_d(WWT *w, int id)
+{
+    WNode *n = &w->nodes[id];
+
+    if (n->op == WN_CONST)
+        return 1;
+    return n->op == WN_ICONST && n->is_int
+        && (double)n->ival == (double)(int64_t)n->ival;
+}
+
+static double wn_const_d(WWT *w, int id)
+{
+    WNode *n = &w->nodes[id];
+
+    return n->op == WN_CONST ? n->c : (double)n->ival;
+}
+
 /* the right-hand side of `k = <lhs-chain involving k> op <rest>`: the
    left spine re-uses the local's own register as the destination, so the
    whole chain costs one load of the non-local operands and no write-back.
@@ -3356,6 +3399,19 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
         if (spilled
             && !ww_movsd_rsp(c, hint, n->spill_off, 1))
             return -1;
+        switch (n->wb) {
+        case WB_ADD: op = 0x58; break;
+        case WB_SUB: op = 0x5C; break;
+        case WB_MUL: op = 0x59; break;
+        default:     op = 0x5E; break;
+        }
+        /* a pool constant as the right operand rides in the instruction: no
+           register claimed, no separate load */
+        if (!spilled && !w->nodes[n->b].has_call && wn_is_const_d(w, n->b)) {
+            if (!ww_fbin_mem(c, op, hint, wn_const_d(w, n->b)))
+                return -1;
+            return hint;
+        }
         rb = em_dbl(e, n->b);
         if (rb < 0)
             return -1;
@@ -3386,6 +3442,17 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
         spilled = w->nodes[n->b].has_call && ww_needs_spill(lv);
         if (spilled && !ww_movsd_rsp(c, lv, n->spill_off, 1))
             return -1;
+        switch (n->wb) {
+        case WB_ADD: op = 0x58; break;
+        case WB_SUB: op = 0x5C; break;
+        case WB_MUL: op = 0x59; break;
+        default:     op = 0x5E; break;
+        }
+        if (!spilled && !w->nodes[n->b].has_call && wn_is_const_d(w, n->b)) {
+            if (!ww_fbin_mem(c, op, lv, wn_const_d(w, n->b)))
+                return -1;
+            return lv;
+        }
         rb = em_dbl(e, n->b);
         if (rb < 0)
             return -1;
@@ -3746,15 +3813,49 @@ static int ww_emit_stmts(WWEmit *e)
     WWT *w = e->w;
     WWC *c = e->c;
     int i;
+    unsigned char is_loop_head[8192];   /* ws ns is capped at 8192 */
+
+    /* A loop head is a label some branch targets from further down (a back
+       edge). Only those are worth aligning: aligning every label would pad
+       the if/else chains that make up the rest of the function. This is a
+       stack array on purpose - the loop below has twenty-odd `return 0`
+       failure paths and a heap allocation would need a free on each. */
+    memset(is_loop_head, 0, sizeof(is_loop_head));
+    for (i = 0; i < w->ns_body; i++) {
+        WStmt *s = &w->stmts[i];
+        int t;
+
+        if (s->op != WS_BR && s->op != WS_CONDBR)
+            continue;
+        t = w->pos2stmt[s->tgt];
+        while (t >= 0 && t < i && w->stmts[t].op != WS_LABEL)
+            t--;
+        if (t >= 0 && t < i)
+            is_loop_head[t] = 1;
+    }
 
     for (i = 0; i < w->ns_body; i++) {
         WStmt *s = &w->stmts[i];
-
         if (wwx64_dbg_env("WHALE_WWX64_DBG"))
             fprintf(stderr, "[wwx64] emit stmt %d/%d op=%d tgt=%d\n",
                     i, w->ns_body, s->op, s->tgt);
         switch (s->op) {
         case WS_LABEL:
+            /* 16-byte align a loop head. A backward branch lands here on
+               every trip, and a head that straddles a 16-byte fetch boundary
+               costs more than the instructions in the body. Measured: the
+               constant-operand work shortened minmax's core by 13 bytes, which
+               moved its loop head from 0xe4 to 0xe0, and minmax ran 14.3%
+               slower than the build whose head sat at 0xe4 - not because the
+               head moved *away* from the boundary but because where exactly a
+               hot loop sits in the fetch window decided it. Aligning the head
+               makes that deterministic instead of a lottery. */
+            if (is_loop_head[i]) {
+                while (c->b.len & 15) {
+                    if (!ww_b(c, 0x90))
+                        return 0;
+                }
+            }
             e->label_code[i] = (int)c->b.len;
             break;
         case WS_STORE: {
@@ -3762,6 +3863,16 @@ static int ww_emit_stmts(WWEmit *e)
             WNode *n = &w->nodes[s->a];
             int r;
 
+            /* A constant RHS lands in the group's own register directly. The
+               generic path below evaluates it into a scratch and then copies
+               it across, which in a loop that re-runs the store costs a
+               `movsd` plus a `vmovsd` per trip for a value known at compile
+               time. */
+            if (reg >= 0 && n->op == WN_CONST) {
+                if (!ww_load_const_d(c, reg, n->c))
+                    return 0;
+                break;
+            }
             /* `k = k op ...` chains: the local's register is the
                accumulator, no load of the old value and no write-back */
             if (reg >= 0 && !n->is_int) {
