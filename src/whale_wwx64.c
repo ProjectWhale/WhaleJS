@@ -3868,8 +3868,10 @@ static int ww_emit_stmts(WWEmit *e)
                it across, which in a loop that re-runs the store costs a
                `movsd` plus a `vmovsd` per trip for a value known at compile
                time. */
-            if (reg >= 0 && n->op == WN_CONST) {
-                if (!ww_load_const_d(c, reg, n->c))
+            if (reg >= 0 && (n->op == WN_CONST || n->op == WN_ICONST)) {
+                double cv = n->op == WN_CONST ? n->c : (double)n->ival;
+
+                if (!ww_load_const_d(c, reg, cv))
                     return 0;
                 break;
             }
@@ -3880,22 +3882,14 @@ static int ww_emit_stmts(WWEmit *e)
                 if (r >= 0)
                     break;
             }
-            if (n->is_int) {
-                int g = em_int(e, s->a);
-
-                if (g < 0)
-                    return 0;
-                r = em_xmm_alloc(e);
-                if (r < 0 || !ww_cvtsi2sd_rr(c, r, g)) {
-                    em_gpr_free(e, g);
-                    return 0;
-                }
-                em_gpr_free(e, g);
-            } else {
-                r = em_dbl(e, s->a);
-                if (r < 0)
-                    return 0;
-            }
+            /* em_dbl already lowers a double literal, an int literal and an
+               is_int node to the narrowest encoding each allows; the copy of
+               that logic which used to sit here sent every int-flagged store
+               through mov+cvtsi2sd, so `var i = 0` cost two instructions and a
+               GPR claim where one pool load does. */
+            r = em_dbl(e, s->a);
+            if (r < 0)
+                return 0;
             if (reg >= 0) {
                 /* the ELS group's register is the local's home for the
                    whole group extent - write it directly */
