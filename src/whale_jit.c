@@ -13485,6 +13485,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     fold_materialize(sp - 2);
                 if (!whale_vmat[sp - 1] && whale_vexpr[sp - 1].len > 8)
                     fold_materialize(sp - 1);
+                /* TinyCC 0.9.27 miscompiles a two-argument float call when the
+                   first argument is a compound expression: while evaluating the
+                   second one it uses the register holding the first as scratch,
+                   so both arrive holding the second's value. `(i*1.5) % 3` came
+                   out as `fmod(3,3)` = 0. temp/argshape.c pins it down: fmod(a, 3)
+                   with `a` a local is right, fmod(i*1.5, 3) is not, and the
+                   single-argument case is unaffected. Only the dividend needs a
+                   name - the divisor here is a constant - and only when it is
+                   compound: materialising a single token would just add a store
+                   and a load per iteration. */
+                if (!whale_vmat[sp - 2] && whale_vexpr[sp - 2].len > 1)
+                    fold_materialize(sp - 2);
                 fm = fold_mark();
                 {
                     int inva = whale_vexpr[sp - 2].inv;
@@ -13504,6 +13516,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        Plain C shows the same thing: guarded idiv 1776ms, bare idiv
                        1781ms, fmod 3028ms per 2e8 operations. The guard is free. */
                     wt('('); fold_inline(sp - 2); wt_op(JS_OP_GT); wt_int(0); wt(')');
+                    /* The mask only equals `%` when the dividend is an integer:
+                       1.5 % 2 is 1.5, but (int)1.5 & 1 is 1. The range test
+                       alone accepted every positive double, so `(i*1.5) % 2`
+                       summed 10000 where JS says 15000. Same integrality test
+                       the fold_mod guard uses. */
+                    wt_op(JS_OP_AND); wt('('); fold_inline(sp - 2); wt_op(JS_OP_LE);
+                    wt_num(2147483647.0); wt(')');
+                    wt_op(JS_OP_AND); wt('('); fold_inline(sp - 2); wt_op(JS_OP_EQ);
+                    wt('('); wk(JS_WK_INT); wt(')'); fold_inline(sp - 2); wt(')');
                     wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')');
                     wt('('); wt('('); wk(JS_WK_INT); wt(')'); fold_inline(sp - 2);
                     wt('&'); wt_int(pow2 - 1); wt(')');
