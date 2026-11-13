@@ -394,6 +394,7 @@ static int whale_tok_pos;
 static int *whale_ws_tok;
 static double *whale_ws_num;
 static int whale_ws_cap;
+static int whale_ws_overflowed;
 static int whale_ws_len;
 
 void JS_WhaleTokSink(int *tok, double *num, int cap)
@@ -461,8 +462,19 @@ void JS_WhaleTokPush(int t, double val)
         /* The generator owns the stream while it folds expressions: it buffered
            the whole function before the parser ever runs, so the encoders append
            to its workspace and JS_WhaleTokCommit() publishes the result. */
-        if (whale_ws_len >= whale_ws_cap)
+        if (whale_ws_len >= whale_ws_cap) {
+            /* This used to return silently, and a truncated stream is a stream
+               with tokens missing from the middle of an expression - the C that
+               comes out then does not mean what the generator said. Nothing has
+               hit the limit yet (the cap is 32768 and a function uses a few
+               thousand), so this is a tripwire rather than a fix. */
+            if (!whale_ws_overflowed) {
+                whale_ws_overflowed = 1;
+                fprintf(stderr, "whale jit: token workspace full (%d) - stream "
+                                "truncated\n", whale_ws_cap);
+            }
             return;
+        }
         whale_ws_num[whale_ws_len] = val;
         whale_ws_tok[whale_ws_len++] = t;
         return;

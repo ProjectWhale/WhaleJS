@@ -13758,8 +13758,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         case OP_inc_loc:
             {
                 int idx = (int)pc[pos + 1];
-                int fm;
-
+                int fm, d;
                 if (idx < 0 || idx >= var_count || !whale_type_is_num(cur[idx]))
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 /* Int-region induction step: `I<g>++`, no conversion, no
@@ -13769,7 +13768,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_int_ok && idx >= 0 && idx < WHALE_JIT_MAX_SLOTS &&
                     whale_int_mirror[idx] && whale_loop_depth > 0 &&
                     idx == whale_int_g) {
-                    local_materialize(idx);
+                    /* `i++` is its own statement, so every store still pending
+                       from the statement before it has to land first. Flushing
+                       only i left `s += i * 2` deferred, and its commit then
+                       came *after* the increment: the emitted loop ran
+                       `i = i + 1; s = s + i * 2`, which accumulates the already
+                       incremented counter and adds one term per trip. */
+                    for (d = 0; d < var_count; d++)
+                        local_materialize(d);
                     fm = fold_mark();
                     /* `I<g> = I<g> + 1`, not `I<g>++`: the token stream has
                        no `++` token (two separate `+` pushes parse as binary
