@@ -2458,3 +2458,63 @@ whale jit: whale_jit_core_4 failed: error: invalid operands for binary operation
 1. `props_diff` 的 `mod`（`sp=3` 缺类型）——最独立，不碰对象槽。
 2. `array_from`——单 opcode 缺口。
 3. 对象槽上限：先算清楚"就算抬到 31，还剩几个 case"，再决定值不值得动快照机制。
+
+<239>(**定位完成，未修**): **`whale_var_ref_feeds_call` 的 48 条指令窗口太宽，把 `r % 97` 里的 `r` 误判成调用目标**。props_diff 的 `mod` bail 就是这么来的，和 `<171>`/`<238>` 猜的"`sp=3` 缺类型"是两回事。
+
+### 证据链（三步，每步一个对照）
+
+**1. `WHALE_SP_DBG` 否掉了"类型缺失"这个前提。**
+
+```
+[sp] pos=45 op=227 (get_var_ref0) sp=0 loc= stk=
+[sp] pos=46 op= 93 (get_var_ref)  sp=1 loc= stk=3,
+[sp] pos=49 op=194 (push_i8)      sp=2 loc= stk=3,3,
+[sp] pos=51 op=155 (mod)          sp=3 loc= stk=3,3,7,
+```
+
+三个栈槽都是数值类型（`3`/`7` 是 `WHALE_T_SELF`/`WHALE_T_ICONST`，`sp=3` 因为 `makeProps` 的 callee 还在栈上）。**`ta`/`tb` 里没有 `UNKNOWN`，bail 不是缺类型。**
+
+**2. 加诊断打出真实原因。** `[vr] pos=46 idx=5 feeds_call=1`——`r`（var_ref 5）被判为调用目标。
+
+**3. 两个对照把"窗口越界"钉死。**
+
+| 用例 | 形状 | 结果 |
+|---|---|---|
+| `temp/vr_a.js` | `mk(i % 97)`，`%` 后跟 `call1` | **bail** at `mod` |
+| `temp/vr_b.js` | `s += i % 97`，`%` 后无调用 | **编译通过** |
+| `temp/vr_c.js` | `Math.max(i % 97, 0)`，`%` 后跟 `call_method` | **编译通过** |
+
+区别只在 `%` 之后 48 条指令内有没有 `OP_call*`。`call_method` 不在 `whale_is_call_op` 的列表里，所以 C 能过。
+
+### 根因
+
+```c
+static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
+{
+    int k = pos + sz;
+    int n = 0;
+    while (k < len && n < 48) {      /* <- 48 instructions, blind */
+        if (whale_is_call_op(pc[k])) return 1;
+        ...
+    }
+}
+```
+
+它从 `pos+sz` 起盲扫 48 条指令，**从不检查栈状态**。`r` 在 `r % 97` 里是一个纯数值操作数，但 3 条指令之后的 `makeProps` 调用被它算成了"`r` 的调用"。
+
+这个函数被三处调用（`7609`、`7631`、`12265`），全都用同一套盲扫判据，所以修它要同时确认三处。
+
+### 修法（要 DESIGN 决策，所以我停在这里）
+
+正确判据是：**从 `pos+sz` 开始按 `n_push`/`n_pop`（`quickjs-opcode.h` 的 `DEF(op,size,n_pop,n_push,fmt)` 里有）跟踪栈深度，只有当某条 op 在"栈深度回到本槽位"时是调用 op，才算 feeds_call。**
+
+难点在两个已知的反向约束：
+
+- **必须够宽**：注释里明确记着窗口 12 太窄，`createElement(i % 5, { id: i, cls: "c" + (i % 3) })` 漏判后槽位被标成 `WHALE_T_NUM`，调用方要 slot 就得 bail。
+- **必须够窄**：48 条会跨越 `mod`/`add` 这类把操作数消费掉的算符。
+
+按栈效应跟踪能同时满足两者——这与"宽/窄"无关，是"这个值有没有被算符吃掉"。但它是三处共用的判据，改错会影响所有闭包读取的类型推断，属于全量路径。**没有 perftest 逐例 check 对照后再改，我不动它。**
+
+### 顺带记录
+
+`<238>` 里我对 `props_diff` 的判断（"`sp=3` 缺类型，最独立，值得先看"）**前半句错了**：不是缺类型，是类型标错。真正的独立性和改动量都比我估的小（一处判据），但风险比我估的大（三处共用 + 全量路径）。
