@@ -2425,3 +2425,36 @@ whale jit: whale_jit_core_4 failed: error: invalid operands for binary operation
 ### 本会话到第 8 次错误归因
 
 `<234>`（物化缺 cast）→ `<235>`（IBIT 分支没跑）→ `<236>`（改物化侧）→ `<237>`（改 `fold_toint32`）。**前三次都在读源码推测，第四次是先拿到生成的 C 再读，一次就对了。**
+
+<238>(**基线，无代码改动**): **perftest 25 例的编译失败现状：13 个 case、每个恰好 1 个单元回退**。`<171>` 那张表已经过时——它数的是"不进编译的 case 数"，却没有区分一个 case 里可能有多个单元，也没有记录每个单元的首个 bail 站点。
+
+### 现状（`WHALE_JIT_DUMP=1`，逐 case 取 `fell back to the interpreter:` 与该单元的首个 `[bail-step]`）
+
+| 首个 bail | 站点 | case |
+|---|---|---|
+| `push_atom_value` | `whale_jit.c:10362` | fib, object, sieve, string |
+| `get_field2` | `whale_jit.c:11068` | arr_methods, array, immutable_update, objfields |
+| `call3` | `whale_jit.c:13080` | list_reconcile, nested2d |
+| `call1` | `whale_jit.c:13058` | closure |
+| `array_from` | `whale_jit.c:11333` | objshape |
+| `mod` | `whale_jit.c:13439` | props_diff |
+
+12 个通过：arith, bitops, branch, floatlit, ident, locals, loop_sum, minmax, mixed, nested, stringcat, vnode_build。
+
+### 读法
+
+- **`push_atom_value` + `get_field2` 占 8/13（61%）**，两处都是同一个前提：`whale_objs >= WHALE_CALL_BASE`、`!WHALE_IS_SLOT(ta)`。`WHALE_CALL_BASE = WHALE_OBJ_MAX = 15`，`whale_jit.h` 里有静态断言把两个常量锁在一起（槽号塞进类型字节高 4 位，上限正好 15）。**这是结构性上限，不是我能在这一层绕开的**——放宽要动 `cur[]` 的快照机制本身。
+- **`mod` 那条（props_diff）最可能是小切口**：bail 在 `case OP_mod:` 的入口类型检查 `!whale_type_is_num(ta) || !whale_type_is_num(tb)`，`sp=3`。它不依赖对象槽，值得下一轮先看。
+- `array_from`（objshape）是单纯的"未支持 opcode"，和 `<171>` 记的一致。
+
+### 与 `<237>` 修复的关系：**perftest 覆盖率为零**
+
+`x_mix` 这个形状不在任何一个 perftest case 里，所以上面 13 个失败不经过 `<237>` 修的那条路径。`<237>` 的收益目前只在 `temp/xm2.js` 这类探针上得到证明（`core_4/5/6` 三个单元从失败变成功，数值 `20000700000`/`6`/`296` 与 node 一致）。
+
+**所以不要把"修了一个编译失败"当成"覆盖率提升了"**——这两件事要分开量。`<237>` 的提交信息只说修了那个形状，没有声称覆盖率变化，是对的。
+
+### 下一轮的顺序建议
+
+1. `props_diff` 的 `mod`（`sp=3` 缺类型）——最独立，不碰对象槽。
+2. `array_from`——单 opcode 缺口。
+3. 对象槽上限：先算清楚"就算抬到 31，还剩几个 case"，再决定值不值得动快照机制。
