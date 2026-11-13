@@ -1985,3 +1985,53 @@ else if (t > 0 && t < 256)
 **下一轮**：既然 token 流已被证明正确，可直接把 `temp/ab_shape5.js` 的 `w0` 那段 token 逐条喂给独立的 `tcc.exe`（`temp/repro_*.c` 路线，本会话用过多次且有效）复现，从而把 TinyCC 的 bug 从 WhaleJS 里隔离出来；或者反过来，在引擎里对 `w0` 关闭 4x 展开的**所有**分支（`whale_loop_reuse`/`whale_loop_intreg` 一并禁掉）看是否恢复，以确定是哪一级改写引入的。
 
 **教训（本会话第四次由诊断工具本身致误）**：前三次是 `grep` 过滤吞掉输出（`<219>`）、`WHALE_JIT_OFF` 根本不存在（`<213>`）、`WHALE_JIT_SRC` 因 `--whale_debug` 被重置而不产出（`<225>`）。**诊断通道本身要先自检，再拿它的输出下结论。**
+
+<227>(**定位到 token 丢失的确切环节，仍未修**): **`wt_int(3)` 确实被调用、确实写进了 sink，但最终的 token 流里没有它**。
+
+本轮用不受 `WHALE_DEBUG` 影响的诊断（直接 `getenv`）拿到了三个确凿事实。
+
+**一、token 生成是对的，丢的是 `3`**
+
+`temp/w0_only.js`（单函数，无跨函数污染）在 `WHALE_IR_DEBUG=1` 下的 dump：
+
+```
+L4 ':' if '(' '!' '(' '(' I1 ')' < '(' A0 '-' ')' ')' ')' goto Ru1
+```
+
+`whale_loop_unroll4` 的 4056 行是 `wt_slot("A", ir->k_arg); wt('-'); wt_int(3);`，**`3` 不在流里**。条件于是变成 `(A0 - )`。
+
+**二、`wt_int(3)` 被调用了**
+
+在 `wt_int` 里加 `getenv("WHALE_WTINT_DBG")` 保护的打印：
+
+```
+[wt_int] 3 sink=1626
+[wt_int] 3 -> sink=1627      ← 写进去了
+```
+
+**三、sink 没有溢出**
+
+`whale_ws_cap = WHALE_TOK_MAX = 32768`，实测 sink 长度约 1627。在 `JS_WhaleTokPush` 的溢出分支加警告后跑，**一次都没打印**。
+
+**所以丢在 `fold_commit` / `unroll_emit` 的区间交接**：
+
+```c
+static void fold_commit(int mark)
+{
+    int i, n = JS_WhaleTokSinkLen();
+    for (i = mark; i < n && *whale_out_len < WHALE_TOK_MAX; i++)
+        whale_out_tok[(*whale_out_len)++] = gw_tok[i];
+}
+
+static void unroll_emit(int mark)
+{
+    fold_commit(mark);              /* sink -> output */
+    JS_WhaleTokSinkTruncate(mark);  /* 把 sink 截回 mark */
+}
+```
+
+`fold_commit` **不清 sink、不回报拷贝了多少**，靠调用方的 `Truncate(mark)` 收尾。`Truncate` 的守卫是 `n >= 0 && n <= whale_ws_len`——若 `fold_commit` 之后 `whale_ws_len` 已不是 `mark`（例如被后续 `wt` 推高，或本就小于 `mark`），截断就会落到错误的边界，把 `3` 连同别的 token 一起丢掉或保留。
+
+**下一步**：在 `unroll_emit` 里打印 `mark`、`fold_commit` 前后的 `whale_ws_len` 与 `*whale_out_len`，看 `3` 是在 commit 之前就不在 [mark, n) 里，还是在 Truncate 时被吃掉。这是纯读数，不需要猜。
+
+**为什么 perftest 没抓到**：`<224>` 已写明——触发形状是 `s += i * K`，perftest 里唯一的乘法累加 `arith.js` 是 `s = s * c + k`（累加器自乘），不触发。
