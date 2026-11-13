@@ -2098,3 +2098,35 @@ for (d = 0; d < var_count; d++)
 3. `JS_WhaleTokDump` 把 `0x90..0xaf` 的运算符全打成 `?`（`<226>` 已修）；`whale_dbg_env` 在没编进 `WHALE_DEBUG` 时恒为 0。
 
 **教训（第五次）**：这一轮我之前把 `sed` 截断的输出当成"token 丢失"，据此追了两轮生成器。**看输出要看完整，不要看片段。**
+
+<229>(**附带收益 + 剩余失败的定性**): **`<228>` 修复顺带消灭了 `invalid operands for binary operation`**。
+
+`<222>` 修了 `>>>` 的括号错位后，`poison_all.js` 仍有 3 处 `invalid operands`。`<228>` 修完 `inc_loc` 的 flush 后：
+
+| 文件 | `invalid operands` 次数 |
+|---|---|
+| `temp/ab_iso.js` | 0 |
+| `temp/ab_shapes.js` | 0 |
+| `temp/ab_shape5.js` | 0 |
+| `temp/ab_shape4.js` | 0 |
+| `temp/w0_w2.js` | 0 |
+| `temp/matrix5.js` | 0 |
+| `temp/poison_all.js` | 0 |
+| perftest 25 个 case（`WHALE_JIT_DUMP=1`） | 0 |
+
+`poison_all.js` 的数值也对上了：`poisoned=197580`、`c5c-after=230580`，与 V8 独立算出的完全相同。
+
+**机理**：`s += i * K` 的待定 store 残留会与后续语句的 fold 区间交叠，`fold_commit(mark)` 把半截表达式拷进输出，拼出 `( double ) ( ... ) >> ( ... )` 这类类型不匹配的文本。补上语句边界 flush 后，区间不再交叠。
+
+**剩余失败全部是设计上的主动放弃**，不是缺陷：
+
+| 位置 | 原因 | 次数（`whale_test`） |
+|---|---|---|
+| `whale_jit.c:14239` | 该 opcode 没有降级路径，`whale_step_emit` 也接不住 | 18 |
+| `whale_jit.c:13040` | call 结果既不被 drop 也不被存成 opaque slot，会重复求值 | 3 |
+
+两者都让函数退回解释器，**结果正确**。这与 `<206>` 的结论一致：能接管的是「数值签名 + 数值子集 opcode」这一块，其余有意留给解释器。
+
+perftest 25 个 case 在 `WHALE_JIT_DUMP=1` 下 **零 compile failed**，说明全量用例都在这块之内。
+
+**尚未处理的个例**：`temp/poison_all.js` 的 `<eval>` 顶层脚本在 `op=142 (inc)`（`pos=56`，sp=1）放弃，原因是该处栈顶类型被判为非数值。顶层脚本不是值得 JIT 的目标，未深究。
