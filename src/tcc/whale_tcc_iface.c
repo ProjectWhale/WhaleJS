@@ -804,6 +804,30 @@ void *JS_WhaleTokCompileAdd2(void)
  * ---------------------------------------------------------------------- */
 void JS_WhaleTokDump(void);
 
+/* Unlink every entry of a label chain from table_ident[..]->sym_label.
+
+   label_pop() does this as part of its walk, but it is not usable from an
+   unwind: it calls put_extern_sym() for entries with `c` set, which touches the
+   symbol table this path is rolling back, and it reports LABEL_FORWARD entries
+   through tcc_error(), which longjmps out of a handler that is already
+   unwinding. Dropping the chain with a bare `= NULL` is what the two unwind
+   paths here used to do, and that is the bug: it leaves every sym_label
+   back-pointer aimed at a Sym that is about to be reused, so the next unit
+   finds a stale entry through label_find(), reads its `jnext` - a code-section
+   offset that no longer refers to anything - and gsym_addr() dereferences past
+   the end of the text section. The visible symptom was a SEGV in gsym_addr
+   right after a unit failed to compile, and a `duplicate label` report from the
+   same stale `r` field a unit earlier.
+
+   This walks the chain and only rewrites the back-pointers. The Syms
+   themselves are left for the state's own teardown. */
+static void whale_label_unlink(Sym *s)
+{
+    for (; s != NULL; s = s->prev) {
+        if (s->v >= TOK_IDENT && s->v < tok_ident)
+            table_ident[s->v - TOK_IDENT]->sym_label = s->prev_tok;
+    }
+}
 int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
 {
     /* Set once tcc_open_bf/tccelf_begin_file have run, so the longjmp path
@@ -888,13 +912,16 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
            state's symbol table, and every later tcc_relocate() walked them and
            reported one `undefined symbol` per entry - 94,973 lines on a Vite
            dev server. It also restores the section/symbol offsets that
-           begin_file() moved, so the next unit starts where this one would
            have. tcc_close() drops the buffered file the same way. */
         whale_tok_active = 0;
         free_defines(whale_define_start);
         sym_pop(&global_stack, NULL, 0);
         sym_pop(&local_stack, NULL, 0);
+        whale_label_unlink(global_label_stack);
+        whale_label_unlink(local_label_stack);
         global_label_stack = NULL;
+        local_label_stack = NULL;
+        local_label_stack = NULL;
         local_label_stack = NULL;
         if (unit_open) {
             preprocess_end(s);
@@ -937,6 +964,8 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
         free_defines(whale_define_start);
         sym_pop(&global_stack, NULL, 0);
         sym_pop(&local_stack, NULL, 0);
+        whale_label_unlink(global_label_stack);
+        whale_label_unlink(local_label_stack);
         global_label_stack = NULL;
         local_label_stack = NULL;
         preprocess_end(s);
@@ -971,8 +1000,12 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
        would try to define their symbols through put_extern_sym() against a
        symbol table that is already gone, and the next gen_function() pops
        global_label_stack wholesale - so detach the chains here instead of
-       letting the stale entries crash a later compile. They are only freed with
-       the state at process exit. */
+       letting the stale entries crash a later compile. Detaching means
+       unlinking each entry from its token's sym_label, not just dropping the
+       head: see the note on whale_label_unlink above - a dropped head leaves
+       every back-pointer aimed at a reused Sym. */
+    whale_label_unlink(global_label_stack);
+    whale_label_unlink(local_label_stack);
     global_label_stack = NULL;
     local_label_stack = NULL;
     tccelf_end_file(s);
