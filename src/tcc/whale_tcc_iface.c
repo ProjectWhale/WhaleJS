@@ -1128,6 +1128,18 @@ void JS_WhaleTokDump(void)
             fprintf(stderr, "INT %d\n", (int)whale_tok_num[k]);
         else if (t == TOK_CDOUBLE)
             fprintf(stderr, "DBL %.17g\n", whale_tok_num[k]);
+        if (t == TOK_CINT)
+            fprintf(stderr, "INT %d\n", (int)whale_tok_num[k]);
+        else if (t == TOK_CDOUBLE)
+            fprintf(stderr, "DBL %.17g\n", whale_tok_num[k]);
+        else if (t == TOK_LT || t == TOK_LE || t == TOK_GT || t == TOK_GE ||
+                 t == TOK_EQ || t == TOK_NE || t == TOK_LOR || t == TOK_LAND ||
+                 t == TOK_SHL || t == TOK_SAR || t == TOK_SHR || t == TOK_ARROW)
+            /* The multi-character operators sit in 0x90..0xaf, so the plain
+               character branch below prints every one of them as `?` and the
+               dump reads as if the operator were missing from the stream. It
+               is not: the token is right, only the printing was wrong. */
+            fprintf(stderr, "%s (%d)\n", get_tok_str(t, NULL), t);
         else if (t > 0 && t < 256)
             fprintf(stderr, "'%c' (%d)\n", (t >= 32 && t < 127) ? t : '?', t);
         else if (t >= TOK_IDENT) {
