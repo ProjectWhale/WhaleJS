@@ -9177,11 +9177,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             fold_set(sp, fm, whale_load_inv(k1, i1) && whale_load_inv(k2, i2));
                             cur[var_count + sp] = WHALE_T_BOOL;
                             sp += 1;
+                            /* `((cmp) ? a : b)`, not `!(cmp)`: TinyCC folds the
+                               negation into the flipped condition code and loses
+                               the unordered case, so `!(1.0 < NaN)` comes out 0
+                               where C says 1. The ternary keeps whatever the
+                               comparison produced. Same fix as the general path
+                               below. */
                             cf = fold_mark();
                             wk(JS_WK_IF); wt('(');
-                            if (!bis_true)
-                                wt('!');
                             wt('('); fold_inline(sp - 1); wt(')');
+                            wt('?'); wt_int(bis_true ? 1 : 0); wt(':');
+                            wt_int(bis_true ? 0 : 1);
                             wt(')'); wk(JS_WK_GOTO); wt_slot("L", btgt); wt(';');
                             fold_commit(cf);
                             sp--;
