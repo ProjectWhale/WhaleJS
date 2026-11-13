@@ -13612,12 +13612,29 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 int inva = whale_vexpr[sp - 2].inv;
                 int invb = whale_vexpr[sp - 1].inv;
 
+                /* `(double)(<shift>)`, with the shift INSIDE the cast.
+
+                   This used to open `(double)(` and, for `>>>`, close it
+                   immediately with `unsigned int)` before the shift, giving
+                   `(double)(unsigned int) <operand> >> n`. C parses that as
+                   `(double)(unsigned int)` applied to a full cast-expression,
+                   so the shift lands between a double and an int and the unit
+                   does not compile at all: `invalid operands to binary >>`.
+                   The generator then reported `invalid operands for binary
+                   operation` and the function fell back to the interpreter.
+
+                   Wrapping the whole shift in the cast is also what the
+                   operator means: `>>>` is a uint32 shift whose result is a
+                   Number, so the (double) has to be outside and the
+                   (unsigned int) inside. */
                 wt('('); wk(JS_WK_DOUBLE); wt(')'); wt('(');
-                if (op == OP_shr) { wk(JS_WK_UNSIGNED); wk(JS_WK_INT); wt(')'); }   /* >>> is logical */
+                if (op == OP_shr) { wt('('); wk(JS_WK_UNSIGNED); wk(JS_WK_INT); wt(')'); wt('('); }
                 fold_toint32(sp - 2, cur[var_count + sp - 2]);
                 /* one token, not two '<' - there is no lexer to join them */
                 wt_op(op == OP_shl ? JS_OP_SHL : JS_OP_SAR);
                 wt('('); fold_toint32(sp - 1, cur[var_count + sp - 1]); wt('&'); wt_int(31); wt(')');
+                if (op == OP_shr)
+                    wt(')');
                 wt(')');
                 fold_set(sp - 2, fm, inva && invb);
             }

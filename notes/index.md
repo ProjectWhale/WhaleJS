@@ -1785,3 +1785,45 @@ JS_WhaleCompileTokens() at whale_tcc_iface.c:960
 25/25 perftest check 不变、`chk.js` 11/11、两套测试通过。失败类型现在统一收敛为 `invalid operands for binary operation`——**那是另一个独立的生成器问题，本轮未碰**。
 
 **教训**：`<219>` 和 `<220>` 我都在没有调用栈的情况下猜了两次归因。`gdb` 一直可用（`C:\Program Files\mingw64\bin\gdb.exe`），debug 构建也是现成的；**先用 gdb 拿栈，比读代码猜快一个数量级。**
+
+<222>(**修复：`>>>` 的括号错位让整类函数编译失败**): **`(double)(unsigned int)` 在移位前提前闭合，生成 `double >> int`**。
+
+`<221>` 修完 SEGV 后，剩余失败类型统一是 `invalid operands for binary operation`。用 `WHALE_JIT_FAILSRC` 拿到失败单元的源码（`temp/fs4/whale_jit_core_7.c`），非法表达式一眼可见：
+
+```c
+_wv4 = ( ( double ) ( unsigned int ) ( int ) ( long long ) ( ( L1 ) ) >> ( 2 & 31 ) ) ;
+```
+
+把它抄进 `temp/shr_expr.c` 交给 gcc，报错完全一致：
+
+```
+error: invalid operands to binary >> (have 'double' and 'int')
+```
+
+**成因**（`whale_jit.c:13615` 原文）：
+
+```c
+wt('('); wk(JS_WK_DOUBLE); wt(')'); wt('(');          /* 开 (double)(  */
+if (op == OP_shr) { wk(JS_WK_UNSIGNED); wk(JS_WK_INT); wt(')'); }  /* ← 这里多插一个 ) */
+fold_toint32(...);                                    /* 自带括号的完整转换表达式 */
+wt_op(...);                                           /* >> */
+...
+wt(')');
+```
+
+对 `>>>`，那个 `wt(')')` 把 `(double)(` 提前闭合，于是转换只作用在随后的 cast-expression 上，`>>` 落在 `(double)` 与 `(int)` 之间。`<<`/`>>` 不插这个 `)`，括号恰好平衡，所以只有 `>>>` 这一条路径出问题。
+
+**修法**：把 `unsigned int` 的转换包成 `(unsigned int)(<整段移位>)`，让 `(double)` 留在最外层——这也正是运算符本身的语义（`>>>` 是 uint32 移位，结果是 Number）。
+
+**验证**：
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| `temp/poison_all.js` 失败数 | 3 | **0** |
+| `>>>` 差分（625 组操作数对，含 `-0`/`NaN`/`±Inf`/`1e300`/INT32 边界） | — | 与 V8 逐位一致 |
+| `<<` 差分同上 | — | 一致 |
+| `chk.js` 11/11、`whale_test`、`whale_wasm_test` | 通过 | 通过 |
+
+**过程教训**：这轮我一度以为发现了"累加函数调用结果就静默算错"的严重 bug（`temp/acc4.js`：TinyCC 6558 vs V8 6534）。追了几轮后核对参照值才发现，**我在 `acc6.js`/`acc8.js` 里手写的期望值是错的**——`(i & 15) * 3` 每 16 项归零，`p1(20)` 的正确答案就是 378 而不是我写的 660。那几组"错误"全是我的参照算错。
+
+`temp/acc4.js` 那个 6558 vs 6534 的差值**确实存在且未解释**（`d += 2178` 常量累加正确，`a += p1(100)` 就错），wwx64 下正确、TinyCC 下错误，且 `git stash` 验证与本次改动无关。**这是留给下一轮的独立问题**，复现在 `temp/acc4.js`。
