@@ -1686,3 +1686,65 @@ SEGV
 **影响面**：perftest 25/25 全过、`whale_test`/`whale_wasm_test` 全过、`chk.js` 11/11 一致。SEGV 只在「连续编译多个失败单元」这种形状下出现，不在任何现有用例路径上。
 
 **下一步需要**：让 `WHALE_JIT_FAILSRC` 真正产出失败单元的源码，才能区分是 token 流重复（生成器）还是标签命名冲突（TinyCC 侧）。这是诊断基础设施的缺口，不是业务代码的 bug。
+
+<220>(**修正 `<219>` 的错误结论，并定位到崩溃函数**): **`WHALE_JIT_FAILSRC` 其实一直工作；SEGV 由 c5c 形状触发**。
+
+`<219>` 我写"`WHALE_JIT_FAILSRC` 在 `gen_ok` 路径上实测不产出文件"——**这是错的**。原因是我用 `grep -E "wrote"` 过滤输出，而 `wrote` 那几行被紧随其后的 SEGV 冲掉了。写个 `temp/fs3.bat` 完整跑一遍，三个文件都在：
+
+```
+whale_jit_core_1.c  whale_jit_core_2.c  whale_jit_core_3.c   (各 170 行)
+```
+
+**这份证据推翻了 `<219>` 的推测。** `whale_jit_core_3.c` 内容是**完整且合法**的（只有 1 个 `L4`、1 个 `L34`、正确的 core/nat/fn 三段）。也就是说 `duplicate label 'L4'` **不是从这个单元来的**——`JS_WhaleTokCommit` 每单元正确设置 `whale_tok_len = n`（`whale_tcc_iface.c:434`），不存在残留。
+
+**用 `temp/c5_parts.js` 把崩溃面切窄**（先跑失败单元 c4，再依次跑三个变体）：
+
+| 函数 | 形状 | 结果 |
+|---|---|---|
+| `c5a` | 两个 `%`，被除数都是整数 | 通过（41280） |
+| `c5b` | 单个小数 `%` | 通过（51780） |
+| **`c5c`** | 小数 `%` **+ 第二个累加器** | **SEGV** |
+| `innocent` | 简单 `s += i` | 通过（317280），但仍报 `duplicate label 'L4'` |
+
+**两条独立结论**：
+
+1. **`duplicate label 'L4'` 不是崩溃原因**——`innocent` 报同样的错却正常通过。这个报错是长期存在的独立问题（某个 core 的标签与 wrapper 段重名）。
+2. **崩溃的是 `c5c` 这个形状**：小数取模 **加** 第二个累加器。这和 `<211>` 发现的"两个累加器都读 `i`"是同一个形状，但那时表现为**算错**（89999），现在这个形状在**前面的单元已经失败过**的情况下表现为**崩溃**。
+
+**崩溃前的完整轨迹**（`WHALE_JIT_DUMP=1` + `WHALE_MEM_TRACE=1`）：
+
+```
+[hot-fn] c5c
+[gen] argc=1 varc=3 len=37
+[fill] pos=18 t=1 strn=0 calln=0 sites=0 mono=0
+[fill] pos=29 t=1 strn=0 calln=0 sites=0 mono=0
+[inl] L0 live=0
+[put_loc] L0 t=1 is_struct=0 is_slot=0
+[set] L0 off=1922 len=7
+[inl] L1 live=0
+[put_loc] L1 t=1 is_struct=0 is_slot=0
+[set] L1 off=2044 len=13
+[set] L2 off=2057 len=3
+[mat] L0 off=1922 len=7
+[mat] L1 off=2044 len=13
+[mat] L2 off=2057 len=3
+SEGV
+```
+
+**崩溃点在 `fold_materialize` 返回之后**，且**没有任何错误输出**——是硬内存错误，不是断言失败。
+
+**已排除**：
+
+| 假设 | 证伪 |
+|---|---|
+| 在 unbox 布局路径 | `WHALE_NO_UNBOX=1` 仍崩 |
+| `whale_sites_freq` 越界 | 日志 `sites=0`，该函数对 `nsites==0` 直接返回 |
+| `_wv` 名字耗尽 | c5c 最大只用 `_wv7`，`WHALE_VSER_MAX=64` |
+| `whale_int_mirror` 越界 | 站点处有 `idx < WHALE_JIT_MAX_SLOTS` 检查 |
+| token 流残留 | `JS_WhaleTokCommit` 正确设 `whale_tok_len = n` |
+
+**影响面**：perftest 25/25、`whale_test`、`whale_wasm_test`、`chk.js` 11/11 全过。崩溃需要「先有一个失败的单元 + 后跟这个特定形状」两个条件同时成立。
+
+**下一步**：`fold_materialize`（`whale_jit.c:4483`）里 `whale_vname[k] = WHALE_VPIN_BASE + whale_vpin_next++` 与 `whale_vserial++` 两条命名路径，以及紧随其后的 `whale_comma_continue()` 对 `whale_comma_base/len` 的改写。日志显示三次 `[mat]` 的 `off` 从 2057 回退到 1922，那条回退路径值得单独审。
+
+**教训**：`<219>` 的"不产出文件"是因为我把 `wrote` 和 `SEGV` 一起 grep 并按行首过滤，那几行被冲掉了。**诊断工具没输出时，先怀疑自己的过滤方式。**
