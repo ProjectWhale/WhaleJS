@@ -1748,3 +1748,40 @@ SEGV
 **下一步**：`fold_materialize`（`whale_jit.c:4483`）里 `whale_vname[k] = WHALE_VPIN_BASE + whale_vpin_next++` 与 `whale_vserial++` 两条命名路径，以及紧随其后的 `whale_comma_continue()` 对 `whale_comma_base/len` 的改写。日志显示三次 `[mat]` 的 `off` 从 2057 回退到 1922，那条回退路径值得单独审。
 
 **教训**：`<219>` 的"不产出文件"是因为我把 `wrote` 和 `SEGV` 一起 grep 并按行首过滤，那几行被冲掉了。**诊断工具没输出时，先怀疑自己的过滤方式。**
+
+<221>(**修复：SEGV 的根因**): **失败单元的标签链被 `= NULL` 丢弃，留下悬挂的 `sym_label`，下一个单元顺着它读到已释放的 Sym**。
+
+`<219>`/`<220>` 把崩溃缩到「先一个失败单元 + 后跟 c5c」的形状，但当时归因错了两次。本轮用 **gdb + debug 构建**直接拿到调用栈：
+
+```
+read32le(p=0x6841bd3f)                  ← 野指针
+gsym_addr(t=1726484495, a=5858)         ← t 是代码段偏移，已无意义
+gsym(t=5288)
+block() at tccgen.c:6610
+block() at tccgen.c:6381
+gen_function() at tccgen.c:7509
+tccgen_compile() at tccgen.c:275
+JS_WhaleCompileTokens() at whale_tcc_iface.c:960
+```
+
+**根因链**：
+
+1. 标签链由 `label_push` 维护，它写 `table_ident[v - TOK_IDENT]->sym_label = s`（`tccpp.c:1365`）。
+2. `label_pop` 是配对的清理者，它做 `table_ident[s->v - TOK_IDENT]->sym_label = s->prev_tok`（`tccpp.c:1403`）。
+3. **失败回滚路径不能调用 `label_pop`**——它对 `c` 为真的条目调 `put_extern_sym()`（会碰正在回滚的符号表），且对 `LABEL_FORWARD` 用 `tcc_error()` 报错（会从正在 unwind 的处理器里 longjmp）。
+4. 于是回滚写成 `global_label_stack = NULL`，**丢掉链头但不走链**，每个 `sym_label` 仍指向即将被复用的 Sym。
+5. 下一个单元 `label_find()` 拿到这个陈旧条目，`r` 字段仍是 `LABEL_DEFINED`（就是那条 `duplicate label 'L4'`），`jnext` 是死偏移，`gsym_addr` 顺着它读到段尾之外 → SEGV。
+
+**修法**：新增 `whale_label_unlink(Sym *)`，只沿链回退 `sym_label` 指针，不定义符号、不报错。三处 unwind 全部改用它（包括成功路径——它原本也是同样的裸 NULL，同样有暴露面）。
+
+**验证**：
+
+| 用例 | 修前 | 修后 |
+|---|---|---|
+| `temp/min_c45.js` | SEGV | `c5=53280` |
+| `temp/poison_all.js` | SEGV | `c5c-after=231288` |
+| `temp/diff_v8.js` | SEGV ×1 | SEGV ×0 |
+
+25/25 perftest check 不变、`chk.js` 11/11、两套测试通过。失败类型现在统一收敛为 `invalid operands for binary operation`——**那是另一个独立的生成器问题，本轮未碰**。
+
+**教训**：`<219>` 和 `<220>` 我都在没有调用栈的情况下猜了两次归因。`gdb` 一直可用（`C:\Program Files\mingw64\bin\gdb.exe`），debug 构建也是现成的；**先用 gdb 拿栈，比读代码猜快一个数量级。**
