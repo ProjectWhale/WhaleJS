@@ -2354,3 +2354,74 @@ return ((double)((int)(long long)(_wsv[0]) ^ _wsv[1])) ; ← _wsv[1] 读回来�
 **影响**：`x_mix` 这类形状编译失败、退回解释器、**数值正确**。性能损失。
 
 **下一轮**：在 `fold_materialize` / `local_materialize` 里找到写 `_wsv[...] =` 的地方，判断右值表达式是否需要 `(double)` 包裹（可按 `cur[]` 的类型判断：`IBIT` 需要，`NUM`/`I32` 已有）。改动小、可验证——用 `temp/tri2.js` 看 `failed:` 计数从 3 降到 0。
+
+<237>(**SOLVED，而且 `<234>`/`<235>`/`<236>` 的修法位置全错**): **物化本身没问题，问题在 `fold_toint32` 把一个"已经物化"的 IBIT 槽当成裸 int 内联**。一处 13 行改动，`x_mix` 从编译失败变成编译成功。
+
+### 实际根因（生成源码是唯一证据）
+
+`<236>` 说要改 `fold_materialize` 补 `(double)`。**那个侧没改，也不该改**：`_wsv[1] = ((int)(...) | (int)(...));` 这句 C 完全合法——int 赋给 double 是隐式转换。
+
+真正不合法的是下一行：
+
+```c
+return ((double)((int)(long long)(_wsv[0]) ^ _wsv[1]));
+//                                       ^ 左 int，右 double
+```
+
+`_wsv[]` 是 `double` 数组。`fold_toint32` 的 IBIT 分支写的是无条件 `fold_inline(k); return;`——前提是"IBIT 的待求值表达式是裸 int"。**这个前提对未物化槽成立，对已物化槽不成立**：物化后槽里住的是一个 `double` lvalue。
+
+修法：IBIT 分支里区分 `whale_vmat[k]`，物化过的补 `(int)(...)`。
+
+```c
+if (t == WHALE_T_IBIT) {
+    if (whale_vmat[k]) {
+        wt('('); wk(JS_WK_INT); wt(')'); wt('('); fold_inline(k); wt(')');
+        return;
+    }
+    fold_inline(k);
+    return;
+}
+```
+
+只包 `(int)` 不包 `(long long)`：IBIT 的所有产出者都是 32 位运算符（`& | ^ ~ << >>`、mirror 读），值必然在 int32 范围内。
+
+### `<235>` 的结论为什么看着对却是误导
+
+`<235>` 实测到 `fold_toint32` 67 次调用全是 `vmat=0`，于是宣布"IBIT 分支从未见过物化槽"。**这在那个探针里是真的，在 `xm2.js` 里是假的**：
+
+| 探针 | `x_mix` 是否成为编译单元 | `fold_toint32` 看到的 |
+|---|---|---|
+| `temp/xmix.js` | **否**（`x_mix` 从未被调用，只有 `<eval>` 进生成器） | 空 |
+| `temp/xm2.js` / `xm3.js` | 是 | `vmat=1` |
+
+真正的分层动作：**先让 `WHALE_JIT_DUMP=1` 输出 `[bail-step]`，看 `gen_ok`**。这一条就把"生成器放弃"和"TinyCC 报错"分开了：
+
+```
+whale jit: compile failed (gen_ok=1 at line ...)
+whale jit: whale_jit_core_4 failed: error: invalid operands for binary operation
+```
+
+`gen_ok=0` 时 `WHALE_JIT_FAILSRC` 刻意不落盘（源码是截断的），所以**拿不到生成源码，往往意味着生成器根本没生成完**，而不是 dump 功能坏了。
+
+### 另一个假通过：`chk.js` 的引擎名没解析到
+
+`temp/chk.js` 用 `spawnSync('whalejs')` 找引擎。PATH 里没有 `whalejs` 时两边都返回 `check='?'`，而 `'?' === '?'` 为真——**11 个用例全部报 ok，其实一个都没跑**（`ms` 两栏都是 `null`，被 `padStart` 成 `"null"` 加 `ms`，看起来像格式问题而不是失败）。
+
+已改：引擎走显式路径（`WHALEJS_EXE` 可覆盖），且 `a.check !== '?'` 计入判定。改完才看到真实数字（`minmax` tcc=123ms / wwx64=41ms）。
+
+**教训：任何"两边一致就通过"的比对，都要先确认两边真的产出了值。** `null == null`、`'?' == '?'` 是同一类假阳性。
+
+### 验收
+
+| 项 | 结果 |
+|---|---|
+| `x_mix` 编译 | `whale_jit_fn_4 -> 0x...` 成功（之前 `core_4/5/6` 三个单元全失败） |
+| `x_mix` 数值 | `20000700000` / `6` / `296`，与 node 逐项一致 |
+| `chk.js` 11 例 | 全 match，且 `ms` 有效 |
+| perftest 25 例 | 无 `CHECK MISMATCH`，exit=0 |
+| `whale_test` / `whale_wasm_test` | ok |
+| `WHALE_WWX64=1` 下 chk | 11/11 match |
+
+### 本会话到第 8 次错误归因
+
+`<234>`（物化缺 cast）→ `<235>`（IBIT 分支没跑）→ `<236>`（改物化侧）→ `<237>`（改 `fold_toint32`）。**前三次都在读源码推测，第四次是先拿到生成的 C 再读，一次就对了。**

@@ -3215,8 +3215,20 @@ static void fold_toint32(int k, int t)
     }
     /* A bare-int expression needs no conversion at all - it already is an
        int. This is the IBIT payoff: chained bitwise ops inline each other
-       with zero casts between them. */
+       with zero casts between them.
+       Only the *pending* expression is bare int. A materialised slot is a
+       double lvalue (_wsv[] and _wv<n> are both double arrays), so emitting
+       its name bare puts a double next to an int operand: `_wsv[1]` holding
+       `((a & 15) | (b & 15))` produced `(<int> ^ _wsv[1])` and TinyCC
+       rejected the unit with "invalid operands for binary operation", which
+       cost x_mix its compilation. The value is in int32 range either way
+       (every IBIT producer is a 32-bit operator), so a truncating cast is the
+       whole conversion - no `(long long)` wrap needed. */
     if (t == WHALE_T_IBIT) {
+        if (whale_vmat[k]) {
+            wt('('); wk(JS_WK_INT); wt(')'); wt('('); fold_inline(k); wt(')');
+            return;
+        }
         fold_inline(k);
         return;
     }
