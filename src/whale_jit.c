@@ -13627,14 +13627,25 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    operator means: `>>>` is a uint32 shift whose result is a
                    Number, so the (double) has to be outside and the
                    (unsigned int) inside. */
+                /* `>>>` is ToUint32(a) >> (b & 31), so the unsigned cast has
+                   to wrap the OPERAND, not the shift.
+
+                   It used to close after the whole shift -
+                   `(unsigned int)(a >> n)` - which arithmetic-shifts first and
+                   only then reinterprets the sign. For a = -1 that is
+                   (unsigned)-1 = 4294967295 instead of the correct
+                   1073741823, and the error is invisible whenever the
+                   interpreter ran the same expression instead (the probe
+                   reported the right hash with WHALE_JIT_HOT set and the
+                   wrong one without). */
                 wt('('); wk(JS_WK_DOUBLE); wt(')'); wt('(');
                 if (op == OP_shr) { wt('('); wk(JS_WK_UNSIGNED); wk(JS_WK_INT); wt(')'); wt('('); }
                 fold_toint32(sp - 2, cur[var_count + sp - 2]);
+                if (op == OP_shr)
+                    wt(')');
                 /* one token, not two '<' - there is no lexer to join them */
                 wt_op(op == OP_shl ? JS_OP_SHL : JS_OP_SAR);
                 wt('('); fold_toint32(sp - 1, cur[var_count + sp - 1]); wt('&'); wt_int(31); wt(')');
-                if (op == OP_shr)
-                    wt(')');
                 wt(')');
                 fold_set(sp - 2, fm, inva && invb);
             }
