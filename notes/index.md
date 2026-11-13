@@ -2302,3 +2302,24 @@ return ((double)((int)(long long)(_wsv[0]) ^ _wsv[1])) ;
 **又算错了一次期望值**：我一开始在这轮和上一轮都写 `x_mix(10,3)` 应为 9，实际 V8 和 Python 都给 6。这是我本会话**第七次**因为手写期望值而误判——`((10|0)+(3|0)) ^ ((10&15)|(3&15))` = `13 ^ 11` = `6`。
 
 **下一步**：位置已经确定在物化 + `fold_toint32` 的交互上。需要先用 `[ibit]` 诊断确认 `fold_toint32` 被调用时 `k` 的 `whale_vmat[k]`、`whale_vname[k]`、`whale_vexpr[k].len` 三个值，再决定判据。**不要在没有这三个数的情况下改类型传播。**
+
+<235>(**诊断否掉了 `<234>` 的假设**): **`fold_toint32` 的 IBIT 分支在 `x_mix` 的生成里一次都没走到**。
+
+给 `fold_toint32` 的 IBIT 分支加了 `WHALE_IBIT_DBG` 打印（`k`/`whale_vmat[k]`/`whale_vname[k]`/`len`/`off`），跑 `temp/xmix.js`：
+
+```
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1
+```
+
+**`[ibit]` 一条都没打印。**
+
+所以 `_wsv[1]` 的"不加转换"**不是** `fold_toint32` 的 IBIT 分支造成的。`<234>` 里"IBIT 物化后没降级"这个解释是错的——那条路径根本没被执行。
+
+`fold_inline` 对已物化的槽直接输出变量名（`whale_jit.c:3140`），这才是 `_wsv[1]` 被写成裸名字的地方；但它**不负责加转换**，转换本该由调用它的 `fold_toint32` 决定。既然 IBIT 分支没进，那走的是别的分支，而生成结果里确实没有 `(int)`。
+
+**当前状态**：`x_mix` 这类 `int ^ (位运算表达式)` 形状编译失败、退回解释器、**数值正确**。是性能损失，不是正确性问题。定位进展到"不在 `fold_toint32` 的 IBIT 分支"，再往下需要通读 `x_mix` 的完整生成路径（`OP_xor` 的两个操作数各自的 `cur[]` 类型），那是下一轮的事。
+
+**本轮的两个教训**：
+
+1. **`WHALE_JIT_FAILSRC` 一直是通的**——`<233>` 我写"这次也没落盘"是错的，`temp/fs6/whale_jit_core_13.c` 从头到尾都在。又一次没检查就下结论。
+2. **我第七次手写错了期望值**：`x_mix(10,3)` 我两轮都写"want 9"，实际 V8 和 Python 都给 6（`13 ^ 11`）。凡是我手算的常数，必须先用 V8 或 Python 对一遍再用。
