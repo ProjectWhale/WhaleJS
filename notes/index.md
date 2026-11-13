@@ -1637,3 +1637,52 @@ h = (h + (v | 0)) | 0;                          /* 累加哈希 */
 **四、方法论**
 
 上一轮 `<217>` 的教训是「把生成的 C 拿出来换编译器重编」。这一轮的教训更基础：**先确认测试工具本身是对的，再去信它给出的结论**。两次假象（语法错误的探针、空对空的 diff）都差点让我得出「发现新 bug」或「全部通过」的错误结论。
+
+<219>(**SEGV 定位，未修**): **一个单元编译失败后，紧接着的下一个单元会崩在生成阶段**。
+
+`<218>` 发现 `diff_v8.js` 跑出 15 个生成失败之后硬崩。本轮缩到两函数最小用例 `temp/min_c45.js`：
+
+```js
+function c4(n) {                        /* 含 & 15 / % 7 / >>> 2 / % 11 */
+    var s = 0;
+    for (var i = 0; i < n; i++)
+        s += ((i & 15) * 3 + (i % 7)) % 11 - ((i >>> 2) & 3);
+    return s;
+}
+function c5(n) {                        /* 独立的函数，单独跑完全正常 */
+    var s = 0, t = 0;
+    for (var i = 1; i <= n; i++) { s += (i * 2) % 6; t += ((i * 1.5) % 4) * 2; }
+    return s + t;
+}
+for (i = 0; i < 60; i++) a += c4(100);  /* c4 编译失败 */
+print("c4=" + a);
+for (i = 0; i < 60; i++) a += c5(100);  /* ← SEGV */
+```
+
+**两个函数单独跑都正常；先 c4 后 c5 必然崩溃。**
+
+观察到的序列：
+
+```
+whale jit: whale_jit_core_2 failed: error: duplicate label 'L4'
+whale jit: whale_jit_core_3 failed: error: duplicate label 'L4'
+c4=20280
+SEGV
+```
+
+**已排除的假设**（都做了对照）：
+
+| 假设 | 证伪方式 |
+|---|---|
+| `whale_vmat` 跨编译残留 | 它在每次编译时 `calloc`（`whale_jit.c:7106`），本就干净 |
+| `JS_WhaleTokSink` 未清工作区 | `JS_WhaleTokSink` 每次都置 `whale_ws_len = 0`（`whale_tcc_iface.c:404`） |
+| `go_len` 残留 | `fold_begin` 每次置 0（`whale_jit.c:3011`） |
+| `whale_core_is_native` 残留 | 每次在 6817 复位为 0 |
+| `JS_WhaleTokReset` 不彻底 | 它只清 `whale_tok_len/pos`，但下游 sink 已独立归零 |
+| 是 `<217>` 引入的回归 | `git stash` 到 `fed5f31` 后**同样复现** |
+
+**导出文件 `temp/c45_gen.c` 显示 `core_3` 在 `L4 : if ` 之后直接接上 `typedef union {`**——即 core_3 的输出被下一份 prologue 覆盖。但 `WHALE_JIT_SRC` 是**全局流式镜像、不是 per-core**，多 core 会无分隔拼接，所以这份证据不可信；`WHALE_JIT_FAILSRC` 在 `gen_ok` 路径上实测不产出文件（`wrote` 一次都没有），失败单元的独立源码仍拿不到。
+
+**影响面**：perftest 25/25 全过、`whale_test`/`whale_wasm_test` 全过、`chk.js` 11/11 一致。SEGV 只在「连续编译多个失败单元」这种形状下出现，不在任何现有用例路径上。
+
+**下一步需要**：让 `WHALE_JIT_FAILSRC` 真正产出失败单元的源码，才能区分是 token 流重复（生成器）还是标签命名冲突（TinyCC 侧）。这是诊断基础设施的缺口，不是业务代码的 bug。
