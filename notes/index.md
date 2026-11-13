@@ -2035,3 +2035,66 @@ static void unroll_emit(int mark)
 **下一步**：在 `unroll_emit` 里打印 `mark`、`fold_commit` 前后的 `whale_ws_len` 与 `*whale_out_len`，看 `3` 是在 commit 之前就不在 [mark, n) 里，还是在 Truncate 时被吃掉。这是纯读数，不需要猜。
 
 **为什么 perftest 没抓到**：`<224>` 已写明——触发形状是 `s += i * K`，perftest 里唯一的乘法累加 `arith.js` 是 `s = s * c + k`（累加器自乘），不触发。
+
+<228>(**修复：差一的真正原因**): **`OP_inc_loc` 的整数镜像分支只 flush 自己那个局部，把前一条语句的待定 store 留在了后面**。
+
+`<223>`–`<227>` 追了五轮，期间我给出的根因错了三次（pow2 mask、token 丢失、TinyCC 代码生成）。本轮拿到确凿证据后修复。
+
+**证据链**：
+
+`WHALE_JIT_SRC=temp/w0gen.c`（**相对路径**，之前用 `C:/...` 绝对路径一直不产出）导出 `w0` 的真实生成 C：
+
+```c
+L0 = 0 ;
+L1 = 0 ;
+L4 : if ( ! ( ( I1 ) < ( A0 - 3 ) ) ) goto Ru1 ;
+I1 = I1 + 1 ;                          ← 自增
+L0 = ( ( ( L0 ) + ( ( I1 ) * ( 2 ) ) ) ) ;   ← 再累加自增后的 i
+... ×4
+```
+
+而 `for (i = 0; i < n; i++) s += i * 2` 的语义是**先累加 `i`，再 `i++`**。生成的顺序反了，于是每轮用 `i+1` 代替 `i`，n=10 时 90 变成 110。
+
+**根因**（`whale_jit.c` 的 `OP_inc_loc` 整数镜像分支，原第 13771 行）：
+
+```c
+idx == whale_int_g) {
+    local_materialize(idx);        /* 只 flush i 自己 */
+    fm = fold_mark();
+    wt_slot("I", idx); wt('='); wt_slot("I", idx); wt('+'); wt_int(1); wt(';');
+    fold_commit(fm);
+```
+
+前一条语句 `s += i * 2` 走 `OP_add_loc`，它把 `L0 + I1*2` 记成**待定表达式**（`local_set`），没有提交。`inc_loc` 只 flush 了 `i`，`s` 的待定值留在 sink 里，于是自增先落地、store 后落地。
+
+**修法**：自增是独立语句，语句边界必须 flush 全部局部：
+
+```c
+for (d = 0; d < var_count; d++)
+    local_materialize(d);
+```
+
+同一 opcode 的 `L` 分支（非镜像路径）一并改。
+
+**验证**（全部与 V8 逐位对拍）：
+
+| 文件 | 修前 | 修后 | V8 |
+|---|---|---|---|
+| `temp/w0_only.js` | 110 | **90** | 90 |
+| `temp/ab_iso.js` | 45 55 110 90 55 55 | **45 45 90 90 45 45** | 45 45 90 90 45 45 |
+| `temp/ab_shapes.js` | 10 45 55 165 165 165 | **10 45 45 135 135 135** | 10 45 45 135 135 135 |
+| `temp/ab_acc.js` | 差 12×N | **逐行相同** | — |
+
+25/25 perftest check 不变、`chk.js` 11/11、两套测试通过。双二进制 11 轮 A/B：9 个 case 0.0%，`ident` −14.3%（6 vs 7ms，低于 harness 分辨率）、`mixed` −0.8%，**无性能变化**。
+
+**为什么 perftest 没抓到**：唯一的乘法累加是 `arith.js` 的 `s = s * c + k`——累加器自己乘，不是索引乘，不触发。触发形状 `s += i * K` 恰好没被覆盖。
+
+**为什么 `<224>` 的"局部数 < 3"这个条件成立**：`var_count` 决定 `local_materialize` 循环的范围；2 个局部时 `s` 和 `i` 正好都在 pending 里且互相干扰，多一个局部就改变了 fold 的提交时机，把错误掩盖掉。这是**症状**而不是原因。
+
+**诊断工具的三个坑（本会话全踩过）**：
+
+1. `WHALE_JIT_SRC` 用绝对路径 `C:/...` **不产出文件**，相对路径 `temp/x.c` 才行。
+2. `WHALE_JIT_OFF` 只是 `xmake.lua` 里一个 `add_defines`，**源码中无人读取**——那个"纯解释器"对照从头就是假的（`<213>`）。
+3. `JS_WhaleTokDump` 把 `0x90..0xaf` 的运算符全打成 `?`（`<226>` 已修）；`whale_dbg_env` 在没编进 `WHALE_DEBUG` 时恒为 0。
+
+**教训（第五次）**：这一轮我之前把 `sed` 截断的输出当成"token 丢失"，据此追了两轮生成器。**看输出要看完整，不要看片段。**
