@@ -2276,3 +2276,29 @@ if (t == WHALE_T_IBIT && !whale_vmat[k]) { fold_inline(k); return; }
 **下一步需要**：先让失败单元的生成 C 能被导出（`whale_jit_dump_failed_src` 依赖 `whale_gen_ok`，而这两例是 `gen_ok=1` 却 `compile failed`，说明是 TinyCC 报错、源码应该可导出——但实测没落盘，需查 `JS_WhaleRenderStream` 在这条路径上的行为）。
 
 **当前状态**：`mix`/`mix5` 这类 `int ^ (bitwise-expr)` 形状编译失败、退回解释器，**数值正确**（与 V8 一致），只是进不了 JIT。是性能损失，不是正确性问题。
+
+<234>(**定位完成，未修；并且我再次算错了期望值**): **`IBIT` 表达式物化进 `_wsv[]`（double 数组）后，类型标记没降级，后续 `ToInt32` 被跳过**。
+
+先用 `WHALE_JIT_FAILSRC` 拿到了确凿证据（`temp/fs6/whale_jit_core_13.c`，`gen_ok=1`、真到达 TinyCC）。失败的完整生成 C：
+
+```c
+_wsv[0] = ((double)((int)(long long)(A0) | 0)) + ((double)((int)(long long)(A1) | 0)) ;
+_wsv[1] = ((int)(((double)((int)(long long)(A0) & 15))) | (int)(((double)((int)(long long)(A1) & 15)))) ;
+return ((double)((int)(long long)(_wsv[0]) ^ _wsv[1])) ;
+```
+
+**三段对比说明了缺口**：
+
+- `_wsv[0]` 的右值是 `((double)(...) | 0)` —— 已经是 `double`，物化进 `double[]` 正确，后面读回也加 `(int)(long long)`。
+- `_wsv[1]` 的右值是 `((int)(...) | (int)(...))` —— 是 **`int`**，存进 `double _wsv[]` 变成 double，但类型标记还是 `WHALE_T_IBIT`（"裸 int，不需要转换"）。
+- 于是 `return` 那行对 `_wsv[1]` **不加任何转换**，`int ^ double` 编不过。
+
+**根因**：`fold_toint32` 的 IBIT 分支（`whale_jit.c:3219`）直接 `fold_inline(k)` 不加转换，而"这已经是裸 int"这个承诺只在值**还内联在表达式里**时成立；一旦落进 `_wsv[]`，读回来的就是 `double`。
+
+**为什么上一次修补无效**：我加了 `&& !whale_vmat[k]` 守卫，想让它对物化的 IBIT 走转换分支。编译通过、数值不变，但 `core_13` **仍然失败**——说明那个位置 `whale_vmat[k]` 判断的不是这个槽，或者 `t` 在调用时已经不是 `IBIT`。加了 `[ibit]` 诊断想验证，但那一刻的调用没打印出来。
+
+**影响**：`x_mix` 这类 `int ^ (位运算表达式)` 形状**编译失败、退回解释器，数值正确**（已用 V8 和 Python 双向核对 `x_mix(10,3) = 6`）。是性能损失。
+
+**又算错了一次期望值**：我一开始在这轮和上一轮都写 `x_mix(10,3)` 应为 9，实际 V8 和 Python 都给 6。这是我本会话**第七次**因为手写期望值而误判——`((10|0)+(3|0)) ^ ((10&15)|(3&15))` = `13 ^ 11` = `6`。
+
+**下一步**：位置已经确定在物化 + `fold_toint32` 的交互上。需要先用 `[ibit]` 诊断确认 `fold_toint32` 被调用时 `k` 的 `whale_vmat[k]`、`whale_vname[k]`、`whale_vexpr[k].len` 三个值，再决定判据。**不要在没有这三个数的情况下改类型传播。**
