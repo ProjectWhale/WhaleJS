@@ -2323,3 +2323,34 @@ whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_c
 
 1. **`WHALE_JIT_FAILSRC` 一直是通的**——`<233>` 我写"这次也没落盘"是错的，`temp/fs6/whale_jit_core_13.c` 从头到尾都在。又一次没检查就下结论。
 2. **我第七次手写错了期望值**：`x_mix(10,3)` 我两轮都写"want 9"，实际 V8 和 Python 都给 6（`13 ^ 11`）。凡是我手算的常数，必须先用 V8 或 Python 对一遍再用。
+
+<236>(**因果链查清了**): **`fold_toint32` 当时把 int 表达式内联进 `^`，之后它才被物化成 `_wsv[]`（double），物化时没有补 `(double)`**。
+
+`WHALE_TOI_DBG` 在 `tri2.js` 上打了 67 次，全部 `vmat=0`：
+
+```
+13 [toi] k=1 t=1 vmat=0 vname=0 len=1     ← NUM
+11 [toi] k=0 t=1 vmat=0 vname=0 len=1
+10 [toi] k=1 t=7 vmat=0 vname=0 len=1     ← ICONST
+ 3 [toi] k=2 t=5 vmat=0 vname=0 len=19    ← I32，走 (int)(...) 分支
+```
+
+**`fold_toint32` 被调用时，`_wsv[1]` 还没有被物化**（`vmat=0`）。它按当时的类型（`int`）内联，不加转换——那是对的。物化发生在**之后**。
+
+对照 `core_13` 的生成结果：
+
+```c
+_wsv[0] = ((double)(... | 0)) + ((double)(... | 0)) ;   ← 右值自带 (double)，因为 + 产生 NUM
+_wsv[1] = ((int)(...) | (int)(...)) ;                   ← 右值是 int，却存进 double[]
+return ((double)((int)(long long)(_wsv[0]) ^ _wsv[1])) ; ← _wsv[1] 读回来是 double
+```
+
+**`_wsv[0]` 正确是因为它的表达式自带 `(double)`**（`+` 是 `WHALE_T_NUM`，`fold_toint32` 走 `whale_type_is_num` 分支包了 `(double)`）。`_wsv[1]` 的表达式是 `int`（`|` 产生 `IBIT`，不包），物化进 double 数组时就丢了类型。
+
+**所以根因在物化侧，不在 `fold_toint32` 侧**：把 `int` 类型的表达式存进 `double _wsv[]` 时应该补一层 `(double)`。
+
+`<234>` 和 `<235>` 的两次归因（IBIT 未降级 / IBIT 分支未执行）都不准确——真正的位置是**物化的那一刻**。
+
+**影响**：`x_mix` 这类形状编译失败、退回解释器、**数值正确**。性能损失。
+
+**下一轮**：在 `fold_materialize` / `local_materialize` 里找到写 `_wsv[...] =` 的地方，判断右值表达式是否需要 `(double)` 包裹（可按 `cur[]` 的类型判断：`IBIT` 需要，`NUM`/`I32` 已有）。改动小、可验证——用 `temp/tri2.js` 看 `failed:` 计数从 3 降到 0。
