@@ -2258,3 +2258,21 @@ function mix5(a, b) { return (a + b) ^ (a & 15); }
 **未修**。修法是物化时把 `cur[]` 的类型从 `IBIT` 降成 `NUM`，让 `fold_toint32` 走 `(int)(long long)` 分支。但这动的是类型传播，标错一位会影响所有下游判断，需要单独一轮加足够的对照（`I32`/`ICONST`/`IBIT` 三个标记在物化前后的行为都要验）。
 
 **为什么之前的用例没抓到**：`x_mix` 的哈希与 V8 一致（退回解释器算的），三方对拍只看数值就看不见这类失败。**要看 `[gen]`/`failed:` 计数，不能只看数值。**
+
+<233>(**第一次修补无效，回退**): **给 `fold_toint32` 的 IBIT 分支加 `&& !whale_vmat[k]` 不起作用**。
+
+按 `<232>` 的修法试了：
+
+```c
+if (t == WHALE_T_IBIT && !whale_vmat[k]) { fold_inline(k); return; }
+```
+
+预期物化的 `IBIT` 会落到 `whale_type_is_num` 分支拿到 `(int)(long long)(...)` 转换。**编译通过、数值不变，但 `mix`/`mix5` 仍然失败**（`2 compilation(s) failed`）。
+
+说明那个 `_wsv[1]` 的 `t` 在 `fold_toint32` 被调用时**已经不是 `IBIT`**，或者 `whale_vmat[k]` 是 0（还没标物化）。
+
+已回退。真正的位置还没找到——`WHALE_JIT_SRC` 对失败单元不产出（`mix`/`mix5` 正是失败的），`WHALE_JIT_FAILSRC` 这次也没落盘，诊断通道在这条路径上又断了。
+
+**下一步需要**：先让失败单元的生成 C 能被导出（`whale_jit_dump_failed_src` 依赖 `whale_gen_ok`，而这两例是 `gen_ok=1` 却 `compile failed`，说明是 TinyCC 报错、源码应该可导出——但实测没落盘，需查 `JS_WhaleRenderStream` 在这条路径上的行为）。
+
+**当前状态**：`mix`/`mix5` 这类 `int ^ (bitwise-expr)` 形状编译失败、退回解释器，**数值正确**（与 V8 一致），只是进不了 JIT。是性能损失，不是正确性问题。
