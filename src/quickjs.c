@@ -3684,6 +3684,27 @@ int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v)
     *vr->pvalue = JS_NewFloat64(ctx, v);
     return 1;
 }
+/* Copy a parked value into closure slot `idx`. 0 to deopt.
+
+   The generic counterpart of JS_WhaleVarRefSetNum. `set_var_ref` differs from
+   `put_var_ref` in that the stored value stays on the stack, and that value is
+   often not a number - `var c = makeCounter()` compiles to
+   `get_var_ref0; call0; set_var_ref1`, leaving a function where the next
+   opcode wants its callee. */
+int JS_WhaleVarRefSetVal(JSContext *ctx, void *var_refs, int idx, int slot)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSVarRef *vr;
+
+    if (!var_refs || idx < 0 || idx >= 4 || slot < 0 || slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    vr = (JSVarRef *)((void **)var_refs)[idx];
+    if (!vr || !vr->pvalue)
+        return 0;
+    JS_FreeValue(ctx, *vr->pvalue);
+    *vr->pvalue = js_dup(slots[slot]);
+    return 1;
+}
 
 /* 1 = enough stack, 0 = overflow raised (the JIT code then bails out) */
 int JS_WhaleCheckStack(JSContext *ctx)

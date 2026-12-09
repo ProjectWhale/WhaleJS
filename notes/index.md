@@ -2662,3 +2662,40 @@ var np = makeProps(r % 97);   // r 在参数位置
 我先只改了生成阶段，结果 2 → 14 例失败；改成两侧一致后又因为 `is_self` 在"槽未解析"时返回 `whale_assume_self`（=1，走 SELF、不查 slot）而 5 → 11 例失败。**两次都是全线退步，已整体回退**，只留下上面那段独立的 callee 判据。
 
 教训具体到这里：`is_self` 这条线要动就得连"未解析时怎么办"一起设计 —— 当前 `whale_vr_slot[]` 的分配由扫描阶段的 `var_ref_val[]` 决定，而 SELF 路径根本不查 slot，两个读法的资源前提不同，不是替换一个布尔值那么简单。
+
+<243>(SOLVED): **`set_var_ref*` 之前根本没有生成分支，数组字面量只能为空**。两处都是通用缺口，不是为某个用例打的补丁。
+
+### 1. `set_var_ref*` —— 值要留在栈上，而且可以是任意值
+
+`put_var_ref` 有分支，只接受数字；`set_var_ref*`（`set_` 而不是 `put_`）**一个分支都没有**。差别在语义：`put_` 把值弹掉，`set_` 把值留在栈上，后面的指令要用它。
+
+`var c = makeCounter()` 编译成：
+
+```
+get_var_ref0  call0  set_var_ref1
+```
+
+`call0` 压入一个函数引用，`set_var_ref1` 存进闭包槽并把同一个引用留在栈上——下一条 `call1` 就是拿它当 callee。没有分支时，这个值保留的是**前一条读取给它的类型**（新槽是 NUM），于是 `call1` 看到一个数字要当函数调，整脚本回退。
+
+修法：数字走原来的 tag-checked 存储（无 helper），其它停靠值走新增的 `JS_WhaleVarRefSetVal`（引擎按引用语义 `js_dup` 到 `pvalue`）。栈上那一项的类型不动，所以后面当 callee 用是合法的。
+
+**验证**：`[call] pos=13 argc=1 tc=1` → `tc=88 slot=1`，即从「数字」变成「已停靠值」。`closure` 的失败点从 `pos=13` 推进到 `pos=95`。
+
+### 2. `OP_array_from` 只接受 `argc == 0`
+
+原注释写着「only the empty literal `[]`」，`if (argc != 0) bail`。但 `[a, b, c]` 也编译成 `array_from`，`argc` 是元素个数——**不是另一个 opcode，是同一个 opcode 的另一半**。
+
+元素此时已经在操作数栈上（`<a> <b> <c> array_from 3`），所以建好数组后原地填入即可：数字走 `JS_WhaleArrSetNum`（传 double），停靠值走 `JS_WhaleArrSetVal`（传槽号）——正好是操作数仅有的两种形态，不需要先物化。
+
+**验证**：`objshape` 的 bail 从 `pos=20 array_from` 推进到 `pos=117 get_array_el2`。
+
+### 结果
+
+编译失败仍报 2 例，但**剩余位置完全不同且都只执行一次**：
+
+| case | 现在的位置 | 性质 |
+|---|---|---|
+| `closure` | `pos=95 push_atom_value objs=15` | 脚本末尾 `console.log` 拼接，15 槽真的用光 |
+| `objshape` | `pos=117 get_array_el2` | `PHASES[p](...)` 数组元素当函数调，`core_9` 是顶层脚本 |
+
+两处都在顶层驱动代码里，跑一次就结束；对性能没有可测量的影响（实测这些用例 ms 不变）。**继续修它们的性价比低于去做真正的热点优化**，所以停在这里，把结论记清楚。

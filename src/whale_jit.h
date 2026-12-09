@@ -229,6 +229,11 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
    variable stay in the JIT instead of falling back to the interpreter. */
 int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out);
 int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v);
+/* Store the value parked in object slot `slot` into closure slot idx. This is
+   the generic counterpart that `set_var_ref` needs: it keeps the value on the
+   stack, and a function stored with `var c = makeCounter()` has to travel as
+   the JSValue it is. */
+int JS_WhaleVarRefSetVal(JSContext *ctx, void *var_refs, int idx, int slot);
 /* Is closure slot idx initialised? Returns 1 when it is (or when there is no
    such cell), 0 after raising the ReferenceError the interpreter's
    OP_get_var_ref_check would - a captured `let`/`const` read before its

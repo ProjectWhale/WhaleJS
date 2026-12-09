@@ -8195,6 +8195,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefSetNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
         wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefSetVal"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
+        wk(JS_WK_INT); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleVarRefIsSelf"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_VOID); wt('*'); wt('*');
         wt_id("var_refs"); wt(','); wk(JS_WK_INT); wt_id("idx"); wt(',');
@@ -11466,13 +11469,25 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         case OP_array_from:
             {
                 int argc = (int)whale_get_u16(pc + pos + 1);
-                int os;
+                int os, k;
 
-                if (argc != 0)
-                    { WHALE_STEP_INSTEAD_OF_BAILING(); }           /* only the empty literal `[]` */
+                if (argc < 0)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 if (whale_objs >= WHALE_CALL_BASE)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 os = whale_objs++;
+                /* The elements are already on the operand stack - `[a, b, c]`
+                   compiles to <a> <b> <c> array_from 3 - so they are stored into
+                   the fresh array from there, in place. Nothing has to be
+                   materialised first: JS_WhaleArrSetNum takes a double and
+                   JS_WhaleArrSetVal takes a parked slot, which are exactly the
+                   two forms an operand can be in. */
+                for (k = 0; k < argc; k++) {
+                    int tk = cur[var_count + sp - argc + k];
+
+                    if (!whale_type_is_num(tk) && !WHALE_IS_SLOT(tk))
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                }
                 {
                     int fm = fold_mark();
 
@@ -11482,9 +11497,30 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                     fold_commit(fm);
                 }
+                for (k = 0; k < argc; k++) {
+                    int tk = cur[var_count + sp - argc + k];
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!');
+                    if (whale_type_is_num(tk)) {
+                        wt_id("JS_WhaleArrSetNum"); wt('('); wt_id("ctx"); wt(',');
+                        wt_int(os); wt(','); wt_int(k); wt(',');
+                        fold_inline(sp - argc + k); wt(')');
+                    } else {
+                        wt_id("JS_WhaleArrSetVal"); wt('('); wt_id("ctx"); wt(',');
+                        wt_int(os); wt(','); wt_int(k); wt(',');
+                        wt_int(WHALE_SLOT(tk)); wt(')');
+                    }
+                    wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                /* the elements are consumed by the literal */
+                sp -= argc;
                 cur[var_count + sp] = WHALE_ARR_T(os);
                 sp++;
             }
+            break;
             break;
 
         /* obj -> length */
@@ -12678,6 +12714,58 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
                 wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');                fold_commit(fm);
                 sp--;
+            }
+            break;
+
+        /* Writing an enclosing closure's variable while KEEPING the value on the
+           stack - `set_` rather than `put_`.
+
+           The kept value is why this needs its own arm: `put_var_ref` is only
+           ever fed a number on the way in, but `var c = makeCounter()` compiles
+           to `get_var_ref0; call0; set_var_ref1` and what stays on the stack is
+           a function, which the next opcode uses as its callee. With no arm for
+           `set_var_ref*` the value kept whatever the read had typed it - a
+           number for a fresh slot - so the call refused the function it was
+           handed and the whole script fell back to the interpreter. */
+        case OP_set_var_ref0: case OP_set_var_ref1: case OP_set_var_ref2:
+        case OP_set_var_ref3: case OP_set_var_ref:
+            {
+                int idx = (op == OP_set_var_ref) ? (int)whale_get_u16(pc + pos + 1)
+                                                 : op - OP_set_var_ref0;
+                int tv = cur[var_count + sp - 1];
+                int fm;
+
+                if (idx < 0 || idx >= WHALE_VR_MAX)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                whale_gen_pure = 0;   /* writes captured state */
+                fm = fold_mark();
+                if (whale_type_is_num(tv)) {
+                    /* The number case stays a tag-checked store with no helper,
+                       exactly like put_var_ref above: the old value is known to
+                       be a number, so overwriting it frees nothing. */
+                    wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(8);
+                    wt_op(JS_OP_AND); wt_slot("_p", idx);
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT);
+                    wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
+                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                } else if (WHALE_IS_SLOT(tv)) {
+                    /* Anything else: the engine copies it out of its slot, so the
+                       reference count is released where it lives. The stack entry
+                       keeps its type, which is what makes it usable as a callee. */
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefSetVal");
+                    wt('('); wt_id("ctx"); wt(','); wt_id("var_refs"); wt(',');
+                    wt_int(idx); wt(','); wt_int(WHALE_SLOT(tv)); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                } else {
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                }
+                fold_commit(fm);
+                /* the value stays on the stack, already typed - sp is unchanged */
             }
             break;
 
@@ -14834,6 +14922,7 @@ static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleCmpValNum),
     WHALE_HOST_SYM(JS_WhaleTypeofValue),
     WHALE_HOST_SYM(JS_WhaleVarRefSetNum),
+    WHALE_HOST_SYM(JS_WhaleVarRefSetVal),
     WHALE_HOST_SYM(JS_WhaleVarRefGetObj),
 WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleVarRefPval),
