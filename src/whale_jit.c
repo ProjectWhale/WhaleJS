@@ -937,7 +937,32 @@ static int whale_feeds_array_use(const uint8_t *pc, int len, int pos, int sz)
     }
     return 0;
 }
+/* How many arguments does the call opcode at `k` carry? -1 when the opcode is
+   not one this can read (the caller then keeps its old answer).
 
+   `whale_is_call_op` answers "is this value a function", which is a different
+   question from "is it the callee here" - the whole reason this exists. */
+static int whale_call_argc_at(const uint8_t *pc, int len, int k, int *is_ctor)
+{
+    int op = (int)pc[k];
+
+    *is_ctor = 0;
+    switch (op) {
+    case OP_call0: return 0;
+    case OP_call1: return 1;
+    case OP_call2: return 2;
+    case OP_call3: return 3;
+    case OP_call_constructor:
+        *is_ctor = 1;
+        /* fall through: the argc operand sits where OP_call's does */
+    case OP_call: case OP_tail_call:
+        if (k + 2 >= len)
+            return -1;
+        return (int)whale_get_u16(pc + k + 1);
+    default:
+        return -1;
+    }
+}
 static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
 {
     int k = pos + sz;
@@ -963,8 +988,33 @@ static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
 
         if (s <= 0)
             return 0;
-        if (whale_is_call_op(o))
-            return 1;
+        if (whale_is_call_op(o)) {
+            int is_ctor = 0;
+            int argc = whale_call_argc_at(pc, len, k, &is_ctor);
+
+            if (argc < 0)
+                return 0;
+            /* Our value is popped by this call when it sits exactly in the
+               callee slot. If it sits below, the call is nested inside our
+               argument list - `total(build(2000))` reads `total`, then pushes
+               the result of an inner call - so the scan continues with the
+               call's effect on the stack applied.
+
+               `new F(...)` is `get_var F; dup; <args>; call_constructor`, so
+               the copy of F that stays under the arguments is one more slot:
+               the callee position is `argc + 1` up, and the call pops
+               `argc + 2` and pushes one. */
+            int callee_up = argc + (is_ctor ? 1 : 0);
+
+            if (above == callee_up)
+                return 1;
+            if (above < callee_up)
+                return 0;   /* our value is one of the arguments, not the callee */
+            above -= callee_up;
+            k += s;
+            n++;
+            continue;
+        }
         JS_WhaleOpArity(o, &np, &npu);
         if (np < 0 || npu < 0)
             return 0;
