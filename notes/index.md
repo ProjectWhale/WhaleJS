@@ -2561,3 +2561,61 @@ wwx64 在 10/11 个用例上胜出或持平。编译失败仍是 13 例（与基
 ### 教训
 
 **"省掉转换"不等于"更快"**。`loc_is_int` 的推理链是"每轮 3 次 ToInt32 → 省掉它们 → 快"，但漏掉了另一半：值从池寄存器搬到帧槽位。寄存器与内存的差距（每次使用一次 load）压过了转换的收益。**改后端前先把两种形态各写一份 C 模型测一遍** —— 这次 C 模型（`temp/bmodel.c`，39ms）反而误导了我，因为它把 `v` 声明成 `int` 局部，gcc 会把它放在寄存器里，而 wwx64 的帧槽位不在寄存器里。
+
+<241>(SOLVED): **编译失败 13 → 5。四处都是"槽不够"，但根因各不相同**。
+
+### 量化先行
+
+给 `[bail-step]` 加了 `objs=`（本轮已用槽数），一次就分清了 13 例的构成：
+
+| 首个 bail | objs | case | 性质 |
+|---|---|---|---|
+| `add` | 14 | arr_methods, array, immutable_update, objfields | 需 3 槽，只剩 1 |
+| `push_atom_value` | 15 | fib, object, sieve, string | 需 1 槽，一个不剩 |
+| `call1/2/3` | 2/3/7 | closure, list_reconcile, nested2d, props_diff | **与槽无关** |
+| `array_from` | 5 | objshape | **与槽无关** |
+
+`WHALE_CALL_BASE = 15`，`WHALE_OBJ_T(slot)` 把 `slot+1` 塞进 `uint8_t` 高 4 位，所以 15 是硬上限。**抬上限要动 `cur[]` 的类型（219 处引用）**，代价大。先看能不能在现有上限里腾出槽。
+
+### 四处修复
+
+**1. `WHALE_EMIT_BINOP_VAL` 无条件预留 3 槽**（arr_methods 等 4 例）
+
+守卫写的是 `whale_objs + 3 <= WHALE_CALL_BASE`，但两个操作数里已经是 `WHALE_T_VAL` 的那些**本来就占着槽**，不需要新的。而且结果可以复用左操作数的槽 —— `JS_WhaleBinopVal` 先 `js_dup` 两个输入再写输出，读写同槽是安全的。
+
+**2. `WHALE_EMIT_BINOP_VAL` 仍要 2 槽时，走新 helper**（同 4 例）
+
+修完 1 之后 `arr_methods` 前进到 `pos=98`，又卡在 `push_atom_value`。`s += a[i]` 的形状是：一个操作数在槽里（`a[i]` 的结果），另一个是 double（`s`）。把 double 装箱要一个槽，而槽已经没了。
+
+新增 `JS_WhaleBinopValNum(ctx, op, a_slot, num, num_is_a, out_slot)`：一个操作数在槽里，另一个直接传 double，结果写回同一个槽。**这是 `JS_WhaleCmpValNum` 的对称版本**，那个函数早就证明了这个思路可行（"a comparison needs no result slot at all"）。
+
+**3. cmp 路径的守卫少算一个槽**（真 bug）
+
+`if (... && whale_objs < WHALE_CALL_BASE)` 只检查 1 个槽，却会 `whale_objs++` 两次。`objs=14` 时它分配出槽 15，而 `WHALE_VAL_T(15) = 15 | (16<<4) = 271` 塞进 `uint8_t` 截断成 `15` —— 那是 `WHALE_T_VAL` 配槽号 **-1**。**这是错误答案，不是拒绝**。改成按实际需要的槽数检查。
+
+**4. `return undefined` 不需要槽**（arr_methods 等 4 例）
+
+修完 1、2 之后 `arr_methods` 前进到 `pos=110`，卡在函数末尾的 `undefined`。`return undefined` 和 `return;` 结果相同，那个槽纯属浪费 —— 而它正好是最后一个。
+
+难点在于识别"这个 undefined 只为返回而存在"：显式形式后面跟 `OP_return`，隐式形式（函数体自然结束）后面什么都没有。**但 `byte_code_len` 比真实长度多 1**（`total` 实际 111 字节，`len` 报 112），所以 `pos + sz >= len` 判不出来，要 `pos + sz + 1 >= len`。这一条是实测出来的：先打印了 `pc[len-3..len-1]`，看到 `drop, undefined, add_brand`（`add_brand` 是下一个函数的开头），才确定 len 多算了。
+
+### 结果
+
+编译失败 **13 → 5**。剩下 5 例全部与对象槽无关：
+
+- `call1` (closure, objs=2)、`call2` (props_diff, objs=7)、`call3` (list_reconcile objs=3, nested2d objs=7)
+- `array_from` (objshape, objs=5)
+
+这 5 例是**调用/数组构造本身**的缺口，不是槽的问题，下一轮该看它们。
+
+### 验证
+
+- 25/25 check 三路一致（TCC / wwx64 / node）
+- `whale_test` 通过
+- 性能无回退：wwx64 在 11/15 用例上胜出（fib 101→33、minmax 106→34、branch 76→30、locals 118→73、mixed 179→133、arith 94→64、ident 13→6、floatlit 94→61、bitops 134→129、array 42→39、objshape 129→127）
+
+### 教训
+
+**先量化再动手**。上一轮 `<240>` 里我打算"抬 `WHALE_OBJ_MAX`"，那要改 219 处 `cur[]` 引用。加了 `objs=` 诊断之后才发现：13 例里只有 8 例是槽耗尽，而且**其中 4 例差的不是槽数而是"该不该要这个槽"** —— 复用操作数槽、传 double 而不是装箱、`return undefined` 不占槽，三处都是"根本不需要新槽"，比抬上限便宜得多。
+
+**`byte_code_len` 不可信**。它比真实长度多 1，任何用 `pos + sz >= len` 判断"是否最后一条"的代码都是错的。这个 +1 从哪来还没查，但至少现在知道了。

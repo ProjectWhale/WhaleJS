@@ -335,6 +335,11 @@ int  JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k);
    exception, in which case the generated code must deopt. */
 JS_EXTERN int JS_WhaleBinopVal(JSContext *ctx, int op, int a_slot, int b_slot,
                                int out_slot);
+/* The same, with one side a plain double instead of a parked value. `num_is_a`
+   says which side the double is. Saves the slot that boxing the number would
+   otherwise take - the wall a function with ten parked values runs into. */
+JS_EXTERN int JS_WhaleBinopValNum(JSContext *ctx, int op, int a_slot, double num,
+                                  int num_is_a, int out_slot);
 /* `"literal" + small int` with a bounded result cache, for the render-loop shape
    `"c" + (i % 3)`. `atom` is the left operand's atom (the generator emitted the
    push, so it knows it). Returns 0 when the operands are not that shape; the

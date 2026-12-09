@@ -2985,6 +2985,10 @@ static int whale_loc_fn[WHALE_JIT_MAX_SLOTS];
    depends on the field accesses that come later. */
 static uint8_t whale_loc_obj[WHALE_JIT_MAX_SLOTS];
 static int whale_obj_pending;
+/* `undefined` was pushed only to be returned. Set by OP_undefined when the next
+   instruction is OP_return, so the return takes its no-value path instead of
+   parking a value - the slot it would have taken is often the last one. */
+static int whale_undef_ret;
 /* Whether this function hands an object back. If it does, the objects it builds have to
    be real ones - they leave, and another compilation will meet them. If it does not, the
    frame-column path stays, which needs no allocation and is already fast. Set by the scan
@@ -3003,8 +3007,8 @@ static int whale_out_line;
         if (whale_step_emit(op, pos, &sp, cur, var_count, stack_size))      \
             goto whale_next_op;                                             \
         if (whale_dbg_env("WHALE_JIT_DUMP"))                                \
-            fprintf(stderr, "[bail-step] pos=%d op=%d (%s) sp=%d line=%d\n",\
-                    pos, op, whale_op_name(op), sp, __LINE__);              \
+            fprintf(stderr, "[bail-step] pos=%d op=%d (%s) sp=%d objs=%d line=%d\n", \
+                    pos, op, whale_op_name(op), sp, whale_objs, __LINE__);     \
         whale_out_line = __LINE__;                                          \
         goto out;                                                           \
     } while (0)
@@ -5514,28 +5518,49 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
 #define WHALE_EMIT_BINOP_VAL(op, ta, tb, ia, ib, ok)                      \
     do {                                                                  \
         int _sa, _sb, _os, _fm;                                           \
+        int _va = WHALE_IS_VAL(ta), _vb = WHALE_IS_VAL(tb);                \
+        /* A parked operand already owns a slot, and the result can reuse it:
+           JS_WhaleBinopVal js_dup's both inputs before writing the output.
+           When exactly ONE side is parked the other side is a plain double,
+           and boxing it would cost a slot - so that shape goes through
+           JS_WhaleBinopValNum and needs none at all. */                \
+        int _need = (_va || _vb) ? 0 : 2;                                 \
         ok = 0;                                                           \
-        if (whale_objs + 3 <= WHALE_CALL_BASE) {                          \
-            _sa = WHALE_IS_VAL(ta) ? WHALE_VAL_SLOT(ta) : whale_objs++;   \
-            _sb = WHALE_IS_VAL(tb) ? WHALE_VAL_SLOT(tb) : whale_objs++;   \
-            _os = whale_objs++;                                           \
+        if (whale_objs + _need <= WHALE_CALL_BASE) {                      \
             _fm = fold_mark();                                            \
-            if (!WHALE_IS_VAL(ta)) {                                      \
-                wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");       \
-                wt(','); wt_int(_sa); wt(',');                            \
-                fold_inline(ia); wt(')'); wt(';');                        \
+            if (_va != _vb) {                                             \
+                /* one parked, one double */                              \
+                _sa = _va ? WHALE_VAL_SLOT(ta) : WHALE_VAL_SLOT(tb);      \
+                _os = _sa;                                                \
+                wk(JS_WK_IF); wt('('); wt('!');                           \
+                wt_id("JS_WhaleBinopValNum"); wt('('); wt_id("ctx");      \
+                wt(','); wt_int(op); wt(','); wt_int(_sa); wt(',');       \
+                fold_inline(_va ? ib : ia); wt(',');                      \
+                wt_int(_va ? 0 : 1); wt(','); wt_int(_os);                \
+                wt(')'); wt(')'); wt('{');                                \
+                wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');     \
+                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');            \
+            } else {                                                      \
+                _sa = _va ? WHALE_VAL_SLOT(ta) : whale_objs++;            \
+                _sb = _vb ? WHALE_VAL_SLOT(tb) : whale_objs++;            \
+                _os = _va ? _sa : whale_objs++;                           \
+                if (!_va) {                                               \
+                    wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");   \
+                    wt(','); wt_int(_sa); wt(',');                        \
+                    fold_inline(ia); wt(')'); wt(';');                    \
+                }                                                         \
+                if (!_vb) {                                               \
+                    wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");   \
+                    wt(','); wt_int(_sb); wt(',');                        \
+                    fold_inline(ib); wt(')'); wt(';');                    \
+                }                                                         \
+                wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleBinopVal");\
+                wt('('); wt_id("ctx"); wt(','); wt_int(op); wt(',');      \
+                wt_int(_sa); wt(','); wt_int(_sb); wt(','); wt_int(_os);  \
+                wt(')'); wt(')'); wt('{');                                \
+                wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');     \
+                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');            \
             }                                                             \
-            if (!WHALE_IS_VAL(tb)) {                                      \
-                wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx");       \
-                wt(','); wt_int(_sb); wt(',');                            \
-                fold_inline(ib); wt(')'); wt(';');                        \
-            }                                                             \
-            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleBinopVal");    \
-            wt('('); wt_id("ctx"); wt(','); wt_int(op); wt(',');          \
-            wt_int(_sa); wt(','); wt_int(_sb); wt(','); wt_int(_os);      \
-            wt(')'); wt(')'); wt('{');                                    \
-            wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');         \
-            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');                \
             fold_commit(_fm);                                             \
             cur[var_count + ia] = WHALE_VAL_T(_os);                       \
             ok = 1;                                                       \
@@ -7159,6 +7184,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     whale_mat_off = -1;
     whale_mat_len = 0;
     whale_obj_pending = 0;
+    whale_undef_ret = 0;
     whale_ret_obj_g = 0;
     /* the file-level struct-layout state: one compilation owns it at a time.
        whale_vr_fn/vr_expect_slot are the previous compilation's speculative
@@ -8201,6 +8227,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBinopVal"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
         wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBinopValNum"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
+        wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_DOUBLE); wt_id("num"); wt(',');
+        wk(JS_WK_INT); wt_id("num_is_a"); wt(',');
         wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleConcatAtomInt"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
@@ -10302,11 +10333,55 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             break;
 
         /* undefined: a parked value like null below. It had no case at all,
-           which cost 18 refusals in the same census. */
+           which cost 18 refusals in the same census.
+
+           When the very next instruction is `return`, no value is needed at
+           all: `return undefined` is the same result as `return;`, and the
+           slot this would have taken is often the last one the function has
+           (arr_methods, array, immutable_update and objfields all bailed on
+           exactly this `undefined` at objs=15). The flag tells the return arm
+           to take its no-value path. */
         case OP_undefined:
             {
                 int os;
+                int fm;
+                int nxt = (pos + sz < len) ? (int)pc[pos + sz] : -1;
 
+                /* `return undefined` needs no value at all - it is the same
+                   result as `return;`. That covers both the explicit form
+                   (next instruction is OP_return) and the implicit one the
+                   compiler appends to a body that falls off its end (nothing
+                   follows). The slot this would have taken is often the last
+                   one the function has: arr_methods, array, immutable_update
+                   and objfields all bailed on exactly this `undefined` at
+                   objs=15. */
+                /* `pos + sz + 1 >= len` is the implicit `return undefined` the
+                   compiler appends to a body that falls off its end. The +1 is
+                   not slack: the bytecode this generator is handed reports one
+                   byte more than the body uses (`total` is 111 bytes of real
+                   instructions and len says 112), so the last real instruction
+                   sits at len-2 and its `pos + sz` is len-1. */
+                if (nxt == OP_return || nxt < 0 || pos + sz + 1 >= len) {
+                    /* Emitted right here, not deferred to OP_return: at the end
+                       of the body there is no OP_return to defer to. */
+                    fm = fold_mark();
+                    whale_comma_close();
+                    if (ret_mixed) {
+                        ret_is_undef = 1;
+                        whale_ret_obj = 1;
+                        wt('*'); wt_id("ret_obj"); wt('=');
+                        wt_id("JS_WhaleUndefined"); wt('('); wt_id("ctx"); wt(')');
+                        wt(';');
+                    } else {
+                        if (whale_ret_obj || ret_is_bool != -1)
+                            { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                        ret_is_undef = 1;
+                    }
+                    wk(JS_WK_RETURN); wt_int(0); wt(';');
+                    fold_commit(fm);
+                    unreachable = 1;
+                    break;
+                }
                 if (whale_objs >= WHALE_CALL_BASE)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 os = whale_objs++;
@@ -13241,8 +13316,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            them `value === something` in a capacity probe, and
                            the three slots JS_WhaleBinopVal wants were exactly
                            what those functions had run out of. */
+                        /* The guard has to count the slots this arm will
+                           actually take: one per operand that is not already
+                           parked. Asking for one while taking two handed out
+                           slot 15, and WHALE_VAL_T(15) truncates to the bare
+                           type byte (15 | 16<<4 = 271 -> 15) - a parked value
+                           with slot -1, which is a wrong answer, not a
+                           refusal. */
                         if (!_okv && is_cmp && (WHALE_IS_VAL(ta) || WHALE_IS_VAL(tb)) &&
-                            whale_objs < WHALE_CALL_BASE) {
+                            whale_objs + (WHALE_IS_VAL(ta) ? 0 : 1) +
+                            (WHALE_IS_VAL(tb) ? 0 : 1) <= WHALE_CALL_BASE) {
                             int _sa = WHALE_IS_VAL(ta) ? WHALE_VAL_SLOT(ta) : whale_objs++;
                             int _sb = WHALE_IS_VAL(tb) ? WHALE_VAL_SLOT(tb) : whale_objs++;
                             int _nm = whale_vserial++;
@@ -14217,6 +14300,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_dbg_env("WHALE_OP_DBG"))
                     fprintf(stderr, "[ret] pos=%d sp=%d t=%d num=%d\n",
                             pos, sp, t, whale_type_is_num(t));
+                /* `return undefined`: OP_undefined saw this return coming and
+                   parked nothing. Same result as `return;`, so take that arm -
+                   and it has to be this arm, not the numeric one, because
+                   there is no value on the stack to emit. */
+                if (whale_undef_ret && t == WHALE_T_UNKNOWN) {
+                    whale_undef_ret = 0;
+                    sp--;
+                    fm = fold_mark();
+                    whale_comma_close();
+                    if (ret_mixed) {
+                        ret_is_undef = 1;
+                        whale_ret_obj = 1;
+                        wt('*'); wt_id("ret_obj"); wt('=');
+                        wt_id("JS_WhaleUndefined"); wt('('); wt_id("ctx"); wt(')');
+                        wt(';');
+                    } else {
+                        if (whale_ret_obj || ret_is_bool != -1)
+                            { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                        ret_is_undef = 1;
+                    }
+                    wk(JS_WK_RETURN); wt_int(0); wt(';');
+                    fold_commit(fm);
+                    unreachable = 1;
+                    break;
+                }
                 /* Mixed shapes (see ret_mixed): every result leaves through
                    ret_obj so a `return;` arm and this one can coexist.
                    The type test comes first: a value this ABI cannot box has to
@@ -14714,6 +14822,7 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleObjDefineNull),
     WHALE_HOST_SYM(JS_WhaleObjDefineAtom),
     WHALE_HOST_SYM(JS_WhaleBinopVal),
+    WHALE_HOST_SYM(JS_WhaleBinopValNum),
     WHALE_HOST_SYM(JS_WhaleConcatAtomInt),
     WHALE_HOST_SYM(JS_WhaleCpoolSlot),
     WHALE_HOST_SYM(JS_WhaleCpoolClosure),

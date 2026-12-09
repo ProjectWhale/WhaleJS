@@ -20745,6 +20745,70 @@ int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *ou
     return 1;
 }
 
+/* A binary operation with one side already parked and the other a double.
+
+   `s += a[i]` and `n = n + obj.field` are the shapes: one operand came out of
+   a call or a field read so it lives in a slot, the other is a plain number the
+   generator holds as a double. JS_WhaleBinopVal would need a second slot just
+   to box that number, and by the time a function reaches its tenth parked value
+   there is no slot left - which is exactly where arr_methods, array,
+   immutable_update and objfields were bailing.
+
+   `num` is the double side; `a_slot` is the parked side (which one it is comes
+   from `num_is_a`). The result is written back into `out_slot`, which the
+   caller may pass as a_slot: the operand is js_dup'd before the write. */
+int JS_WhaleBinopValNum(JSContext *ctx, int op, int a_slot, double num,
+                        int num_is_a, int out_slot)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue v[4];
+    int rc;
+
+    v[2] = js_dup(slots[a_slot]);
+    v[3] = JS_NewFloat64(ctx, num);
+    if (num_is_a) {
+        JSValue t = v[2];
+
+        v[2] = v[3];
+        v[3] = t;
+    }
+    switch (op) {
+    case OP_add:
+        rc = js_add_slow(ctx, v + 4);
+        break;
+    case OP_sub: case OP_mul: case OP_div: case OP_mod: case OP_pow:
+        rc = js_binary_arith_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    case OP_and: case OP_or: case OP_xor: case OP_shl: case OP_sar:
+    case OP_shr:
+        rc = js_binary_logic_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    case OP_lt: case OP_lte: case OP_gt: case OP_gte:
+        rc = js_relational_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    case OP_neq:
+        rc = js_eq_slow(ctx, v + 4, 1);
+        break;
+    case OP_eq:
+        rc = js_eq_slow(ctx, v + 4, 0);
+        break;
+    case OP_strict_neq:
+        rc = js_strict_eq_slow(ctx, v + 4, 1);
+        break;
+    case OP_strict_eq:
+        rc = js_strict_eq_slow(ctx, v + 4, 0);
+        break;
+    default:
+        JS_FreeValue(ctx, v[2]);
+        JS_FreeValue(ctx, v[3]);
+        return 0;
+    }
+    if (rc)
+        return 0;                       /* exception; the caller deopts */
+    JS_WhaleObjSlot(ctx, out_slot, v[2]);   /* takes ownership */
+    return 1;
+}
+
 /* Truthiness of whatever is parked in slot k, as a double 0/1.
 
    `if_false8` tests a JSValue, and a value that came out of a helper - the
