@@ -943,20 +943,34 @@ static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
     int k = pos + sz;
     int n = 0;
 
-    /* The window has to be wide enough to see past a real argument list, or a
-       variable read as a call target gets mistaken for a number. 12 was not:
-       `createElement(i % 5, { id: i, cls: "c" + (i % 3) })` needs more, and when
-       this returned 0 the slot was typed WHALE_T_NUM - the value is a function, and
-       the call then gave up for wanting a slot. Erring the other way is harmless:
-       a number parked in a slot still works, it just costs a round trip. */
+    /* The window is scanned with the operand stack tracked, not blind. A value
+       read as a call target stays on the stack until the call opcode pops it as
+       the callee, so growing the stack never disproves anything - a real
+       argument list of any length still resolves. What does disprove it is any
+       opcode that consumes the value as an ordinary operand first: `r % 97`
+       needs one such opcode, and reading r as a call target typed the mod's
+       operand SELF, which refused the whole function. Twelve instructions was
+       not enough for `createElement(i % 5, { id: i, cls: "c" + (i % 3) })` and
+       still is not, because that shape is a live callee under three arguments;
+       the window only bounds the cost now. Erring towards 1 remains safe: a
+       number parked in a slot still works, it just costs a round trip. */
+    int above = 0;   /* values still stacked on top of ours */
+
     while (k < len && n < 48) {
         int o = (int)pc[k];
         int s = whale_op_size_of(o);
+        int np, npu;
 
-        if (whale_is_call_op(o))
-            return 1;
         if (s <= 0)
             return 0;
+        if (whale_is_call_op(o))
+            return 1;
+        JS_WhaleOpArity(o, &np, &npu);
+        if (np < 0 || npu < 0)
+            return 0;
+        if (npu < np && np > above)
+            return 0;   /* consumed here as an operand - never a callee */
+        above += npu - np;
         k += s;
         n++;
     }
@@ -13693,13 +13707,38 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            `!x`, while `not` is the bitwise `~x`. Treating `not` as `!x` made
            every `~x` in a JIT'd function return 0 or 1. */
         case OP_lnot:
-            if (!whale_type_is_num(cur[var_count + sp - 1]))
-                { WHALE_STEP_INSTEAD_OF_BAILING(); }
             {
-                int fm = fold_mark();
-                int inv = whale_vexpr[sp - 1].inv;
                 int topt = cur[var_count + sp - 1];
+                int fm, inv;
 
+                /* A parked operand: the result of a call, a field read as a
+                   value, a string. `!shallowEq(a, b)` is exactly that shape, and
+                   refusing it took the whole function down. JS_ToBool is the
+                   engine's own answer, and the only non-boolean reply is -1,
+                   which is its bad-slot answer - treated as an engine failure,
+                   as the branch arm does. */
+                if (!whale_type_is_num(topt)) {
+                    int nm, bfm, cslot;
+
+                    if (!WHALE_IS_SLOT(topt))
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    cslot = WHALE_SLOT(topt);
+                    nm = whale_vserial++;
+                    bfm = fold_mark();
+                    wt_arr("v", nm); wt('='); wt('('); wk(JS_WK_DOUBLE); wt(')');
+                    wt_id("JS_WhaleObjToBool"); wt('('); wt_id("ctx"); wt(',');
+                    wt_int(cslot); wt(')'); wt(';');
+                    wk(JS_WK_IF); wt('('); wt_arr("v", nm); wt_op(JS_OP_LT); wt_int(0);
+                    wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(bfm);
+                    whale_vname[sp - 1] = nm;
+                    whale_vmat[sp - 1] = 1;
+                    whale_vexpr[sp - 1].inv = 0;
+                    topt = WHALE_T_I32;
+                }
+                fm = fold_mark();
+                inv = whale_vexpr[sp - 1].inv;
                 /* No branch fusion for `!x`: the int32 single-comparison form
                    already removed the NaN arm at the lnot itself, so a fused
                    branch would emit exactly what the unfused path does. */
@@ -13717,8 +13756,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     wt('?'); wt_int(1); wt(':'); wt_int(0);
                 }
                 fold_set(sp - 1, fm, inv);
+                cur[var_count + sp - 1] = WHALE_T_BOOL;
             }
-            cur[var_count + sp - 1] = WHALE_T_BOOL;
             break;
         case OP_not:
             if (!whale_type_is_num(cur[var_count + sp - 1]))

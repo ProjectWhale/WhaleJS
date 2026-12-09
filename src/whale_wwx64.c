@@ -853,6 +853,31 @@ static int ww_mov64_rsp(WWC *c, int gpr, int32_t disp, int store)
     return ww_d32(c, disp);
 }
 
+/* mov r32, [rsp+d] / mov [rsp+d], r32 (store = 1). The int-resident locals
+   are 4 bytes wide in a frame of 8-byte slots, so the 64-bit form above would
+   write over the neighbouring slot. */
+static int ww_mov32_rsp(WWC *c, int gpr, int32_t disp, int store)
+{
+    int op = store ? 0x89 : 0x8B;
+
+    if (!ww_b(c, (uint8_t)ww_rex(0, store ? gpr >= 8 : gpr >= 8, 0, 0)))
+        return 0;
+    if (!ww_b(c, (uint8_t)op))
+        return 0;
+    if (disp >= -128 && disp <= 127) {
+        if (!ww_b(c, (uint8_t)(0x40 | ((gpr & 7) << 3) | 0x04)))
+            return 0;
+        if (!ww_b(c, 0x24))
+            return 0;
+        return ww_b(c, (uint8_t)disp);
+    }
+    if (!ww_b(c, (uint8_t)(0x80 | ((gpr & 7) << 3) | 0x04)))
+        return 0;
+    if (!ww_b(c, 0x24))
+        return 0;
+    return ww_d32(c, disp);
+}
+
 /* movsd xmm, [rsp+d] / mov [rsp+d], xmm (store = 1) */
 static int ww_movsd_rsp(WWC *c, int xmm, int32_t disp, int store)
 {
@@ -2145,6 +2170,9 @@ typedef struct {
                                     or -1 (also covers memory-resident) */
     int *node_group;             /* per node id: group index */
     int *store_group;            /* per statement: the group a STORE feeds */
+    uint8_t *loc_is_int;         /* per pseudo-local: every definition is an
+                                    exact int32, so the home slot holds an
+                                    int32 and reads need no conversion */
     int xmm_used_mask;           /* callee-saved pool regs to save */
     int spilled_groups;
 } WWAn;
@@ -2175,8 +2203,9 @@ static int wwan_init(WWAn *a, WWT *w)
     a->node_reg = (int *)malloc((size_t)(w->nn + 1) * sizeof(int));
     a->node_group = (int *)malloc((size_t)(w->nn + 1) * sizeof(int));
     a->store_group = (int *)malloc((size_t)a->nstmt * sizeof(int));
+    a->loc_is_int = (uint8_t *)calloc((size_t)a->nlocal, 1);
     if (!a->loc || !a->site_local || !a->node_reg || !a->node_group
-        || !a->store_group)
+        || !a->store_group || !a->loc_is_int)
         return 0;
     memset(a->node_reg, -1, (size_t)(w->nn + 1) * sizeof(int));
     {
@@ -2260,6 +2289,80 @@ static void wwx64_collect(WWAn *a)
     for (i = 0; i < w->ns; i++)
         if (w->stmts[i].op == WS_STORE)
             ww_loc_add_def(a, w->stmts[i].k, i);
+
+    /* A local whose every definition is an exact int32 keeps its value in the
+       int domain: the home slot holds an int32 and a read is one `mov`. The
+       alternative - what this used to do - is to widen each definition to a
+       double and narrow it again at every use, which for a loop counter that
+       also feeds bitwise ops costs two conversions and a canary check per use.
+
+       "Every" is the whole condition: one definition that is not int-flagged
+       (a sum of doubles, a value from a call) and the slot must hold a double
+       for all of them, since the reads cannot tell which definition they saw. */
+    {
+        int k;
+
+        for (k = 0; k < a->nlocal; k++)
+            a->loc_is_int[k] = 0;
+        /* Off by default. Measured on `bitops`: keeping a loop-carried int in
+           its frame slot cost 77ms against leaving it a double in a pool
+           register (203 vs 126). The conversions are register-only; the slot
+           is a load per use. The machinery stays so a shape that does win can
+           turn it on, but nothing turns it on today. */
+        if (0) {
+            for (i = 0; i < w->ns; i++) {
+                WStmt *s = &w->stmts[i];
+
+                if (s->op != WS_STORE || s->k < 0 || s->k >= a->nlocal)
+                    continue;
+                if (!w->nodes[s->a].is_int)
+                    a->loc_is_int[s->k] = 2;    /* disqualified */
+                else if (a->loc_is_int[s->k] == 0)
+                    a->loc_is_int[s->k] = 1;
+            }
+            for (k = 0; k < a->nlocal; k++)
+                if (a->loc_is_int[k] == 2)
+                    a->loc_is_int[k] = 0;
+        }
+    }
+
+    /* The walk ran before the flag existed, so a bitwise use of such a local
+       carries a WN_TOI32 wrapper it no longer needs - that wrapper is what
+       emits the cvttsd2si/cvtsi2sd pair. Drop it where the consumer is a
+       bitwise op, the only place it was added for. */
+    for (i = 0; i < w->nn; i++) {
+        WNode *n = &w->nodes[i];
+
+        if (n->op == WN_LOC && n->aux >= 0 && n->aux < a->nlocal
+            && a->loc_is_int[n->aux])
+            n->is_int = 1;
+    }
+    for (i = 0; i < w->nn; i++) {
+        WNode *n = &w->nodes[i];
+        int side;
+
+        if (n->op != WN_BIN || !(n->wb >= WB_AND && n->wb <= WB_SAR))
+            continue;
+        for (side = 0; side < 2; side++) {
+            int child = side ? n->b : n->a;
+            WNode *src;
+
+            if (child < 0)
+                continue;
+            src = &w->nodes[child];
+            if (src->op != WN_TOI32 || src->a < 0)
+                continue;
+            if (w->nodes[src->a].op != WN_LOC)
+                continue;
+            if (w->nodes[src->a].aux < 0 || w->nodes[src->a].aux >= a->nlocal
+                || !a->loc_is_int[w->nodes[src->a].aux])
+                continue;
+            if (side)
+                n->b = src->a;
+            else
+                n->a = src->a;
+        }
+    }
 }
 
 static int wwx64_node_local(WWAn *a, WNode *n)
@@ -2652,6 +2755,13 @@ static int wwx64_allocate(WWAn *a)
                     nactive--;
                     j--;
                 }
+            }
+            /* An int-resident local cannot live in the pool: those registers
+               hold doubles, and the whole point of the flag is that the value
+               never becomes a double. Leave it in its frame slot. */
+            if (a->loc_is_int[groups[i].local]) {
+                groups[i].reg = -1;
+                continue;
             }
             for (j = 0; j < nactive; j++) {
                 int bit = groups[active[j]].reg - WW_POOL_FIRST;
@@ -3540,6 +3650,15 @@ static int em_dbl(WWEmit *e, int node)
         if (reg >= 0) {
             if (!ww_movsd_rr(c, r, reg))
                 return -1;
+        } else if (e->an->loc_is_int[n->aux]) {
+            /* the home slot holds an int32: widen it, no canary needed - the
+               value never left the int domain */
+            int g = em_gpr_alloc(e);
+
+            if (g < 0 || !ww_mov32_rsp(c, g, e->fr->off_locals + n->aux * 8, 0)
+                || !ww_cvtsi2sd_rr(c, r, g))
+                return -1;
+            em_gpr_free(e, g);
         } else if (!ww_movsd_rsp(c, r, e->fr->off_locals + n->aux * 8, 0)) {
             return -1;
         }
@@ -3665,6 +3784,17 @@ static int em_int(WWEmit *e, int node)
             return -1;
         return g;
     }
+    case WN_LOC:
+        /* an int-resident local: one 32-bit load, no conversion and no canary
+           - the value was never a double, so it cannot be out of range */
+        if (e->an->loc_is_int[n->aux]) {
+            int g = em_gpr_alloc(e);
+
+            if (g < 0 || !ww_mov32_rsp(c, g, e->fr->off_locals + n->aux * 8, 0))
+                return -1;
+            return g;
+        }
+        break;
     case WN_BIN:
         if (WB_IS_CMP(n->wb))
             return em_cmp_gpr(e, node);
@@ -3701,6 +3831,20 @@ static int em_int(WWEmit *e, int node)
         default:     op = 0;    sh_op = 7; break;   /* arithmetic: >> */
         }
         if (sh_op) {
+            /* The shift count lives in cl, so the count operand has to end up
+               there - and if the VALUE is already in rcx (an int-resident
+               local loaded into the first free GPR is exactly that), moving
+               the count into cl overwrites it. The value moves out first. */
+            if (ra_i == X_RCX) {
+                int g = em_gpr_alloc(e);
+
+                if (g < 0 || !ww_mov_rr32(c, g, ra_i)) {
+                    em_gpr_free(e, ra_i);
+                    return -1;
+                }
+                em_gpr_free(e, ra_i);
+                ra_i = g;
+            }
             if (rb_i != X_RCX) {
                 if (!ww_mov_rr32(c, X_RCX, rb_i)) {
                     em_gpr_free(e, ra_i);
@@ -3886,6 +4030,22 @@ static int ww_emit_stmts(WWEmit *e)
 
                 if (!ww_load_const_d(c, reg, cv))
                     return 0;
+                break;
+            }
+            /* An int-resident local: the value is already an int32, so the
+               store is one 32-bit write. Going through em_dbl would widen it
+               to a double and every later read would narrow it back - the
+               round trip this flag exists to remove. */
+            if (e->an->loc_is_int[s->k]) {
+                int g = em_int(e, s->a);
+
+                if (g < 0)
+                    return 0;
+                if (!ww_mov32_rsp(c, g, e->fr->off_locals + s->k * 8, 1)) {
+                    em_gpr_free(e, g);
+                    return 0;
+                }
+                em_gpr_free(e, g);
                 break;
             }
             /* `k = k op ...` chains: the local's register is the
@@ -4251,11 +4411,27 @@ static int ww_emit_prologue(WWEmit *e)
 
         if (r < 0 || !ww_load_const_d(c, r, 0.0 / 0.0))
             return 0;
-        for (i = 0; i < w->var_count; i++)
+        for (i = 0; i < w->var_count; i++) {
+            /* An int-resident local starts at 0, not at the NaN bit pattern:
+               it is read as an int32, and only the low half of the NaN is 0. */
+            if (e->an->loc_is_int[i]) {
+                int g = em_gpr_alloc(e);
+
+                if (g < 0 || !ww_mov_r32_imm(c, g, 0)
+                    || !ww_mov32_rsp(c, g, fr->off_locals + i * 8, 1)) {
+                    if (g >= 0)
+                        em_gpr_free(e, g);
+                    em_xmm_free(e, r);
+                    return 0;
+                }
+                em_gpr_free(e, g);
+                continue;
+            }
             if (!ww_movsd_rsp(c, r, fr->off_locals + i * 8, 1)) {
                 em_xmm_free(e, r);
                 return 0;
             }
+        }
         em_xmm_free(e, r);
     }
     if (wwx64_dbg_env("WHALE_WWX64_DBG"))
@@ -4421,6 +4597,7 @@ static void wwx64_free_cache(WWT *w, WWAn *a, WWC *c)
         free(a->node_reg);
         free(a->node_group);
         free(a->store_group);
+        free(a->loc_is_int);
         free(a->reach);
         free(a->kill);
         free(a->gen);
