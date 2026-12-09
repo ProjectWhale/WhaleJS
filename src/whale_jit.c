@@ -7012,6 +7012,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        reset here, which is what makes one compile independent of the last. */
     whale_objs = 0;
     whale_fields = 0;
+    int whale_objs_prev = 0;   /* WHALE_SLOT_DBG: slot cursor before the last op */
     int whale_has_call = 0; /* a call clobbers registers, so no pinning then */
     int whale_has_array = 0; /* typed-array element access: keep its cache group */
     int whale_shape_stable = 0; /* object shapes cannot change after this point */
@@ -9481,6 +9482,53 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 whale_out_line = __LINE__;
                 goto out;
             }
+        }
+
+        /* Reclaim object slots no live value names.
+
+           whale_objs was a monotonic cursor: every object literal, parked call
+           result, closure cell and `this` took a slot and nothing but a `drop`
+           ever gave one back, and then only if it happened to be the highest.
+           A top-level script - `console.log(...)` a few times, a function
+           literal, a string constant per call site - therefore exhausted the
+           15 encodable slots before its body ended and the whole <eval> fell
+           back to the interpreter, which is exactly the shape every perftest
+           driver has.
+
+           The correct question is not "how many were ever handed out" but "how
+           many can a live value still name". A slot is live if some local or
+           stack entry still carries it; the locals are always live (their type
+           is the slot for the rest of the function), so only the stack can
+           release one, and only at the top of the range: lowering the cursor to
+           the highest still-referenced slot + 1 keeps every earlier allocation
+           valid and needs no free list, no bitmap and no snapshot handling.
+
+           `whale_objs` can therefore fall as well as rise, so anything that
+           compared it against a saved value has to look at whale_gen_objs
+           (the high-water mark published at the end) instead. */
+        {
+            int hi = 0, q;
+
+            for (q = 0; q < var_count; q++)
+                if (WHALE_IS_OBJLIKE(cur[q]) && WHALE_SLOT(cur[q]) + 1 > hi)
+                    hi = WHALE_SLOT(cur[q]) + 1;
+            for (q = 0; q < sp; q++)
+                if (WHALE_IS_OBJLIKE(cur[var_count + q]) &&
+                    WHALE_SLOT(cur[var_count + q]) + 1 > hi)
+                    hi = WHALE_SLOT(cur[var_count + q]) + 1;
+            for (q = 0; q < WHALE_VR_MAX; q++)
+                if (whale_vr_slot[q] >= 0 && whale_vr_slot[q] + 1 > hi)
+                    hi = whale_vr_slot[q] + 1;
+            for (q = 0; q < arg_count; q++)
+                if (arg_obj_slot[q] >= 0 && arg_obj_slot[q] + 1 > hi)
+                    hi = arg_obj_slot[q] + 1;
+            for (q = 0; q < whale_str_n; q++)
+                if (whale_str_vslot[q] >= 0 && whale_str_vslot[q] + 1 > hi)
+                    hi = whale_str_vslot[q] + 1;
+            if (whale_str_obj_slot >= 0 && whale_str_obj_slot + 1 > hi)
+                hi = whale_str_obj_slot + 1;
+            if (whale_objs > hi)
+                whale_objs = hi;
         }
 
         switch (op) {
@@ -14553,6 +14601,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             { whale_out_line = __LINE__; goto out; } /* anything else: keep interpreting */
         }
         whale_next_op:
+        if (whale_dbg_env("WHALE_SLOT_DBG") && whale_objs != whale_objs_prev) {
+            fprintf(stderr, "  [alloc] pos=%d op=%d (%s) objs %d -> %d\n",
+                    pos, (int)pc[pos], whale_op_name((int)pc[pos]),
+                    whale_objs_prev, whale_objs);
+            whale_objs_prev = whale_objs;
+        }
         pos += sz;
 
         /* the back edge of the innermost open loop closes its buffer. `pos`
@@ -14792,9 +14846,28 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
   out:
     if (!ret && whale_dbg_env("WHALE_JIT_DUMP")) {
         int bad = (pos < len) ? pc[pos] : -1;
+        int k;
 
-        fprintf(stderr, "whale jit: gen gave up at pos=%d op=%d (%s) bail=%d\n",
-                pos, bad, whale_op_name(bad), whale_out_line);
+        fprintf(stderr, "whale jit: gen gave up at pos=%d op=%d (%s) bail=%d objs=%d\n",
+                pos, bad, whale_op_name(bad), whale_out_line, whale_objs);
+        if (whale_dbg_env("WHALE_SLOT_DBG")) {
+            for (k = 0; k < var_count; k++)
+                fprintf(stderr, "  [slotdbg] local %d type=%d slot=%d\n",
+                        k, cur ? cur[k] : -1, loc_slot ? loc_slot[k] : -1);
+            for (k = 0; k < sp; k++)
+                fprintf(stderr, "  [slotdbg] stack %d type=%d\n",
+                        k, cur ? cur[var_count + k] : -1);
+            for (k = 0; k < WHALE_VR_MAX; k++)
+                if (whale_vr_slot[k] >= 0)
+                    fprintf(stderr, "  [slotdbg] varref %d slot=%d val=%d rw=%d\n",
+                            k, whale_vr_slot[k], var_ref_val[k], var_ref_rw[k]);
+            for (k = 0; k < whale_str_n; k++)
+                if (whale_str_vslot[k] >= 0)
+                    fprintf(stderr, "  [slotdbg] strcol %d slot=%d\n",
+                            k, whale_str_vslot[k]);
+            if (whale_str_obj_slot >= 0)
+                fprintf(stderr, "  [slotdbg] strobj slot=%d\n", whale_str_obj_slot);
+        }
     }
     if (targets)
         free(targets);
