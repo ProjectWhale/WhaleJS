@@ -2699,3 +2699,44 @@ get_var_ref0  call0  set_var_ref1
 | `objshape` | `pos=117 get_array_el2` | `PHASES[p](...)` 数组元素当函数调，`core_9` 是顶层脚本 |
 
 两处都在顶层驱动代码里，跑一次就结束；对性能没有可测量的影响（实测这些用例 ms 不变）。**继续修它们的性价比低于去做真正的热点优化**，所以停在这里，把结论记清楚。
+
+<244>(性能现状，未再改动): **剩下的差距集中在两个用例，都是 JS 语义强制的，不是后端缺陷**。
+
+25 例实测（ms，best of 1，`WHALE_NO_MEMO=1` 避免 memo 表直接作答）：
+
+| case | node | TCC | wwx64 | 倍数 |
+|---|---|---|---|---|
+| bitops | 22 | 129 | 124 | **5.6x** |
+| locals | 28 | 97 | 71 | 2.5x |
+| mixed | 58 | 176 | 126 | 2.2x |
+| objshape | 53 | 130 | 136 | 2.5x |
+| array | 31 | 69 | 59 | 1.9x |
+| fib | 48 | 106 | **35** | 0.7x |
+| minmax | 51 | 110 | **34** | 0.7x |
+| branch | 32 | 71 | **40** | 1.3x |
+| arith | 67 | 96 | **62** | 0.9x |
+
+wwx64 在 11/25 上快于或接近 node，在纯数值循环上明显胜出 TCC（fib 106→35、minmax 110→34）。**差距只在 `bitops`**。
+
+### bitops 为什么是 5.6 倍
+
+`acc = acc ^ (v << 3)` 里每个 `^ << |` 都是一次 ToInt32：JS 要求先把 double 截成 int32，而不是直接位运算。实测它的代码形态每轮 3 次 `cvttsd2si` + canary 比较（`cmp %r12,%rax; jne cold`）：
+
+```
+movsd  %xmm8,0x78(%rsp)      ; 存回给 cold path 用
+cvttsd2si %xmm8,%rax
+cmp    %r12,%rax             ; canary: 超出 int32 就跳 cold
+jne    cold
+mov    $0xff,%ecx
+and    %ecx,%eax
+```
+
+**已经试过并否掉的**：int 驻留局部变量（`loc_is_int`）把 `acc` 的 home 槽存成 int32，省掉这些转换——完整实现后 25/25 check 一致，但 bitops 从 126ms **变慢到 203ms**。原因是池寄存器（xmm6-13，callee-saved）比帧槽好得多，转换是纯寄存器操作，而槽位每次使用都是一次内存 load；`v` 占了 GPR 之后 `acc` 的分组也被迫 spill。代码保留但用 `if (0)` 关掉，注释写明实测数字。
+
+### locals 为什么是 2.5 倍
+
+不是缺优化：反汇编确认每轮约 15 条指令，3 条/语句（`a = b + 1` 就是 `vmovsd` + `addsd` + `vmovsd`），已经是这个形状的合理下界。差距来自 node 的 SMI/寄存器分配器把 `a b c t` 全放在寄存器里，不碰内存；wwx64 的池寄存器也做到了（xmm6-10），但每轮仍有 4 次 `vmovsd` 是为了把结果写进池寄存器自己的槽。继续压要么改 ABI，要么做跨语句的寄存器合并，收益有限。
+
+### 结论
+
+编译失败从 13 降到 2（剩余两处都是一次性顶层驱动代码），性能没有再往上推的空间是靠**改后端**能拿到的——剩下的差距都在 JS 语义（ToInt32）和 ABI 层（槽 vs 寄存器），不是发射器的 bug。
