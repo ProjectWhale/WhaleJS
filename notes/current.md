@@ -8703,3 +8703,117 @@ body 起点处的局部声明是 `126 x 0x02` 那种误读——真实是 `local
 - 真正让它暴露的是**逐 case 对照 check 值**，而不是看总耗时或功能测试。
 
 **所以：`WHALE_WWX64=1` 的 perftest 必须逐 case 比 check，不能只看它跑完了。**
+
+## <240> 详细记录：`whale_var_ref_feeds_call` 的栈跟踪修法
+
+### 旧判据为什么错
+
+```c
+while (k < len && n < 48) {
+    if (whale_is_call_op(pc[k])) return 1;   // 盲扫，不看栈
+    ...
+}
+```
+
+它从 `pos+sz` 起扫 48 条指令，只要看见 `OP_call*` 就认定"这个闭包槽是调用目标"。`props_diff` 的 `r % 97` 里 `r` 是纯数值操作数，但 3 条指令之后的 `makeProps(...)` 被它算成了 `r` 的调用，于是 `r` 被标成 `WHALE_T_SELF`，`mod` 的类型检查失败，整函数回退。
+
+### 新判据
+
+```c
+int above = 0;
+while (k < len && n < 48) {
+    int o = pc[k], s = whale_op_size_of(o), np, npu;
+    if (s <= 0) return 0;
+    if (whale_is_call_op(o)) return 1;
+    JS_WhaleOpArity(o, &np, &npu);
+    if (np < 0 || npu < 0) return 0;
+    if (npu < np && np > above) return 0;   // 被当普通操作数吃掉了
+    above += npu - np;
+    k += s; n++;
+}
+```
+
+两个方向都要对：
+
+- **栈深度增长不构成反证**：真 callee 会一直留在栈上，等 `call` 把它弹掉。所以 `createElement(i % 5, {...})` 这种"callee 在三个参数下面"的形状仍然能正确识别 —— 这正是旧注释里"窗口 12 太窄"记录的那个反例。
+- **被消费就立刻否定**：`mod`/`add` 这类算符把栈顶两个值弹成一个，`np > above` 说明它吃到了我们关心的那个槽位。
+
+`n < 48` 现在只用来限制扫描成本，不再是正确性边界。
+
+### 三处调用点
+
+- `7609`：`whale_jit_gen` 的预扫描，决定 `var_ref_used[]` / `var_ref_val[]`
+- `7631`：同一段的另一读法
+- `12265`：`OP_get_var_ref*` 的发射路径
+
+三处共用同一判据，所以一次改完三处都受益。
+
+### 验收
+
+```
+props_diff: [bail-step] pos=61 op=246 (call2) sp=3   ← 从 mod 推进到 call2
+25 例 check 全部与 node/TCC 一致
+```
+
+## <240> 详细记录：wwx64 移位寄存器冲突
+
+`em_int` 的 `WN_BIN` 移位分支：
+
+```c
+if (rb_i != X_RCX) {
+    ww_mov_rr32(c, X_RCX, rb_i);   // 把移位量搬进 cl
+    em_gpr_free(e, rb_i);
+}
+ww_shift_cl(c, sh_op, ra_i);       // shl %cl, ra_i
+```
+
+问题：`ra_i` 可能**已经是** `rcx`。`v << 3` 里 `v` 是一个 `WN_LOC`，`em_int` 从内存加载到第一个空闲 GPR —— 正好是 `ecx`。随后 `mov $3,%ecx` 覆盖了它，`shl %cl,%ecx` 变成 `3 << 3`。
+
+修法：移位前先检查 `ra_i == X_RCX`，是的话把值搬到新分配的 GPR。
+
+```c
+if (ra_i == X_RCX) {
+    int g = em_gpr_alloc(e);
+    ww_mov_rr32(c, g, ra_i);
+    em_gpr_free(e, ra_i);
+    ra_i = g;
+}
+```
+
+**为什么之前没暴露**：这个 bug 只在"值落进 ecx"时触发，而 `bitops` 在 wwx64 下一直因为 `loc_is_int` 未启用而走另一条路径。启用 `loc_is_int` 后才稳定复现：`bits(10)` 返回 65489 而正确答案是 7。
+
+## <240> int 驻留局部：完整实现，然后被数据否掉
+
+### 实现
+
+1. `WWAn` 加 `uint8_t *loc_is_int`，`wwx64_collect` 里判定：**所有** `WS_STORE` 的定义节点都是 `is_int` 才标记（一个 double 定义就淘汰，因为读的时候分不清看到的是哪个定义）。
+2. `wwx64_allocate` 里 int 驻留的分组不参与池寄存器分配（池里存的是 double）。
+3. `em_dbl` 的 `WN_LOC`：int 驻留时 `mov32 + cvtsi2sd`，无 canary。
+4. `em_int` 的 `WN_LOC`：int 驻留时一次 `mov32` 直接返回 GPR。
+5. `WS_STORE`：int 驻留时 `em_int + mov32` 写入。
+6. prologue：int 驻留槽位初始化为 0（不是 NaN 的位模式）。
+7. walk 之后的后处理：把这类局部的 `WN_LOC` 标 `is_int`，并去掉位运算操作数上的 `WN_TOI32` 包装。
+
+### 结果
+
+25/25 check 一致，但：
+
+```
+bitops  TCC 132ms   wwx64 203ms   (基线 126ms)
+locals  TCC  95ms   wwx64  79ms
+mixed   TCC 173ms   wwx64 125ms
+```
+
+**bitops 慢了 77ms。**
+
+### 为什么
+
+池寄存器（xmm6-13，callee-saved）比帧槽位好得多。转换 `cvtsi2sd`/`cvttsd2si` 是纯寄存器的，而槽位每次使用都是一次内存 load。`v` 占了 GPR 之后 `acc` 的分组也被迫 spill。
+
+### 处理
+
+判定和发射器支持全部保留，但用 `if (0)` 关掉，注释写明实测数字。这是"看起来必然更快"却实测更慢的典型。
+
+### 教训
+
+C 模型（`temp/bmodel.c`，39ms）反而误导了我：它把 `v` 声明成 `int` 局部，gcc 会把它放在寄存器里，而 wwx64 的帧槽位不在寄存器里。**模型必须和目标后端的存储模型一致**，否则测的是另一个问题。
