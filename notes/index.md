@@ -2889,3 +2889,73 @@ prologue 的池大小加一个 `WHALE_ATOM_MAX` 的余量。内联工厂的列�
 ### 性能说明
 
 `realistic` 从 39ms 变成 44-53ms。**这不是回退**：39ms 那次顶层根本没编译（在跑解释器），现在是真的 JIT。慢一点是因为 JIT 版本每次迭代调一次 `JS_WhaleArrSetVal`（普通槽的数组存储必须让引擎解析数组），而解释器那条路不装箱。测量对象变了，不是代码变慢了。
+
+<251>(SOLVED): **迭代器 arm 的 `sp` 基址错了——传的是操作数基址，不是栈顶**。
+
+### 症状
+
+`for (var k in o)` / `for (var v of a)` 在 JIT 里跑出错误答案，`WHALE_VALUE_OBJ=1` 下直接**卡死**（不是 SEGV，是死循环）。默认路下这两个 arm 从未被走到——value-position 规则在发射前就把它们拒了，所以 bug 一直被这条规则掩盖。
+
+### 根因
+
+`JS_WhaleStepRun` 的契约是"操作数在 `stack[0..n_pop-1]`，结果写 `stack[0..n_push-1]`"，所以 `stack` 是**基址**。但引擎的 helper 取的是解释器语义的 `sp`——**指向最后一个操作数之后**：
+
+- `js_for_in_start(ctx, sp)` 读 `sp[-1]`
+- `js_for_of_start(ctx, sp, false)` 读 `sp[-1]`，写 `sp[0]`
+- `js_for_of_next(ctx, sp, offset)` 读 `sp[offset]`
+
+传基址进去，`sp[-1]` 就是 `var_buf[var_count-1]`——**帧里最后一个局部变量**。迭代器对象被当成那个局部变量解释，`for-in` 于是永远不结束。
+
+### 修法
+
+`stack + n_pop`，不是 `stack`。同时：
+
+- `for_of_start` 的 `catch_offset` 落点是 `stack[2]`（三个结果里第三个），原来写的 `stack[1]` 会覆盖 `next` 方法。
+- `for_of_next` 的 `offset = -3 - pc[0]`，只有 `pc[0] == 0`（非嵌套解构）才落在本路径的基址之上，其余直接拒绝。
+- `OP_iterator_get_value_done` **从覆盖集移除**：它在 `done` 时写 `sp[-4]`，那是 for-await 的布局（`iter_obj,next,catch_offset,result`），本路径提供不了——写下去就是落在局部变量槽里。它只由 for-await 循环发射，拒绝它对同步代码零成本。
+
+### 验证
+
+`/tmp/c.js`（函数内建对象 + for-in）与 `/tmp/d.js`（函数内建数组 + for-of）：
+
+| 版本 | VALUE_OBJ 下 for-in | for-of |
+|---|---|---|
+| 修复前 | **卡死**（超时） | 未跑到 |
+| 修复后 | `4` ✓ | `100` ✓ |
+
+默认路与 `WHALE_VALUE_OBJ=1` 两路 26 例 check 与 node 全部一致，`api test: ok`，7 个 JIT FAILED 与基线相同。
+
+<252>(SOLVED): **step 路径的所有权契约：消费即置 undefined**。
+
+### 症状
+
+`WHALE_VALUE_OBJ=1` 下 SEGV。trace 显示同一格 `dst=...560` 被 `JS_FreeValue` 两次，`src_tag=-1`（悬垂对象 tag）。
+
+### 根因
+
+引擎的 arm 会**消费**它拿到的操作数：`put_field` 把 value 交给属性槽并 free 掉 receiver，`put_array_el` 把 key+value 交给 `JS_SetPropertyValue` 并 free 掉 object，`put_var_ref*` 用 `set_value` 接管所有权……但生成器只清 `n_push` 个格子。`n_push == 0` 的指令（`put_field` / `put_array_el` / `put_var_ref*` / `iterator_close`）**根本没有清理扫尾**，格子里留着已释放的 JSValue，下一条 `JS_WhaleStepPushSlot` 的 `JS_FreeValue` 二次释放。
+
+### 修法
+
+契约改成「每个 arm 在消费的那一刻把格子写成 `JS_UNDEFINED`」，用 `whale_step_took(stack, i)` 表达。这样成功路径的清理和失败路径的 `JS_WhaleStepClear(n_pop)` 都是幂等的——arm 可以中途 `return 0`，两边都不会重复释放。
+
+**不能**在包装器里一次性清 `[n_push, n_pop)`：早期校验失败时操作数还没被消费，那样会漏释放。
+
+### 验证
+
+26 例 `WHALE_VALUE_OBJ=1` 全部与 node 一致，无 SEGV。`/tmp/c.js`、`/tmp/d.js` 两路都对。
+
+<253>(PARTIAL): **value-position 规则保持默认关闭**。
+
+修掉 <251>/<252> 后重新评估「放开 `WHALE_VALUE_OBJ` 能否默认」：
+
+| 指标 | 默认 | VALUE_OBJ=1 |
+|---|---|---|
+| 26 例编译失败 | 0（closure 1） | 0（closure 1） |
+| check 与 node 一致 | 26/26 | 26/26 |
+| SEGV/卡死 | 无 | 无 |
+| `objshape` | 169ms | **228ms** |
+| `fib` | 133ms | 147ms |
+| `string` | 23ms | 15ms |
+
+规则本身不再是正确性障碍（它掩盖的两个 bug 都已修），但放开后 `objshape` 慢 35%、`fib` 慢 10%，收益只有 `string` 一项。**保持默认关闭**，`WHALE_VALUE_OBJ=1` 作为实验开关。真正的解法是让值位置能携带停靠对象而不走 step 路径，那是类型推断的活。

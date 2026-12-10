@@ -8871,3 +8871,113 @@ if (whale_objs > hi)
 ### 验收
 
 10 个顶层驱动全部转为编译通过。`arr_methods` / `array` / `immutable_update` / `objfields` / `object` / `sieve` / `string` / `fib` / `props_diff` / `list_reconcile` 的 `gen gave up` 全部消失。
+
+---
+
+# <251> 迭代器 arm 的 `sp` 基址
+
+## 症状：卡死而不是崩溃
+
+`for (var k in o)` 在 `WHALE_VALUE_OBJ=1` 下**卡死**（跑 60s 不返回）。这是最容易被误读成"性能问题"的形态——实际是死循环。
+
+## 根因：基址 vs 栈顶
+
+`JS_WhaleStepRun(ctx, pc_off, n_pop, n_push)` 的契约是：
+
+```
+操作数在 stack[0..n_pop-1]，结果写 stack[0..n_push-1]
+```
+
+所以 `stack` 是**基址**。但引擎 helper 全是解释器签名：
+
+```c
+static __exception int js_for_in_start(JSContext *ctx, JSValue *sp)
+{
+    sp[-1] = build_for_in_iterator(ctx, sp[-1]);   /* 读 sp[-1] */
+}
+```
+
+`sp` 指向**最后一个操作数之后**。传基址进去，`sp[-1]` = `var_buf[var_count-1]` = 帧里最后一个局部变量。
+
+`whale_step_stack()` 返回的是 `sf->var_buf + b->var_count`，所以 `stack[-1]` 正好是最后一个局部变量。迭代器对象被当成它解释，`build_for_in_iterator` 在一个数字/undefined 上建枚举器，`for_in_next` 于是永远拿不到 done。
+
+## 为什么一直没被发现
+
+value-position 规则（`whale_jit.c:6677`）在发射阶段就把这几个 opcode 拒了：
+
+```c
+if (i > 0 && !whale_type_is_num(t) && !whale_dbg_env("WHALE_VALUE_OBJ"))
+    goto whale_step_refuse;
+```
+
+`for_in_start` 的 pop=1 是 receiver（`i == 0`，不拒），但 `for_in_next` 的 pop=1 也是 `i == 0`……真正拦住的是 `whale_step_out_kind()` 把这些 opcode 归为 class 2（任意 JSValue），输出要 `JS_WhaleStepOutSlot` 进对象槽，而 `whale_objs` 在顶层脚本里常常已经耗尽。
+
+换句话说：**这条路径在生产配置下从未执行过**，只有 `WHALE_VALUE_OBJ=1` 才走到，而那个开关此前因为 SEGV 被当成"坏掉的东西"。
+
+## 三个连带问题
+
+1. `for_of_start` 的 `catch_offset` 写到 `stack[1]`，覆盖了 `next` 方法。解释器写的是 `*sp++`（在 next 之后），对应 `stack[2]`。
+2. `for_of_next` 的 `offset = -3 - pc[0]`：`pc[0] != 0` 是嵌套解构，迭代器在 `stack[0]` 之下，本路径够不着。直接拒绝。
+3. `OP_iterator_get_value_done` 在 `done` 时写 `sp[-4]`：
+
+```c
+if (done) {
+    JS_FreeValue(ctx, sp[-4]);   /* for-await: iter_obj 在 sp[-4] */
+    sp[-4] = JS_UNDEFINED;
+}
+```
+
+这是 for-await 的固定布局，本路径提供不了。从 `WHALE_STEP_COVERED` 移除。它只由 `for-await-of` 发射（`quickjs.c:34538`），拒绝它对同步代码零成本。
+
+## 验证方法
+
+关键是要让代码**真的走到**那个 arm。`countIn(obj)` 这种「对象作参数」的形态不行——JIT 入口的 `whale_jit_unbox_num(args[0])` 直接 deopt。必须在函数内部建对象：
+
+```js
+function countIn() {
+  var o = { a: 1, b: 2, c: 3, d: 4 };
+  var n = 0;
+  for (var k in o) { n = n + 1; }
+  return n;
+}
+```
+
+这样 `0 deopt (flag=1)`，确实在跑 JIT。修复前 `WHALE_VALUE_OBJ=1` 卡死，修复后返回 `4`。
+
+---
+
+# <252> 所有权契约
+
+## 契约表述
+
+> 每个 arm 在**消费**操作数的那一刻，把那个格子写成 `JS_UNDEFINED`。
+
+消费 = 引擎的 arm 已经 free 了它，或已经把它交给别人（属性槽、`set_value`、`JS_SetPropertyValue`）。
+
+## 为什么必须在消费点，不能在包装器里统一清
+
+生成器对 `n_push == 0` 的指令**不做任何清理**（`whale_jit.c:6792` 的 `if (n_push > 0)`）。所以：
+
+- 只在包装器里清 `[n_push, n_pop)`：arm 早期 `return 0` 时（例如 `sf->var_refs[idx]` 为 NULL），操作数**还没被消费**，这样会漏释放 → 内存泄漏。
+- 只在 arm 里清：成功路径的格子留着已释放值 → 下一条 `JS_WhaleStepPushSlot` 二次释放 → SEGV。
+
+两者都要，而「消费即置 undefined」让两边都幂等。
+
+## 逐 arm 的正确性
+
+| arm | 谁消费了什么 |
+|---|---|
+| `put_field` | `JS_SetPropertyInternal2` 接管 `stack[1]`（value），自身 free `stack[0]`（receiver） |
+| `get_array_el` | `JS_GetPropertyValue` 接管 `stack[1]`（key，慢路径 `JS_FreeValue`，快路径因为是 int 跳过 free——但 int 不计数，等价）；`stack[0]` 由我们 free 并替换成结果 |
+| `put_array_el` | `JS_SetPropertyValue` 接管 `stack[2]`（value）和 `stack[1]`（key）；`stack[0]` 由我们 free |
+| `put_var_ref*` | `set_value` 接管 `stack[0]` |
+| `set_var_ref*` | `set_value(cell, js_dup(stack[0]))`——格子仍持有原引用，**不能**置 undefined |
+| `iterator_close` | 三个格子全部 free |
+| `get_field` / `get_length` | `stack[0]` free 后替换成结果；失败路径也要先 free 再置 undefined |
+| `get_field2` | `stack[0]` 是 receiver，**仍被格子拥有**（结果写在 `stack[1]`）；失败时才 free+置 undefined |
+
+`get_field2` 是最容易搞反的一个：它 pop=1 push=2，receiver 留在原地由格子继续拥有，所以**不能**在成功路径上 `whale_step_took(stack, 0)`。
+
+## 一个反例，避免以后重犯
+
+`whale_step_took` 的名字有意用「took」而不是「free」——它表达的是**所有权转移**，不是释放。arm 里该调 `JS_FreeValue` 的地方仍然要调，两者不是替代关系。
