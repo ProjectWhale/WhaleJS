@@ -5897,6 +5897,10 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                     }
                     if (whale_gen_objs > 0)
                         objs1 = 1;
+                    /* The self reading was tried first and failed; this one
+                       worked, so that was the guess being wrong, not a
+                       fallback. Withdraw its report. */
+                    JS_WhaleJitFailUndo();
                 }
                 JS_WhaleJitSpeculative(0);
             }
