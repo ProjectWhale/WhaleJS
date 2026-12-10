@@ -202,6 +202,10 @@ void JS_WhaleJitRelease(void *handle);
    those attempts: `fib` reported "3 compilation(s) failed" while its JIT
    entry was installed and running. */
 void JS_WhaleJitSpeculative(int on);
+/* Withdraw the most recent recorded failure: the function compiled on a later
+   attempt, so that one was the wrong reading of a closure-slot call and not a
+   fallback to the interpreter. */
+void JS_WhaleJitFailUndo(void);
 
 /* The numeric-leaf entry of the function compiled by the most recent
    JS_WhaleJitCompileFunction call, or NULL.
@@ -500,6 +504,10 @@ int JS_WhaleArrSetVal(JSContext *ctx, int slot, double idx, int val_slot);
    a function that takes an array stay in the JIT - the generated code assumes
    the parameter is one (a wrong guess only bails) and this checks it. */
 int JS_WhaleArrBind(JSContext *ctx, int slot, JSValue *args, int idx);
+/* `arr[idx]` with the container left on the stack (`get_array_el2`). The element
+   is parked in `out_slot` as an opaque value - it may be an object, a string or
+   a hole, none of which fit a double. 0 to deopt. */
+int JS_WhaleArrGetVal(JSContext *ctx, int slot, double idx, int out_slot);
 
 /* Numeric property access with a shape cache held in the caller: *shape_cache
    and *ptr_cache are two opaque words the generated code declares. Sets *deopt

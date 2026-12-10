@@ -10510,6 +10510,44 @@ int JS_WhaleArrSetVal(JSContext *ctx, int slot, double idx, int val_slot)
         return 0;
     return 1;
 }
+
+/* arr[idx] with the CONTAINER left on the stack - `get_array_el2`.
+
+   The two-operand form (`arr[idx]` consumed) and this one differ only in what
+   the generator does with the operand stack, but the engine side is not free
+   to share: the element can be an object, a string or a hole, and none of
+   those fit a double. So the value is parked in a fresh slot and the caller
+   keeps treating the container as opaque.
+
+   Returns 1 on success, 0 when the value cannot be represented (the caller
+   then deopts). `*out_slot` receives the slot the element was parked in. */
+int JS_WhaleArrGetVal(JSContext *ctx, int slot, double idx, int out_slot)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue a, v;
+    JSObject *p;
+    uint32_t i;
+
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS ||
+        out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    a = slots[slot];
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT)
+        return 0;
+    if (!(idx >= 0 && idx <= 4294967294.0))
+        return 0;
+    i = (uint32_t)idx;
+    p = JS_VALUE_GET_OBJ(a);
+    if (p->fast_array && p->class_id == JS_CLASS_ARRAY && i < p->u.array.count)
+        v = js_dup(p->u.array.u.values[i]);
+    else {
+        v = JS_GetPropertyInt64(ctx, a, (int64_t)i);
+        if (JS_IsException(v))
+            return 0;
+    }
+    JS_WhaleObjSlot(ctx, out_slot, v);
+    return 1;
+}
 /* The numeric value of property `atom` on the object in `slot`, remembering
    both the shape and the resolved value pointer in the caller's cache. The
    shape only changes when a property is added or removed, so a loop over fixed

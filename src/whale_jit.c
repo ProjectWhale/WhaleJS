@@ -927,8 +927,19 @@ static int whale_feeds_array_use(const uint8_t *pc, int len, int pos, int sz)
             return 1;
         if (o == OP_put_array_el && n == 2)
             return 1;
-        if (o != OP_dup && o != OP_push_atom_value && !whale_is_push_op(o))
+        /* `arr[i](...)` - the element is the callee and the container sits one
+           below it on the stack, so this is an array use of the container just
+           as much as a plain read. Missing it typed `PHASES[p]` as a number. */
+        if (o == OP_get_array_el2 && n == 1)
+            return 1;
+        /* A closure read is a push just like a local read: the container in
+           `PHASES[p]` is read with get_var_ref and nothing else sits between it
+           and the index push. */
+        if (o != OP_dup && o != OP_push_atom_value &&
+            o != OP_get_var_ref && !(o >= OP_get_var_ref0 && o < OP_get_var_ref0 + 4) &&
+            !whale_is_push_op(o))
             return 0;
+        s = whale_op_size_of(o);
         s = whale_op_size_of(o);
         if (s <= 0)
             return 0;
@@ -7696,13 +7707,24 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         } else if (op >= OP_get_var_ref0 && op < OP_get_var_ref0 + 4) {
             /* Only a slot used as a call target has to be this very function;
                in the other reading the same slot is read as a value, which the
-               prologue parks once. */
-            if (whale_var_ref_feeds_call(pc, len, pos, sz)) {
-                if (whale_assume_self) {
-                    var_ref_used[op - OP_get_var_ref0] = 1;
-                    whale_gen_self_ref = 1;
-                } else {
-                    var_ref_val[op - OP_get_var_ref0] = 1;
+               prologue parks once. A slot read as an array or a method receiver
+               is such a value too - the numeric domain cannot hold it - so it
+               needs the parked slot as much as a call target does. */
+            {
+                int a0 = op - OP_get_var_ref0;
+
+                if (whale_var_ref_feeds_call(pc, len, pos, sz)) {
+                    if (whale_assume_self) {
+                        var_ref_used[a0] = 1;
+                        whale_gen_self_ref = 1;
+                    } else {
+                        var_ref_val[a0] = 1;
+                    }
+                } else if (whale_feeds_array_use(pc, len, pos, sz) ||
+                           whale_feeds_method_call(pc, len, pos + sz) ||
+                           whale_next_is_field_read(pc, len, pos, sz) ||
+                           whale_feeds_field_store(pc, len, pos, sz)) {
+                    var_ref_val[a0] = 1;
                 }
             }
             /* Every value read or write gets the slot a pval: get_var_ref and
@@ -7719,16 +7741,24 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                compile time - the arm is what made an existing hole reachable. */
             int a = (int)whale_get_u16(pc + pos + 1);
 
-            if (a >= 0 && a < WHALE_VR_MAX && whale_var_ref_feeds_call(pc, len, pos, sz)) {
-                if (whale_assume_self) {
-                    var_ref_used[a] = 1;
-                    whale_gen_self_ref = 1;
-                } else {
+            if (a >= 0 && a < WHALE_VR_MAX) {
+                if (whale_var_ref_feeds_call(pc, len, pos, sz)) {
+                    if (whale_assume_self) {
+                        var_ref_used[a] = 1;
+                        whale_gen_self_ref = 1;
+                    } else {
+                        var_ref_val[a] = 1;
+                    }
+                } else if (whale_feeds_array_use(pc, len, pos, sz) ||
+                           whale_feeds_method_call(pc, len, pos + sz) ||
+                           whale_next_is_field_read(pc, len, pos, sz) ||
+                           whale_feeds_field_store(pc, len, pos, sz)) {
+                    /* Same as the short form above: a slot read as a container
+                       is a value, not a number. */
                     var_ref_val[a] = 1;
                 }
-            }
-            if (a >= 0 && a < WHALE_VR_MAX)
                 var_ref_rw[a] = 1;
+            }
         } else if (op == OP_put_var_ref || (op >= OP_put_var_ref0 && op <= OP_put_var_ref3) ||
                    op == OP_put_var_ref_check || op == OP_put_var_ref_check_init) {
             int w = (op == OP_put_var_ref || op == OP_put_var_ref_check ||
@@ -8415,6 +8445,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArrSetVal"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("val_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArrGetVal"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_DOUBLE); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
     /* Host calls. Declared like everything else: without a prototype TinyCC
        applies the C89 implicit declaration and a double argument goes to the
        wrong register - the call still links and silently computes nonsense. */
@@ -10148,6 +10181,41 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 cur[var_count + sp - 2] = WHALE_T_NUM;
                 sp--;
+            }
+            break;
+
+        /* `arr[i]` with the container left on the stack: `get_array_el2` pushes the
+           value UNDER nothing - it keeps the container and replaces the index
+           with the element, so the next opcode can be `call_method` on it. That
+           is the `PHASES[p](x)` / `methods[name](...)` dispatch shape.
+
+           The element is opaque - an object, a string, a function - so it cannot
+           become a double here; it is parked in a slot and the container stays
+           whatever it was. `whale_objs` is what has to be available, and the
+           reclaim pass above makes that the common case rather than the wall it
+           used to be. */
+        case OP_get_array_el2:
+            {
+                int ca = cur[var_count + sp - 2];
+                int cb = cur[var_count + sp - 1];
+                int os;
+
+                if (!WHALE_IS_SLOT(ca) || !whale_type_is_num(cb))
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                if (whale_objs >= WHALE_CALL_BASE)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                os = whale_objs++;
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrGetVal"); wt('(');
+                    wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ca)); wt(',');
+                    fold_inline(sp - 1); wt(','); wt_int(os); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                cur[var_count + sp - 1] = WHALE_VAL_T(os);
             }
             break;
 
@@ -12483,8 +12551,34 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (idx < 0 || idx >= WHALE_VR_MAX)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 /* A slot used as a call target is checked once at the entry to
-                   be this very function (self-recursion). Any other use is an
-                   enclosing closure's variable, read here as a number. */
+                   be this very function (self-recursion). A slot used as an
+                   array, an object or a method receiver is a value the numeric
+                   domain cannot hold, so it takes the parked route below. Any
+                   other use is an enclosing closure's variable, read here as a
+                   number. */
+                if (whale_dbg_env("WHALE_VR_DBG"))
+                    fprintf(stderr, "[vr] pos=%d idx=%d arr=%d meth=%d fld=%d store=%d feeds=%d\n",
+                            pos, idx, whale_feeds_array_use(pc, len, pos, sz),
+                            whale_feeds_method_call(pc, len, pos + sz),
+                            whale_next_is_field_read(pc, len, pos, sz),
+                            whale_feeds_field_store(pc, len, pos, sz),
+                            whale_var_ref_feeds_call(pc, len, pos, sz));
+                if (whale_feeds_array_use(pc, len, pos, sz) ||
+                    whale_feeds_method_call(pc, len, pos + sz) ||
+                    whale_next_is_field_read(pc, len, pos, sz) ||
+                    whale_feeds_field_store(pc, len, pos, sz)) {
+                    int slot = whale_vr_slot[idx];
+
+                    /* The prologue fetched this cell because the scan pass
+                       marked it, so the slot exists; a negative one means the
+                       two passes disagreed and refusing is the safe answer. */
+                    if (slot < 0)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    whale_gen_pure = 0;
+                    cur[var_count + sp] = WHALE_VAL_T(slot);
+                    sp++;
+                    break;
+                }
                 if (!whale_var_ref_feeds_call(pc, len, pos, sz)) {
                     int nm = whale_vserial++;
                     int fm = 0;
@@ -12787,6 +12881,26 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 whale_gen_pure = 0;   /* writes captured state */
                 fm = fold_mark();
+                /* A function literal (`push_const; fclosure`) is a real
+                   JSFunction held by constant-pool index, not a slot. It has to
+                   become a slot before it can be stored in a closure cell - and
+                   `var c = function...` then `c(...)` is exactly the shape that
+                   makes this path reachable. JS_WhaleCpoolSlot is the same
+                   helper the call fallback uses to turn this type into a slot. */
+                if (tv == WHALE_T_FN) {
+                    int fs;
+
+                    if (whale_objs >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    fs = whale_objs++;
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleCpoolSlot"); wt('(');
+                    wt_id("ctx"); wt(','); wt_int(whale_slot_fn[sp - 1]); wt(',');
+                    wt_int(fs); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    tv = WHALE_VAL_T(fs);
+                    cur[var_count + sp - 1] = tv;
+                }
                 if (whale_type_is_num(tv)) {
                     /* The number case stays a tag-checked store with no helper,
                        exactly like put_var_ref above: the old value is known to
@@ -15052,7 +15166,8 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleArrPtr),
     WHALE_HOST_SYM(JS_WhaleArrNew),
     WHALE_HOST_SYM(JS_WhaleArrSetNum),
-WHALE_HOST_SYM(JS_WhaleArrSetVal),
+    WHALE_HOST_SYM(JS_WhaleArrSetVal),
+    WHALE_HOST_SYM(JS_WhaleArrGetVal),
     WHALE_HOST_SYM(JS_WhaleObjFieldNum),
     WHALE_HOST_SYM(JS_WhaleObjFieldVal),
     WHALE_HOST_SYM(JS_WhaleStructNew),
@@ -15291,7 +15406,31 @@ static void whale_jit_fail_note(const char *name)
         atexit(whale_jit_fail_report);
     }
     if (getenv("WHALE_JIT_VERBOSE"))
+    if (getenv("WHALE_JIT_VERBOSE"))
         fprintf(stderr, "whale jit: FAILED to compile %s\n", name);
+}
+
+/* Withdraw the most recent failure.
+
+   The first reading of a closure-slot call is a guess: self-recursion is tried
+   first, and when it does not compile the same function is compiled again with
+   the other reading. A caller of a captured helper has no useful self reading,
+   so the first attempt failing is the expected outcome of the guess, not a
+   fallback - by the time the summary is printed the function has a JIT entry
+   and is running native. Without this the report claimed a fallback for
+   exactly the functions that compiled.
+
+   Keyed by position rather than by name: the name here is the compile unit
+   (`whale_jit_core_N`), which the caller that knows the later attempt succeeded
+   does not have. No other compile can run in between - this is one thread
+   driving one attempt at a time. */
+void JS_WhaleJitFailUndo(void)
+{
+    if (whale_jit_fail_count <= 0)
+        return;
+    whale_jit_fail_count--;
+    if (whale_jit_fail_count < 3)
+        whale_jit_fail_first[whale_jit_fail_count][0] = '\0';
 }
 
 static int whale_tcc_compile(JSContext *ctx, const char *src, void **entry_out, void **handle_out)
