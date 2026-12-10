@@ -8817,3 +8817,57 @@ mixed   TCC 173ms   wwx64 125ms
 ### 教训
 
 C 模型（`temp/bmodel.c`，39ms）反而误导了我：它把 `v` 声明成 `int` 局部，gcc 会把它放在寄存器里，而 wwx64 的帧槽位不在寄存器里。**模型必须和目标后端的存储模型一致**，否则测的是另一个问题。
+
+## <245> 详细：对象槽回收的判据
+
+### 为什么单调游标会耗尽
+
+`whale_objs` 是"下一个空闲槽号"。每个需要命名一个非数值的地方都 `whale_objs++`：对象字面量、停靠的调用结果、闭包单元格、`this`、字符串常量列。回收只有一处：`OP_drop` 时如果 `WHALE_SLOT(被丢弃的值) + 1 == whale_objs`，就 `whale_objs--`。
+
+顶层脚本的典型形状：
+
+```js
+console.log("a");          // 字符串常量 → 1 槽
+console.log("b");          // 又一个
+var c = makeCounter();     // 闭包单元格 → 1 槽
+c(1000);                   // 停靠结果 → 1 槽
+```
+
+15 个槽在函数体走完之前就没了，`gen gave up` 之后整个 `<eval>` 回退。perftest 的 25 个驱动里 10 个是这种形状——**它们测的不是引擎的数值性能，而是解释器性能**。
+
+### 判据
+
+不是"一共发出去多少"，而是"还有多少活着的值能命名到"：
+
+- **局部变量永远活着**：它的类型字节就是那个槽号，一直到函数结束。
+- **操作数栈只能在栈顶释放**：`drop` 掉栈顶的值，它占的槽才能还回去。栈中间的值被丢弃时不能回收（下面的值还在引用更高的槽号）。
+- **闭包单元格 / 参数槽 / 字符串列永远活着**：生成的代码直接读它们，背后没有栈条目。
+
+所以每个 opcode 之后：
+
+```c
+int hi = 0, q;
+for (q = 0; q < var_count; q++)
+    if (WHALE_IS_OBJLIKE(cur[q]) && WHALE_SLOT(cur[q]) + 1 > hi)
+        hi = WHALE_SLOT(cur[q]) + 1;
+for (q = 0; q < sp; q++)
+    if (WHALE_IS_OBJLIKE(cur[var_count + q]) && WHALE_SLOT(cur[var_count + q]) + 1 > hi)
+        hi = WHALE_SLOT(cur[var_count + q]) + 1;
+if (whale_str_obj_slot >= 0 && whale_str_obj_slot + 1 > hi)
+    hi = whale_str_obj_slot + 1;
+for (q = 0; q < whale_str_n; q++)
+    if (whale_str_vslot[q] >= 0 && whale_str_vslot[q] + 1 > hi)
+        hi = whale_str_vslot[q] + 1;
+if (whale_objs > hi)
+    whale_objs = hi;
+```
+
+不需要空闲链表、位图、或者给快照加字段——因为回收只发生在"最高的仍被引用的槽"之上，所有更低的分配保持有效。
+
+### 副作用：`whale_objs` 会下降
+
+任何"和保存值比较"的代码都不能再用游标。`whale_gen_objs`（末尾发布的高水位）是唯一正确的答案。`whale_jit_gen` 里原有的 `whale_gen_objs = whale_objs;` 保留，但语义从"一共发了多少"变成"峰值是多少"。
+
+### 验收
+
+10 个顶层驱动全部转为编译通过。`arr_methods` / `array` / `immutable_update` / `objfields` / `object` / `sieve` / `string` / `fib` / `props_diff` / `list_reconcile` 的 `gen gave up` 全部消失。
