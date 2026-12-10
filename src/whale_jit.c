@@ -906,40 +906,96 @@ static int whale_feeds_method_call(const uint8_t *pc, int len, int pos_after)
     return 0;
 }
 
-/* Is this argument used as an *array* - `.length`, indexed in or out?
+/* Is this value used as an *array* - `.length`, indexed in or out?
+
    `a.length` is adjacent; `a[i]` is get_arg0 a, get_loc0 i, get_array_el, so
    the container sits under the one pushed index; `out[i] = a` is put_array_el
    under two. The walker counts pure pushes and answers only when an array use
-   appears with this argument as its container. Being wrong is safe: the
-   argument then travels as a plain number and any object use deopts. */
+   appears with this value as its container. Being wrong is safe: the argument
+   then travels as a plain number and any object use deopts.
+
+   The window has to track the operand stack rather than accept only a run of
+   pushes. `pts[k] = makePoint(...)` evaluates the container, then the index,
+   and then goes through the assignment-target dance the parser emits for any
+   computed store:
+
+       get_var_ref(pts)  get_var_ref(k)  swap  dup  is_undefined_or_null
+       if_true8  swap  to_propkey  swap  swap  ...value...  put_array_el
+
+   The shuffles keep the stack the same height, so a depth counter walks
+   straight through them; the old "every opcode must be a push" test refused
+   at the first `swap` and typed the array as a number. That is what made
+   `realistic`'s top-level loop bail at put_array_el. */
+static int whale_call_argc_at(const uint8_t *pc, int len, int k, int *is_ctor);
+
 static int whale_feeds_array_use(const uint8_t *pc, int len, int pos, int sz)
 {
     int k = pos + sz;
     int n = 0;
+    int above = 0;      /* stack entries pushed on top of our value */
 
-    while (k < len && n < 5) {
+    /* 20, not 5: `pts[k] = makePoint(k, k + 1)` puts ten opcodes between the
+       container read and put_array_el (the assignment-target dance plus the
+       call), and the window has to reach the store or the container stays
+       typed as a number. */
+    while (k < len && n < 20) {
         int o = (int)pc[k];
-        int s;
+        int s, np, npu;
 
-        if (o == OP_get_length && n == 0)
+        /* Our value is the container when the array opcode consumes it with
+           exactly the index (or the index and the value) above it. */
+        if (o == OP_get_length && above == 0)
             return 1;
-        if (o == OP_get_array_el && n == 1)
+        if (o == OP_get_array_el && above == 1)
             return 1;
-        if (o == OP_put_array_el && n == 2)
+        if (o == OP_get_array_el2 && above == 1)
             return 1;
-        /* `arr[i](...)` - the element is the callee and the container sits one
-           below it on the stack, so this is an array use of the container just
-           as much as a plain read. Missing it typed `PHASES[p]` as a number. */
-        if (o == OP_get_array_el2 && n == 1)
+        if (o == OP_put_array_el && above == 2)
             return 1;
-        /* A closure read is a push just like a local read: the container in
-           `PHASES[p]` is read with get_var_ref and nothing else sits between it
-           and the index push. */
-        if (o != OP_dup && o != OP_push_atom_value &&
-            o != OP_get_var_ref && !(o >= OP_get_var_ref0 && o < OP_get_var_ref0 + 4) &&
-            !whale_is_push_op(o))
+        /* A call: our value is the callee only when it sits exactly argc slots
+           down. `pts[k] = makePoint(...)` has the container far below the
+           callee, so the call is nested inside the assignment and the walk
+           continues with its net effect - the same rule
+           whale_var_ref_feeds_call uses. */
+        if (whale_is_call_op(o)) {
+            int is_ctor = 0;
+            int argc = whale_call_argc_at(pc, len, k, &is_ctor);
+            int below;
+
+            if (argc < 0)
+                return 0;
+            below = argc + (is_ctor ? 1 : 0);
+            if (above == below)
+                return 0;       /* our value is the callee: called, not indexed */
+            if (below > above + 1)
+                return 0;       /* it reaches below us without consuming us */
+            /* the call pops its callee and argc arguments, pushes one result */
+            above -= below;
+            if (above < 0)
+                above = 0;
+            s = whale_op_size_of(o);
+            if (s <= 0)
+                return 0;
+            k += s;
+            n++;
+            continue;
+        }
+        JS_WhaleOpArity(o, &np, &npu);
+        if (np < 0 || npu < 0)
             return 0;
-        s = whale_op_size_of(o);
+        /* An opcode that reaches BELOW our value consumes it as an ordinary
+           operand (arithmetic, a comparison) - never a container.
+
+           `np > above` is too strict: `swap` pops two and pushes two, and with
+           nothing above our value that reads as "pops below us" when all it
+           does is reorder the top two. The question is how far below the top
+           the opcode reaches, so the test is against `above + 1` - our own
+           entry is allowed to be popped and pushed back. */
+        if (np > above + 1)
+            return 0;
+        above += npu - np;
+        if (above < 0)
+            above = 0;
         s = whale_op_size_of(o);
         if (s <= 0)
             return 0;
@@ -11869,6 +11925,48 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrSetNum"); wt('(');
                         wt_id("ctx"); wt(','); wt_int(os); wt(','); wt_arr("v", tk); wt(',');
                         fold_inline(sp - 1); wt(')'); wt(')');
+                        wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(fm);
+                    }
+                    sp -= 3;
+                    break;
+                }
+                /* A value that is not a number - an object literal, a call
+                   result, a string - stored into an array held in a plain slot.
+                   The typed-array path below cannot carry it (its element is a
+                   byte), so it goes through the same helper the recognised-array
+                   arm uses: one call, the value read out of its own slot.
+
+                   This is the shape a real script has: `pts[k] = makePoint(x, y)`
+                   where `pts` came from a closure slot rather than a literal,
+                   so it is not typed as an array. Without this the whole
+                   function fell back - `realistic`'s top-level loop is exactly
+                   that.
+
+                   A frame-column struct cannot travel this way: its columns are
+                   C variables of the layout that produced it, and this path has
+                   no layout of its own - the `C<k>` names would be undeclared.
+                   Hand the instruction to the engine instead, which builds a
+                   real object from the same columns. */
+                if (WHALE_IS_SLOT(ta) && whale_type_is_num(tb) &&
+                    !whale_type_is_num(tc) && !WHALE_IS_STRUCT(tc)) {
+                    int os, tk;
+
+                    if (!WHALE_IS_SLOT(tc))
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    os = WHALE_SLOT(ta);
+                    tk = whale_vserial++;
+                    {
+                        int fm = fold_mark();
+
+                        /* The container is a plain slot, so its element cache
+                           (ai/op/on) does not apply: the helper resolves the
+                           array itself. */
+                        wt_arr("v", tk); wt('='); fold_inline(sp - 2); wt(';');
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrSetVal");
+                        wt('('); wt_id("ctx"); wt(','); wt_int(os); wt(',');
+                        wt_arr("v", tk); wt(','); wt_int(WHALE_SLOT(tc)); wt(')'); wt(')');
                         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);

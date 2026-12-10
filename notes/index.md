@@ -2822,3 +2822,40 @@ case 结构：`var total`/`var ops`（模块状态）→ `makeAccumulator(scale)
 | realistic | 3 | 42 | 39 |
 
 三路 `check=140070` 一致。**这个 case 立刻暴露了一个 perftest 从没暴露过的缺口**：顶层 `for (k...) pts[k] = makePoint(k, k+1)` 在 `pos=76 put_array_el objs=6` 回退——把对象存进**普通槽**（非数组类型）的数组元素时，生成器要求索引和值都是数字，没有 `<245>` 那条"停靠值走 ObjSlotCopy"的分支。留给下一轮。
+
+<249>(SOLVED): **`realistic` 找出的缺口：普通槽容器的数组元素存储**。
+
+### 缺口
+
+`pts[k] = makePoint(x, y)` 里 `pts` 来自闭包槽（`var pts = []` 在顶层），不是 `[]` 字面量，所以生成器不把它当数组类型。`put_array_el` 的普通槽分支要求索引和值**都是数字**，值不是就 `goto out`，整个函数回退。
+
+这是真实代码最常见的形状之一：数组装对象。perftest 的 25 个 case 里没有，因为它们都是"一个热循环 + console.log"。
+
+### 修法
+
+普通槽分支加一条：容器是 SLOT、索引是数字、值不是数字时，走 `JS_WhaleArrSetVal`（和已识别数组分支同一个 helper）。helper 自己解析数组，所以不需要 `ai/op/on` 那套元素缓存。
+
+**STRUCT 值必须拒绝**，交给 step 路径：frame-column 结构体的列是 C 变量（`C<k>`），属于产生它的那个布局；这条路径没有自己的布局，硬写会生成未声明的标识符。我第一版就是这么写的，`temp/r_only.js` 立刻报 `'C1' undeclared`。
+
+### 顺带修的两处
+
+**1. `whale_feeds_array_use` 的窗口只接受纯 push 序列**。`pts[k] = ...` 的容器求值后面是赋值目标的那套舞蹈：
+
+```
+get_var_ref(pts)  get_var_ref(k)  swap  dup  is_undefined_or_null
+if_true8  swap  to_propkey  swap  swap  ...value...  put_array_el
+```
+
+旧判据在第一个 `swap` 就返回 0，容器被标成数字。改成按 `JS_WhaleOpArity` 跟踪栈深度，窗口从 5 条扩到 20 条（到 `put_array_el` 有十条指令）。
+
+两个细节：
+- `np > above` 太严：`swap` 是 2 pop / 2 push，栈上只有自己时读作"弹到我们下面"，其实只是重排。判据改成 `np > above + 1`。
+- 嵌套调用要按净效应走：`makePoint(k, k+1)` 在容器上面，callee 不是我们，所以 `above -= argc` 后继续走。
+
+**2. `JS_WhaleTokDump` 的数值分支写了两遍**（粘贴事故），第二个 `if (t == TOK_CINT)` 重测了第一个已处理的值，它的 `else if (TOK_CDOUBLE)` 永远走不到——流里每个 double 都打成 `T%d`。`notes/whale-step-repro.md` 里"dump 不可用"的结论有一半是这个 bug 造成的。
+
+### 验证
+
+26 例编译失败 0，三路（TCC / wwx64 / node）check 全部一致，`whale_test` 的 `api test: ok`。`realistic` 从 42ms（解释器）变成 39ms（JIT）。
+
+顶层 `<eval>` 仍有 1 次 `gave up`：`makePoint` 返回 frame-column 结构体，`put_array_el` 那一步交给 step 路径后失败。**结果正确**（step 路径失败只让函数回退，不影响答案），要真正编译它需要让 `makePoint` 的调用结果直接是停靠对象而不是 STRUCT——那是调用返回值的类型推断问题，留给下一轮。

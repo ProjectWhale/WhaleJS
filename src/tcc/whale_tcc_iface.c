@@ -1135,11 +1135,12 @@ void JS_WhaleTokDump(void)
         int t = whale_tok_buf[k];
         fprintf(stderr, "%d:", k);
         /* get_tok_str() is only valid for identifiers/keywords: for a plain
-           character token it would index past/to the wrong table entry. */
-        if (t == TOK_CINT)
-            fprintf(stderr, "INT %d\n", (int)whale_tok_num[k]);
-        else if (t == TOK_CDOUBLE)
-            fprintf(stderr, "DBL %.17g\n", whale_tok_num[k]);
+           character token it would index past/to the wrong table entry.
+
+           The two numeric cases have to be one chain. They were written twice
+           (a paste), so the second `if (t == TOK_CINT)` re-tested the value the
+           first one had already handled and its `else if (TOK_CDOUBLE)` could
+           never be reached - every double in the stream printed as `T%d`. */
         if (t == TOK_CINT)
             fprintf(stderr, "INT %d\n", (int)whale_tok_num[k]);
         else if (t == TOK_CDOUBLE)
