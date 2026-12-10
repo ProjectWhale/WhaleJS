@@ -2859,3 +2859,33 @@ if_true8  swap  to_propkey  swap  swap  ...value...  put_array_el
 26 例编译失败 0，三路（TCC / wwx64 / node）check 全部一致，`whale_test` 的 `api test: ok`。`realistic` 从 42ms（解释器）变成 39ms（JIT）。
 
 顶层 `<eval>` 仍有 1 次 `gave up`：`makePoint` 返回 frame-column 结构体，`put_array_el` 那一步交给 step 路径后失败。**结果正确**（step 路径失败只让函数回退，不影响答案），要真正编译它需要让 `makePoint` 的调用结果直接是停靠对象而不是 STRUCT——那是调用返回值的类型推断问题，留给下一轮。
+
+<250>(SOLVED): **`realistic` 顶层归零：内联工厂的列变量从未被声明**。
+
+### 症状
+
+`realistic` 的 `<eval>` 在 `pos=76 put_array_el` 回退，`t=138` = `WHALE_STRUCT_T(7)`——一个 frame-column 结构体。上一轮我把它交给 step 路径，但 step 路径的 `WHALE_VALUE_OBJ` 规则同样拒绝它，所以还是回退。
+
+### 根因
+
+`makePoint` 被内联（`[vr-inline] pos=72 argc=2 rtype=138`），走的是 `inline_cols` 路径：调用者没有自己的布局，被调函数的对象字面量成为调用者的 frame columns。列名是 `C0`、`C1`……
+
+但 prologue 预留列池时只算了 `whale_obj_atoms_cnt`（扫描阶段看到的字面量）和 `fill_extra`，**没有算内联工厂的列**。`whale_inline_str_n` 要到发射阶段走到调用点才被填（13254），prologue 早就过去了。于是 `whale_col_declared` 太小，`wt_col(1)` 生成 `C1` 而它从未声明——TinyCC 报 `undeclared identifier`。
+
+这正是我上一轮第一版遇到的 `'C1' undeclared`。当时我误判成"这条路径没有布局"，其实是"布局有，列没声明"。
+
+### 修法
+
+prologue 的池大小加一个 `WHALE_ATOM_MAX` 的余量。内联工厂的列数上限就是这个常量（`whale_inline_str_atoms` 的容量），而池上限是 `WHALE_ATOM_MAX * 2`，加完正好用满。
+
+代价是每个有对象布局的函数多 `WHALE_ATOM_MAX` 个未初始化的 double 帧槽。替代方案是拒绝"调用者也有字面量"时的所有内联工厂——那是把一条常见路径整个关掉。
+
+然后 `put_array_el` 的普通槽分支恢复 STRUCT 物化：`JS_WhaleObjNew` + 每个存在的列一次 `JS_WhaleObjDefineNum`，再 `JS_WhaleArrSetVal`。
+
+### 验证
+
+`realistic` 的 `gave up` 从 1 变 0，顶层完全编译，`check=140070` 与 node 一致。`temp/r_only.js` 的 `C1` 报错消失。26 例编译失败 0，三路 check 一致，`api test: ok`。
+
+### 性能说明
+
+`realistic` 从 39ms 变成 44-53ms。**这不是回退**：39ms 那次顶层根本没编译（在跑解释器），现在是真的 JIT。慢一点是因为 JIT 版本每次迭代调一次 `JS_WhaleArrSetVal`（普通槽的数组存储必须让引擎解析数组），而解释器那条路不装箱。测量对象变了，不是代码变慢了。

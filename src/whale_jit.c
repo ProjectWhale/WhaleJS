@@ -5215,7 +5215,7 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
        then the union of this callee's define_field names. */
     int inline_cols = whale_inline_cols_ok && whale_str_n == 0 &&
                       whale_inline_str_n > 0;
-
+                      whale_inline_str_n > 0;
     if (callee->var_count != 0)
         return -1;                      /* locals would need slot remapping */
     if (callee->arg_count > 4)
@@ -8781,6 +8781,20 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 pool += fill_extra;
             if (pool < 1)
                 pool = 1;
+            /* Room for an inlined factory's columns. A factory body is inlined
+               into a caller that has no layout of its own, and its object
+               literal becomes that caller's frame columns (whale_inline_body's
+               inline_cols). The names are only known once the emit pass reaches
+               the call site - the prologue runs long before that - so the pool
+               has to be sized for the largest body the inliner accepts rather
+               than for the literals the scan pass saw. Without this the columns
+               were never declared and the generated code named `C1` out of
+               nowhere, which TinyCC reports as an undeclared identifier.
+
+               Costs WHALE_ATOM_MAX uninitialised doubles in the frame of any
+               function that lays out an object; the alternative is refusing
+               every inlined factory in a caller that also has a literal. */
+            pool += WHALE_ATOM_MAX;
             if (pool > WHALE_ATOM_MAX * 2)
                 pool = WHALE_ATOM_MAX * 2;
             whale_col_declared = pool;
@@ -11944,16 +11958,48 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    function fell back - `realistic`'s top-level loop is exactly
                    that.
 
-                   A frame-column struct cannot travel this way: its columns are
-                   C variables of the layout that produced it, and this path has
-                   no layout of its own - the `C<k>` names would be undeclared.
-                   Hand the instruction to the engine instead, which builds a
-                   real object from the same columns. */
+                   A frame-column struct is materialised into the shared object
+                   slot first, the same way the recognised-array arm does it: its
+                   columns are C variables of the layout that produced it, and
+                   the helper takes a slot number, not columns. The pool that
+                   names those columns is sized for an inlined factory in the
+                   prologue, so the names are declared. */
                 if (WHALE_IS_SLOT(ta) && whale_type_is_num(tb) &&
-                    !whale_type_is_num(tc) && !WHALE_IS_STRUCT(tc)) {
+                    !whale_type_is_num(tc)) {
                     int os, tk;
+                    int vtc = tc;
 
-                    if (!WHALE_IS_SLOT(tc))
+                    if (WHALE_IS_STRUCT(tc)) {
+                        int mms, mm;
+
+                        if (whale_str_obj_slot < 0) {
+                            if (whale_objs >= WHALE_CALL_BASE)
+                                { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                            whale_str_obj_slot = whale_objs++;
+                        }
+                        mms = whale_str_obj_slot;
+                        {
+                            int mfm = fold_mark();
+
+                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjNew");
+                            wt('('); wt_id("ctx"); wt(','); wt_int(mms); wt(')'); wt(')');
+                            wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                            for (mm = 0; mm < whale_str_n; mm++) {
+                                wk(JS_WK_IF); wt('('); wt_arr("sp", mm); wt(')'); wt('{');
+                                wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+                                wt('('); wt_id("ctx"); wt(','); wt_int(mms); wt(',');
+                                wt_int(whale_str_atoms[mm]); wt(',');
+                                wt_col(whale_str_L[mm]); wt(')'); wt(')');
+                                wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                                wt('}');
+                            }
+                            fold_commit(mfm);
+                        }
+                        vtc = WHALE_OBJ_T(mms);
+                    }
+                    if (!WHALE_IS_SLOT(vtc))
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
                     os = WHALE_SLOT(ta);
                     tk = whale_vserial++;
@@ -11966,7 +12012,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         wt_arr("v", tk); wt('='); fold_inline(sp - 2); wt(';');
                         wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrSetVal");
                         wt('('); wt_id("ctx"); wt(','); wt_int(os); wt(',');
-                        wt_arr("v", tk); wt(','); wt_int(WHALE_SLOT(tc)); wt(')'); wt(')');
+                        wt_arr("v", tk); wt(','); wt_int(WHALE_SLOT(vtc)); wt(')'); wt(')');
                         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);
