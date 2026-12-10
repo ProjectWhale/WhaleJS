@@ -70336,7 +70336,7 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
      (op) == OP_for_in_next ||                          \
      (op) == OP_for_of_start ||                         \
      (op) == OP_for_of_next ||                          \
-     (op) == OP_iterator_get_value_done ||              \
+     (op) == OP_for_of_next ||                          \
      (op) == OP_iterator_close ||                       \
      (op) == OP_put_var_ref ||                          \
      (op) >= OP_put_var_ref0 && (op) <= OP_put_var_ref3 || \
@@ -70505,6 +70505,27 @@ void JS_WhaleStepClear(JSContext *ctx, int n)
     }
 }
 
+/* An operand cell the instruction has just consumed.
+
+   The engine's arms free or take over what they are given - put_field hands the
+   value to the property slot and frees the receiver, put_array_el hands the key
+   and the value to JS_SetPropertyValue and frees the object, and so on - so the
+   cell is left holding a released JSValue or one that a property slot now owns.
+   Writing undefined over it is the only correct thing to do.
+
+   It has to happen at the consumption point, not in one sweep at the end,
+   because the arm can return 0 in the middle: the generator then runs
+   JS_WhaleStepClear(n_pop) over the whole operand range, and an arm that already
+   freed a cell would have it freed a second time. With every consumed cell
+   written to undefined as it is taken, both the success cleanup and the failure
+   cleanup are idempotent, which is what makes this safe to reason about.
+
+   Leaving them alone is what made WHALE_VALUE_OBJ=1 crash: an instruction with
+   n_push == 0 gets no cleanup sweep at all, so the cells kept released values
+   until the next JS_WhaleStepPushSlot freed them again. The trace showed the
+   same cell freed twice with src_tag=-1, a dangling object tag. */
+#define whale_step_took(stack, i)   ((stack)[i] = JS_UNDEFINED)
+
 /* Run the one instruction at pc_off. The n_pop inputs are already in operand
    slots 0..n_pop-1; the n_push results are left in slots 0..n_push-1. Returns 0
    to mean "no result to be trusted" - the engine threw, or this opcode is not
@@ -70629,8 +70650,11 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
 
             sf->cur_pc = pc;
             val = JS_GetPropertyInternal(ctx, stack[0], atom, stack[0], false);
-            if (JS_IsException(val))
+            if (JS_IsException(val)) {
+                JS_FreeValue(ctx, stack[0]);
+                whale_step_took(stack, 0);
                 return 0;
+            }
             JS_FreeValue(ctx, stack[0]);
             stack[0] = val;
         }
@@ -70638,17 +70662,23 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
     case OP_get_field2:
         /* `o.x` where the receiver stays on the stack under the value - the
            shape `o.x += v` and `o.m(...)` compile to. Two results: the receiver
-           (a dup of the input, still owned by the cell) and the value. */
+           (still the cell's own reference) and the value. */
         {
             JSAtom atom = get_u32(pc);
             JSValue val;
 
             sf->cur_pc = pc;
             val = JS_GetPropertyInternal(ctx, stack[0], atom, stack[0], false);
-            if (JS_IsException(val))
+            if (JS_IsException(val)) {
+                /* the receiver has been consumed by the failed access, and the
+                   generator will free the whole operand range */
+                JS_FreeValue(ctx, stack[0]);
+                whale_step_took(stack, 0);
                 return 0;
+            }
             stack[1] = val;
         }
+        break;
         break;
     case OP_get_length:
         {
@@ -70657,11 +70687,15 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             sf->cur_pc = pc;
             val = JS_GetPropertyInternal(ctx, stack[0], JS_ATOM_length, stack[0],
                                          false);
-            if (JS_IsException(val))
+            if (JS_IsException(val)) {
+                JS_FreeValue(ctx, stack[0]);
+                whale_step_took(stack, 0);
                 return 0;
+            }
             JS_FreeValue(ctx, stack[0]);
             stack[0] = val;
         }
+        break;
         break;
     case OP_put_field:
         {
@@ -70669,9 +70703,13 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             int ret;
 
             sf->cur_pc = pc;
+            /* takes over the value at stack[1] (on every path, including the
+               failing one), frees the receiver at stack[0] */
             ret = JS_SetPropertyInternal2(ctx, stack[0], atom, stack[1], stack[0],
                                           JS_PROP_THROW_STRICT);
+            whale_step_took(stack, 1);
             JS_FreeValue(ctx, stack[0]);
+            whale_step_took(stack, 0);
             if (ret < 0)
                 return 0;
         }
@@ -70682,11 +70720,16 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
 
             sf->cur_pc = pc;
             val = JS_GetPropertyValue(ctx, stack[0], stack[1]);
+            /* the key is taken over by the call on every path (the fast path
+               only skips the free because an int key is not refcounted), the
+               receiver is freed and replaced by the result */
+            whale_step_took(stack, 1);
             JS_FreeValue(ctx, stack[0]);
             stack[0] = val;
             if (JS_IsException(val))
                 return 0;
         }
+        break;
         break;
     case OP_put_array_el:
         {
@@ -70701,57 +70744,78 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
                         (void *)whale_frame_obj_slots(ctx),
                         (void *)sf->var_buf, b->var_count);
             sf->cur_pc = pc;
-            /* takes over the value at stack[2], frees the object below it */
+            /* takes over the value at stack[2] and the key at stack[1] on every
+               path, frees the object below them */
             ret = JS_SetPropertyValue(ctx, stack[0], stack[1], stack[2],
                                       JS_PROP_THROW_STRICT);
+            whale_step_took(stack, 2);
+            whale_step_took(stack, 1);
             JS_FreeValue(ctx, stack[0]);
+            whale_step_took(stack, 0);
             if (ret < 0)
                 return 0;
         }
         break;
-    /* The for-in / for-of iterator protocol. These are the largest remaining
-       group in the Vite census (29 of 86 bails) and they are pure engine work:
-       each takes the values already on the operand stack and leaves its results
-       there, which is exactly the layout this step path provides. Nothing about
-       them touches a local or the compiled value domain, so handing the single
-       instruction over keeps the surrounding loop native.
+    /* The for-in / for-of iterator protocol: pure engine work on values that are
+       already on the operand stack, which is exactly the layout this step path
+       provides, so handing the single instruction over keeps the surrounding
+       loop native.
 
-       for_of_next derives its `offset` argument from its own operand byte, the
-       same way the interpreter does. */
+       The engine helpers take `sp` the way the interpreter has it - pointing one
+       past the last operand - so the base handed over is stack + n_pop, not
+       stack. Passing the base itself made js_for_of_start read sp[-1] as its
+       iterator source, i.e. var_buf[var_count - 1], the frame's last local. It
+       only ever worked because the value-position rule refuses these opcodes
+       before they are emitted.
+
+       The in-place model (operands in cells 0..n_pop-1, results in cells
+       0..n_push-1) holds for all of them: each leaves its operands where they
+       are and grows the stack above them, which is the same thing the
+       interpreter's `sp += n` does.
+
+       OP_iterator_get_value_done is deliberately absent: on `done` it frees
+       sp[-4], four cells below its own operand, which is the for-await layout
+       (iter_obj,next,catch_offset,result) and not something this path can
+       provide - the write would land in a local variable slot. It is emitted
+       only by the for-await loop, so refusing it costs sync code nothing. */
     case OP_for_in_start:
         sf->cur_pc = pc;
-        if (js_for_in_start(ctx, stack))
+        if (js_for_in_start(ctx, stack + n_pop))
             return 0;
         break;
     case OP_for_in_next:
         sf->cur_pc = pc;
-        if (js_for_in_next(ctx, stack))
+        if (js_for_in_next(ctx, stack + n_pop))
             return 0;
         break;
     case OP_for_of_start:
         sf->cur_pc = pc;
-        if (js_for_of_start(ctx, stack, false))
+        if (js_for_of_start(ctx, stack + n_pop, false))
             return 0;
-        stack[1] = JS_NewCatchOffset(ctx, 0);
+        /* the third result, in the cell above the next method */
+        stack[2] = JS_NewCatchOffset(ctx, 0);
         break;
     case OP_for_of_next:
         {
+            /* The operand byte says how many extra values sit above
+               catch_offset (nested destructuring). Anything but 0 puts the
+               iterator below this path's operand base, so only the plain shape
+               is handled. */
             int offset = -3 - (int)pc[0];
 
+            if (pc[0] != 0)
+                return 0;
             sf->cur_pc = pc;
-            if (js_for_of_next(ctx, stack, offset))
+            if (js_for_of_next(ctx, stack + n_pop, offset))
                 return 0;
         }
-        break;
-    case OP_iterator_get_value_done:
-        sf->cur_pc = pc;
-        if (js_iterator_get_value_done(ctx, stack))
-            return 0;
         break;
     case OP_iterator_close:
         /* iter_obj next catch_offset -> nothing */
         JS_FreeValue(ctx, stack[2]);
+        whale_step_took(stack, 2);
         JS_FreeValue(ctx, stack[1]);
+        whale_step_took(stack, 1);
         if (!JS_IsUndefined(stack[0])) {
             JSValue ret, ret2;
 
@@ -70759,6 +70823,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             ret = JS_GetProperty(ctx, stack[0], JS_ATOM_return);
             if (JS_IsException(ret)) {
                 JS_FreeValue(ctx, stack[0]);
+                whale_step_took(stack, 0);
                 return 0;
             }
             if (!JS_IsUndefined(ret)) {
@@ -70766,6 +70831,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
                 JS_FreeValue(ctx, ret);
                 if (JS_IsException(ret2)) {
                     JS_FreeValue(ctx, stack[0]);
+                    whale_step_took(stack, 0);
                     return 0;
                 }
                 JS_FreeValue(ctx, ret2);
@@ -70774,6 +70840,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             }
         }
         JS_FreeValue(ctx, stack[0]);
+        whale_step_took(stack, 0);
         break;
     case OP_put_var_ref0:
     case OP_put_var_ref1:
@@ -70808,6 +70875,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             cell = sf->var_refs[idx]->pvalue;
             if (op == OP_put_var_ref || (op >= OP_put_var_ref0 && op <= OP_put_var_ref3)) {
                 set_value(ctx, cell, stack[0]);
+                whale_step_took(stack, 0);
             } else {
                 set_value(ctx, cell, js_dup(stack[0]));
             }
