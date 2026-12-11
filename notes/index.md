@@ -3087,3 +3087,47 @@ JIT 生成的是"double acc + 物化临时"那一档，但慢了一倍。**瓶�
 - 26/26 三路 check 一致（TCC / wwx64 / node）
 - `whale_test` 的 `api test: ok`
 - `objshape` 152-160ms，与改动前的基线（stash 验证）相同，**无回退**
+
+<257>(SOLVED): **WhaleNode 报的三条编译错误，根因是两个静默截断 + 一处漏导出**。
+
+### 1. `token workspace full (32768)` —— 截断的流被当成正常流交给 TinyCC
+
+`JS_WhaleTokPush` 在 workspace 满时 `return`，什么都不说。而 workspace 是**折叠表达式的暂存区**：一条语句的 token 先写进去，`fold_commit` 再拷到 `go_*`。所以溢出丢的是**表达式中间**的 token，拼出来的 C 不是生成器想说的那段——TinyCC 于是报 `label 'L35' used but not defined`（标签定义被丢了，跳转还在）。
+
+三个错误里有两个是这个的下游症状，不是独立 bug。
+
+修法：`JS_WhaleTokSinkOverflowed()` 让生成器能看到溢出，`whale_jit_gen` 在提交前检查，溢出就 `goto out` 拒绝该函数。**拒绝而不是编译**——截断的流编译出来的东西没有意义，解释器跑它是对的。
+
+`whale_ws_overflowed` 原本**从不重置**，一次溢出会让之后每个函数都误报。改成在 `JS_WhaleTokSink()` 里清零（那是 `fold_begin` 每次编译都调的入口）。
+
+### 2. `_wv8 undeclared` —— `whale_vserial` 没有上限
+
+`fold_materialize` 从两个池里取名：
+
+- **pin 分支**：`WHALE_VPIN_BASE + whale_vpin_next++`，守卫 `whale_vpin_next < WHALE_VPIN_MAX`，`_wv0..7` 在 prologue 里按同一个门声明。安全。
+- **vserial 分支**：`whale_vserial++`，**无上限**。
+
+`wt_vname` 的判断是 `>= WHALE_CANON_BASE(200)` → canon，`>= WHALE_VPIN_BASE(100)` → `_wv<n>`，否则 `v[n]`。所以 `vserial` 涨到 100 时，名字被当成 pin 槽，输出 `_wv0`、`_wv1`……`_wv8` —— 而 prologue 只声明了 8 个。
+
+两个上限都要查：`stack_size + WHALE_VSER_MAX`（prologue 声明的 `v[]` 个数）和 `WHALE_VPIN_BASE`（名字语义切换点）。超了就置 `whale_gen_too_many_names`，主循环在下一个 opcode 边界停。
+
+**pin 分支不查**：它的名字合法，且 `whale_vpin_next` 已经被 `WHALE_VPIN_MAX` 卡住。第一版我把两个分支一起查，`[let]`/`[try]` 立刻失败——它们的 `vserial` 正常超过 64，只是没到 100。
+
+`whale_gen_too_many_names` 也必须每函数清零，否则一次超限毒化后续全部（第一版就是这个症状：3 个 FAILED）。
+
+### 3. `IAT.JS_WhaleObjSlotAtom` —— 缺 `JS_EXTERN`
+
+`IAT.` 前缀是 PE 导入表的记号。JIT 在链接时按名字解析 helper，DLL 构建下那要求**真导出**，不只是定义。`JS_WhaleObjSlotAtom`/`Null`/`EmptyString`/`Undef` 四个声明都没有 `JS_EXTERN`，于是在 DLL 内部可见、导入表里没有。
+
+加上 `JS_EXTERN` 后 `objdump -p whalejs.dll` 能看到 `[267] JS_WhaleObjSlotAtom` 等四条。
+
+### 验证
+
+- 26/26 三路 check 一致（TCC / wwx64 / node）
+- `whale api test: ok`
+- 构造 1200 条语句的函数：干净拒绝，无 `token workspace full`、无 `label 'L35'`
+- `objdump -p whalejs.dll` 确认四个 helper 已导出
+
+### 顺带
+
+`temp/big1.js`（300 条 `acc = (acc + i*k) & 0xffff`）暴露了 `_wv8`；`temp/huge.js`（1200 条）验证了拒绝路径。两者都留在 temp/ 作回归样本。
