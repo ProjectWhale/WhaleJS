@@ -2996,3 +2996,46 @@ L0 = ((double)((int)(_wv1) & 65535));
 在 `set_loc` 里把栈槽的 pending 范围直接改写成 `L<idx>`（`fold_set(sp-1, ...)` 只放一个 `L<idx>` token）。结果 **m24 也变错**（26239），比原来更糟——因为 `local_set` 的延迟语义依赖"栈上那份 = 局部变量那份"，强行改写让两条路径的物化时机错开。
 
 正确方向应该是：**`local_set` 在 RHS 引用 `L<d>` 自己时，立刻物化**（`local_self_ref()` 已经能识别这种自引用），而不是把表达式留在栈上。`local_self_ref` 现在只用于"长度 > 8 时是否豁免"，没有用在正确性上。
+
+<255>(诊断，未改代码): **bitops 的 130ms 里，真正的开销是"同一段表达式被重算"，不是 ToInt32**。
+
+### C 模型给出的上限
+
+把 bitops 的循环体按四种形态写成 C（`temp/ceil2.c`，`-O2`，5e6 次）：
+
+| 形态 | 时间 |
+|---|---|
+| A: double acc + 物化临时变量 | 73ms |
+| D: double acc + 融合（无临时） | 39ms |
+| E: int acc + 物化临时变量 | 20ms |
+| B: int acc + 融合 | 17ms |
+
+JIT 现在是 130-145ms，**比 A 还慢**。A 就是"double acc + 每次物化"的形态，说明 JIT 生成的代码比这个基线还多做了事。
+
+### 多出来的是什么
+
+`WHALE_JIT_SRC` 导出（`temp/b_new.c:181`）：
+
+```c
+I2 = ((int)((I1) & 255)),
+_wv0 = ((double)((int)(long long)((L0)) ^ ((I2) << (3 & 31)))),   /* ① */
+L0   = (((int)(_wv0) | ((I2) >> (1 & 31)))),                      /* ② */
+_wv1 = (((int)(_wv0) | ((I2) >> (1 & 31))) + ((double)((int)(I2) % 7))),  /* ③ */
+L0   = ((double)((int)(long long)(_wv1) & 65535));
+```
+
+`(int)(_wv0) | (I2 >> 1)` 在 ② 和 ③ 里**各算一遍**。`set_loc` 把 RHS 存进 `L0` 的同时把它留在栈上，`local_set` 记录那段 token 为 pending 表达式；下一个 `|` 的右操作数读 `L0` 时，`fold_inline` 重放的是整段 RHS 而不是变量名。
+
+### 为什么改不动
+
+- **在 `set_loc` 里把栈槽范围改写成 `L<idx>`**：`fold_set` 与 `local_set` 指向同一段 sink token，改写会同时改掉 `m->expr`，m24 从正确变错误。
+- **在 `local_set` 里对自引用立即物化**：`local_self_ref` 能识别 `L0 = L0 ^ x`，但 m32 仍错——重放发生在 `fold_materialize` 的临时槽上，不经过 `local_set`。
+- **保留 I32 类型跨存储**：`acc` 的写入走 `put_loc` 不是 `set_loc`，改 `set_loc` 无效；生成代码不变。
+
+三次都回退，基线 `check=60479` 保持。
+
+### 结论
+
+`<254>` 的 m32 错误和这里的重算开销是**同一个根因**：pending 表达式与栈副本共享 token 区间，而那段 token 里可能引用被它自己覆盖的局部变量。真正的修法是给 `WhaleVExpr` 加"引用了哪些局部"的位图，在 `fold_inline` 时检查这些局部是否已被后续 store 覆盖——那是结构性改动，不是一处补丁。
+
+`<246>` 的 int 驻留方向仍然成立（C 模型 39→17ms），但前提是先解决重算，否则 int 化只是把 73ms 的形态换成 20ms 的形态，而 JIT 现在是 130ms，瓶颈不在这里。
