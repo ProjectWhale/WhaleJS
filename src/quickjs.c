@@ -3901,7 +3901,7 @@ void JS_WhaleObjSlotEmptyString(JSContext *ctx, int k)
     JS_WhaleObjSlot(ctx, k, JS_AtomToValue(ctx, JS_ATOM_empty_string));
 }
 
-int JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k)
+JS_EXTERN int JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k)
 {
     JSValue v = JS_AtomToValue(ctx, atom);
 

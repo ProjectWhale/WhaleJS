@@ -403,6 +403,14 @@ void JS_WhaleTokSink(int *tok, double *num, int cap)
     whale_ws_num = num;
     whale_ws_cap = cap;
     whale_ws_len = 0;
+    /* Per-stream, not per-process: a function that overflowed must not make
+       every later function report the same thing. */
+    whale_ws_overflowed = 0;
+}
+
+int JS_WhaleTokSinkOverflowed(void)
+{
+    return whale_ws_overflowed;
 }
 
 int JS_WhaleTokSinkLen(void)

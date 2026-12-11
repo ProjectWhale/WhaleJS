@@ -32,6 +32,11 @@ void JS_WhaleTokSink(int *tok, double *num, int cap);
 int  JS_WhaleTokSinkLen(void);
 void JS_WhaleTokSinkTruncate(int n);
 void JS_WhaleTokCommit(int *tok, double *num, int n);
+/* 1 when the workspace ran out while this stream was being built. A truncated
+   stream is missing tokens from the middle of an expression, so the C that
+   comes out does not mean what the generator said - it has to be a refusal,
+   not a compile. Cleared by JS_WhaleTokSink(). */
+int  JS_WhaleTokSinkOverflowed(void);
 extern int whale_tok_active;   /* owned by the TinyCC-side file */
 extern int whale_gen_ok;       /* set by whale_gen_cb, read by the interface */
 extern int whale_gen_pure;     /* 0 once a global read is emitted (no memoising) */
@@ -3138,6 +3143,15 @@ static int whale_call_obj_arg;
    pushes above the caller's declared depth). */
 static int whale_slot_fn[WHALE_STACK_SLOTS];
 static int whale_vserial;                     /* next unused name number */
+/* Set when a materialisation needed a name the prologue never declared (see
+   fold_materialize). The walk stops at the next opcode boundary and the
+   function keeps the interpreter, instead of emitting C that names a variable
+   that does not exist. */
+static int whale_gen_too_many_names;
+/* The caller's operand-stack size for this compilation: the prologue declares
+   stack_size + WHALE_VSER_MAX `v[]` slots, and fold_materialize() cannot see
+   the local it comes from. */
+static int whale_gen_stack_size;
 
 /* Everything encoded from now on goes into the workspace. */
 static void fold_begin(void)
@@ -3150,8 +3164,11 @@ static void fold_begin(void)
     whale_out_num = go_num;
     whale_out_len = &go_len;
     /* fresh name space for this function's materialised slots */
+    /* fresh name space for this function's materialised slots */
     whale_vserial = 0;
     whale_vpin_next = 0;
+    whale_gen_too_many_names = 0;
+    whale_empty_ranges = 0;
     whale_empty_ranges = 0;
     /* no comma sequence carries across compilations (stale base/len would
        alias the fresh output). */
@@ -4638,10 +4655,26 @@ static void fold_materialize(int k)
        nested loop's outer remainder would name an undeclared _wv after an
        inner loop_end() dropped the depth back to 1). */
     if (!whale_loop_has_call && whale_loop_depth == 1 &&
-        whale_emit_loop_count == 1 && whale_vpin_next < WHALE_VPIN_MAX)
+        whale_emit_loop_count == 1 && whale_vpin_next < WHALE_VPIN_MAX) {
         whale_vname[k] = WHALE_VPIN_BASE + whale_vpin_next++;
-    else
+    } else {
         whale_vname[k] = whale_vserial++;
+        /* `vserial` names `v[]` slots, and only the first stack_size +
+           WHALE_VSER_MAX of them exist: the prologue declares exactly that
+           many, and whale_step_emit() refuses past it too. A materialisation
+           that gets here is one the step path never saw - a plain store in a
+           body with no refused opcode - so the bound has to be checked here as
+           well. Refuse the function; the interpreter runs it.
+
+           (The pin branch above needs no check: _wv0..7 are declared whenever
+           the gate that hands them out is open, and whale_vpin_next is capped
+           by WHALE_VPIN_MAX.) */
+        if (whale_vname[k] >= whale_gen_stack_size + WHALE_VSER_MAX) {
+            whale_vname[k] = 0;
+            whale_gen_too_many_names = 1;
+            return;
+        }
+    }
     mark = fold_mark();
     /* comma-fused via output-tail rewrite (see above): continuing pops the
        open statement's `;` and joins with `,`; otherwise close first and
@@ -7026,6 +7059,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     int len = info->byte_code_len;
     int var_count = info->var_count;
     int stack_size = info->stack_size;
+    /* fold_materialize() checks the `v[]` bound against this; it cannot see the
+       local. Set before anything can materialise. */
+    whale_gen_stack_size = stack_size;
     int arg_count = info->arg_count;
     /* An inlined callee's operand stack lives above the caller's: at the call
        site the caller's sp already sits at func_slot + 1 + argc, so a body that
@@ -14875,6 +14911,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             { whale_out_line = __LINE__; goto out; } /* anything else: keep interpreting */
         }
         whale_next_op:
+        if (whale_gen_too_many_names)
+            { whale_out_line = __LINE__; goto out; }
         if (whale_dbg_env("WHALE_SLOT_DBG") && whale_objs != whale_objs_prev) {
             fprintf(stderr, "  [alloc] pos=%d op=%d (%s) objs %d -> %d\n",
                     pos, (int)pc[pos], whale_op_name((int)pc[pos]),
@@ -15113,6 +15151,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     }
     wt('}');
     fold_commit(tail_mark);
+    /* A truncated stream is not a stream: tokens are missing from the middle of
+       an expression, so the C the parser sees does not mean what was generated
+       (WhaleNode got "label 'L35' used but not defined" out of exactly this).
+       Refuse the function instead - the interpreter runs it correctly. */
+    if (JS_WhaleTokSinkOverflowed()) {
+        if (whale_dbg_env("WHALE_JIT_DUMP"))
+            fprintf(stderr, "whale jit: %s needs more than %d tokens, refusing\n",
+                    whale_core_name, WHALE_TOK_MAX);
+        { whale_out_line = __LINE__; goto out; }
+    }
     /* hand the linearised stream to the parser */
     JS_WhaleTokCommit(go_tok, go_num, go_len);
     ret = 1; /* every opcode lowered successfully */

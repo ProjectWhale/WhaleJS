@@ -333,13 +333,18 @@ void JS_WhaleStepClear(JSContext *ctx, int n);
 /* Object slots: the GC-visible place for the JIT to keep an object across a
    helper call (see WHALE_OBJ_SLOTS above). The engine implements these against
    the calling frame, so the generated code does not have to pass an address. */
-void JS_WhaleObjSlot(JSContext *ctx, int k, JSValue v);   /* park object in slot k */
+/* Every helper the generated code calls has to be exported: the JIT resolves it
+   by name at link time, and in the DLL build that means a real export, not just
+   a definition. Without JS_EXTERN these were visible inside the DLL and absent
+   from its import table, which surfaced as
+   "undefined symbol 'IAT.JS_WhaleObjSlotAtom'". */
+JS_EXTERN void JS_WhaleObjSlot(JSContext *ctx, int k, JSValue v);   /* park object in slot k */
 /* Park a null, or the value of an atom, in an object slot. Pushing a non-number used
    to abandon the whole function; these are the two instructions that do it most. */
-void JS_WhaleObjSlotNull(JSContext *ctx, int k);
-void JS_WhaleObjSlotEmptyString(JSContext *ctx, int k);
-void JS_WhaleObjSlotUndef(JSContext *ctx, int k);
-int  JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k);
+JS_EXTERN void JS_WhaleObjSlotNull(JSContext *ctx, int k);
+JS_EXTERN void JS_WhaleObjSlotEmptyString(JSContext *ctx, int k);
+JS_EXTERN void JS_WhaleObjSlotUndef(JSContext *ctx, int k);
+JS_EXTERN int  JS_WhaleObjSlotAtom(JSContext *ctx, int atom, int k);
 /* Apply a real JS binary operator to two parked values (see quickjs.c). Returns 0 on
    exception, in which case the generated code must deopt. */
 JS_EXTERN int JS_WhaleBinopVal(JSContext *ctx, int op, int a_slot, int b_slot,
