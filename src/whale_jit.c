@@ -12546,6 +12546,22 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     whale_slot_local_off[sp - 1] = whale_vexpr[sp - 1].off;
                     whale_slot_local_len[sp - 1] = whale_vexpr[sp - 1].len;
                 }
+                /* When local_set materialised the range (it was too long to
+                   defer, or hot enough to want a variable), the local now holds
+                   the value and the stack slot's tokens are a *copy* of the
+                   statement that just ran. Any later consumer that inlines them
+                   recomputes the whole chain: bitops' `acc = acc ^ (v << 3)`
+                   followed by `acc = acc | (v >> 1)` inlined the previous xor
+                   again, and each `set_loc` re-expanded the one before it.
+                   Rewrite the slot's range to the variable it now lives in, so
+                   the next consumer reads `L<idx>` - one load, no replay. */
+                if (sp - 1 >= 0 && sp - 1 < WHALE_STACK_SLOTS &&
+                    !whale_lmem[idx].live && !whale_vmat[sp - 1]) {
+                    int rm = fold_mark();
+
+                    wt_slot("L", idx);
+                    fold_set(sp - 1, rm, 0);
+                }
                 /* sp unchanged */
             }
             break;

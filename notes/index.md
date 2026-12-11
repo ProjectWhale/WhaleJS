@@ -3039,3 +3039,51 @@ L0   = ((double)((int)(long long)(_wv1) & 65535));
 `<254>` 的 m32 错误和这里的重算开销是**同一个根因**：pending 表达式与栈副本共享 token 区间，而那段 token 里可能引用被它自己覆盖的局部变量。真正的修法是给 `WhaleVExpr` 加"引用了哪些局部"的位图，在 `fold_inline` 时检查这些局部是否已被后续 store 覆盖——那是结构性改动，不是一处补丁。
 
 `<246>` 的 int 驻留方向仍然成立（C 模型 39→17ms），但前提是先解决重算，否则 int 化只是把 73ms 的形态换成 20ms 的形态，而 JIT 现在是 130ms，瓶颈不在这里。
+
+<256>(SOLVED, 但未提速): **`set_loc` 物化后栈槽仍保留原始 token 范围，导致下一次 store 重算整条链**。
+
+### 改了什么
+
+`set_loc` 的语义是"存进局部，同时留在栈上"。`local_set` 记录那段 token 范围作为局部的 pending 表达式；如果太长（或热），它会立刻物化成 `L<idx> = <range>;`，`m->live` 变 0。
+
+但**栈槽的 `whale_vexpr[sp-1]` 仍然指向那段原始 token**。下一次 `set_loc` 做 `fold_inline(sp-1)` 时，展开的是整条链，而不是 `L<idx>`。
+
+bitops 的证据（`WHALE_JIT_SRC` 导出，改前）：
+
+```c
+_wv0 = ((double)((int)(long long)((L0)) ^ ((I2) << (3 & 31)))),
+L0   = (((int)(_wv0) | ((I2) >> (1 & 31)))),
+_wv1 = (((int)(_wv0) | ((I2) >> (1 & 31))) + ((double)((int)(I2) % 7))),
+```
+
+`(int)(_wv0) | (I2 >> 1)` 在 ② 和 ③ 里各算一遍。
+
+改后：
+
+```c
+_wv0 = ((double)((int)(long long)((L0)) ^ ((I2) << (3 & 31)))),
+L0   = (((int)(_wv0) | ((I2) >> (1 & 31)))),
+_wv1 = ((double)((int)(long long)(((L0) + ((double)((int)(I2) % 7)))) & 65535));
+```
+
+③ 现在读 `L0`。重算消失。
+
+### 为什么没提速
+
+bitops 仍是 130ms（改前 131-135）。C 模型（`temp/ceil2.c`，5e6 次，`-O2`）给出的对照是：
+
+| 形态 | 时间 |
+|---|---|
+| double acc + 物化临时 | 73ms |
+| double acc + 融合 | 39ms |
+| int acc + 融合 | 17ms |
+
+JIT 生成的是"double acc + 物化临时"那一档，但慢了一倍。**瓶颈不是重算，是语句数量**：TinyCC 在每个语句边界 spill 所有命名变量，而 bitops 每轮有 4 个语句（`I2=…`、`_wv0=…`、`L0=…`、`_wv1=…`）。C 模型里 A 形态只有 2 个语句。
+
+要再往前，得让整条链落进**一个**语句（comma 融合），或者让 `acc` 走 int 镜像（`WhaleIntLoop` 的 `mirror[]`）——后者被 `<246>` 的测量否掉过，前者是 `<254>` 那个 m32 bug 的领域。
+
+### 验证
+
+- 26/26 三路 check 一致（TCC / wwx64 / node）
+- `whale_test` 的 `api test: ok`
+- `objshape` 152-160ms，与改动前的基线（stash 验证）相同，**无回退**
