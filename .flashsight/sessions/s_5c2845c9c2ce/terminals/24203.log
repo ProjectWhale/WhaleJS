@@ -1,0 +1,29 @@
+=== arith
+=== arr_methods
+=== array
+=== bitops
+=== branch
+=== closure
+whale jit: gen gave up at pos=13 op=245 (call1) bail=13333 objs=0
+=== fib
+=== floatlit
+=== ident
+=== immutable_update
+=== list_reconcile
+=== locals
+=== loop_sum
+=== minmax
+=== mixed
+=== nested
+=== nested2d
+=== object
+=== objfields
+=== objshape
+whale jit: gen gave up at pos=117 op=71 (get_array_el2) bail=14601 objs=0
+whale jit: gen gave up at pos=117 op=71 (get_array_el2) bail=14601 objs=4
+whale jit: gen gave up at pos=117 op=71 (get_array_el2) bail=14601 objs=4
+=== props_diff
+=== sieve
+=== string
+=== stringcat
+=== vnode_build

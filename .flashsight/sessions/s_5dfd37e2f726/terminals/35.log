@@ -1,0 +1,6 @@
+armed
+0
+--- with bounds checks ---
+translated memsum 1MB x20 =    67.0 ms (check 0)   LCG 1M x20 =    54.0 ms (check 1230074439)
+--- checks compiled out ---
+translated memsum 1MB x20 =    64.0 ms (check 0)   LCG 1M x20 =    55.0 ms (check 1230074439)

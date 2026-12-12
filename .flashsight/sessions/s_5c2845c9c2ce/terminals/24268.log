@@ -1,0 +1,12 @@
+      |                ^~
+src\quickjs.c: In function 'JS_WhaleDeoptWhy':
+src\quickjs.c:3828:16: warning: comparison between pointer and integer
+ 3828 |         dbg = whale_dbg_env("WHALE_DEOPT_DBG") != NULL;
+      |                ^~
+src\quickjs.c: In function 'whale_step_dbg_on':
+src\quickjs.c:70281:15: warning: comparison between pointer and integer
+70281 |         on = whale_dbg_env("WHALE_STEP_DBG") != NULL;
+      |               ^~[0m
+[0m[32;1m[ 75%]:[0m [36;1m<whalejs_static>[0m [36;1marchiving.release libwhalejs.a[0m
+[0m[32;1m[ 80%]:[0m [36;1m<whalejs_cli>[0m [36;1mlinking.release whalejs.exe[0m
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 113.719s[0m

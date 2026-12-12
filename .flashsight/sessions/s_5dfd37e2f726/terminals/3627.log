@@ -1,0 +1,44 @@
+[tokerr] failed at token 733 of 784:
+  725: ')' (41)
+  726: '|' (124)
+  727: '(' (40)
+  728: unsigned (267)
+  729: int (256)
+  730: ')' (41)
+  731: INT -1
+  732 <<<: ')' (41)
+  733: ';' (59)
+  734: return (263)
+  735: v2 (1343)
+  736: ';' (59)
+[tokerr] failed at token 733 of 784:
+  725: ')' (41)
+  726: '|' (124)
+  727: '(' (40)
+  728: unsigned (267)
+  729: int (256)
+  730: ')' (41)
+  731: INT -1
+  732 <<<: ')' (41)
+  733: ';' (59)
+  734: return (263)
+  735: v2 (1343)
+  736: ';' (59)
+[tokerr] failed at token 733 of 784:
+  725: ')' (41)
+  726: '|' (124)
+  727: '(' (40)
+  728: unsigned (267)
+  729: int (256)
+  730: ')' (41)
+  731: INT -1
+  732 <<<: ')' (41)
+  733: ';' (59)
+  734: return (263)
+  735: v2 (1343)
+  736: ';' (59)
+whale wasm: 1 function(s) kept the interpreter (0 unsupported opcode, 0 a call to an untranslated callee, 1 other); last: the generated C did not compile
+interrupt: polls=3 (expected >=3)
+  raised: InternalError: interrupted
+whale wasm test: ok
+RC=0

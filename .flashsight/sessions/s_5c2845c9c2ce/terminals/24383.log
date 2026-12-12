@@ -1,0 +1,9 @@
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 64.0s[0m
+whale jit: FAILED to compile whale_jit_core_1
+whale jit: FAILED to compile whale_jit_core_4
+whale jit: FAILED to compile whale_jit_core_7
+whale jit: FAILED to compile whale_jit_core_11
+whale jit: FAILED to compile whale_jit_core_18
+whale jit: FAILED to compile whale_jit_core_26
+whale jit: FAILED to compile whale_jit_core_30
+whale api test: ok

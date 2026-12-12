@@ -1,0 +1,14 @@
+614:static void emit_cmp(FnCtx *f, const char *which, int a, int b)
+630:static void emit_bin(FnCtx *f, const char *c_op, int a, int b)
+647:static void emit_call2(FnCtx *f, const char *fn, int a, int b)
+684:static void emit_return_value(FnCtx *f, struct Ctrl *c, int value_reg)
+696:static void emit_br(FnCtx *f, uint32_t depth)
+744:static void emit_br_if(FnCtx *f, uint32_t depth, int cond)
+965:static void emit_loop_check(FnCtx *f)
+1000:static void emit_call_direct(FnCtx *f, uint32_t idx, int is_return)
+1059:static void emit_bounds(FnCtx *f, int addr, int width)
+1081:static void emit_addr(FnCtx *f, int slot, int base, uint32_t offset)
+1980:                        emit_call2(f, d->helper, a, b);
+1982:                        emit_cmp(f, d->c_op, a, b);
+2091:static void emit_helper_decls(FnCtx *f)
+2282:static void emit_function(void *unused)

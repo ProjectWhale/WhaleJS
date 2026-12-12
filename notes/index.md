@@ -3192,3 +3192,151 @@ use-after-free 读出来的就是损坏的 token 流——TinyCC 报 `identifier
 ### 剩下的边界
 
 1200 条语句的函数仍回退，但**不是缓冲问题**：wwx64 的寄存器分配把单个局部变量的定义数上限设为 31（可达集是 `uint64_t`），而那个函数把同一个 `acc` 定义了 1200 次。这是分配器的设计限制，记下来而不是掩盖。
+
+<260>(SOLVED): **压测 61 例：三个真 bug（wwx64 无限递归、TCC 未导出符号、栈检查缺失）+ 一个自检脚本**。
+
+`temp/stress/run.py` 按维度生成 61 个用例（语句数×局部数×嵌套×运算种类×控制流形状），每个用例对比 node / TCC / wwx64 三路。开工时 `wrong=2`，收工时 `wrong=0`。
+
+### 1. `cf_switch` 在 wwx64 下栈溢出——`WN_TEMP.is_int` 的假承诺
+
+`switch (i & 3)` 在循环里必崩（`0xc00000fd`）。gdb 抓到的栈是 `em_dbl → em_int → em_dbl → …` **同一个 node 无限互递归**，node 9 是 `WN_TEMP` 且 `is_int=1`。
+
+根因：`WS_MAT` 无论节点是不是 int，都用 `ww_movsd_rsp` 把值按 **double** 写进栈槽；但三处创建 `WN_TEMP` 时都写了 `t.is_int = w->nodes[nd].is_int`。于是被物化的是位运算结果时，temp 声称自己是 int32，而槽里装的是 double。`em_dbl` 看到 `is_int` 就转 `em_int`，`em_int` 没有 `WN_TEMP` 分支又落回 `em_dbl`。
+
+`switch` 正好触发：`wwx64_spill_stack` 在分支点把活跃的 `i & 3`（`is_int=1`）物化成 temp。
+
+修法：三处 `WN_TEMP` 都不再继承 `is_int`（槽里永远是 double），并给 `em_dbl` 的 `is_int` 分支加 `n->op != WN_TEMP` 的护栏——同一个错误再犯一次不会静默变成栈溢出。
+
+**教训**：`is_int` 是对**存储位置**的声明，不是对**数值来源**的声明。物化会换掉存储位置，所以它必须重算而不是继承。
+
+### 2. 三层调用链 `a→b→c` 无限递归——nat 入口绕过了身份校验
+
+`function a(x){return x+1} function b(x){return a(x)*2} function c(x){return b(x)-3}` 在 `run(n)` 里调用，`n` 超过 ~100 就 `RangeError: Maximum call stack size exceeded`（TCC 和 wwx64 都中）。
+
+100 正是 `WHALE_JIT_HOT_THRESHOLD`：第 101 次调用触发 JIT 编译。
+
+根因链：
+- `b` 的字节码是 `get_var_ref0; get_arg0; call1; …`，`get_var_ref0` 喂给 `call1`，所以扫描阶段置 `whale_gen_self_ref = 1`，`b` 被编译成"闭包槽就是我自己"的解读——core 里 `a(x)` 变成 `call whale_jit_core_b`。
+- 这个解读**本来就有一个身份校验**：wrapper 的 prologue 调 `JS_WhaleVarRefIsSelf(ctx, var_refs, 0, whale_self)`，不匹配就 `*deopt = 3`，调用方换另一解读。
+- 但 **`whale_jit_nat_N`（numeric-leaf ABI）直接调 core，签名里连 `self` 都没有**，校验被整个跳过。core 于是无条件自调用，永不返回。
+
+修法三处：`whale_jit_nat_N` 加 `JSValue whale_self` 参数并在入口做同样的校验（`*deopt = 3`）；调用点把 `func` 传下去；`whale_fast_call_impl` 在 nat 返回 `deopt == 3` 时**不再 return 0**（那会经 `JS_Call` 回到同一个入口、再失败一次，每轮多压一个宿主帧），而是带着 `whale_nat_deopt = 3` 落到 wrapper 路径，由它完成 entry2 切换。
+
+### 3. `whale_fast_call_impl` 的 nat 路径没有栈检查
+
+同一段代码里，通用路径有 `js_check_stack_overflow`，nat 路径在它**上面**、从没检查过。互相调用的函数链每轮迭代都会重新进这个函数，所以这条路径必须自己检查。
+
+### 4. 导出表自检：`tools/check_exports.py` + `xmake check_exports`
+
+`JS_WhaleVarRefPval` 和 `JS_WhaleObjSlotNum` 是同一类 bug 的两次发作：**声明了、DLL 里没有**，报错是 `undefined symbol 'IAT.<name>'`，而且会污染共享 TCC 状态、连带后面每次编译都失败。
+
+脚本以 `whale_host_syms[]`（`WHALE_HOST_SYM` 表）为准——那正是生成代码解析所依赖的表——和 `objdump -p` 读出的导出表比对。第一版是错的：它比对 `whale_jit.h` 里的 `JS_EXTERN` 声明，但 MinGW 下**声明**才是 `dllexport` 的来源，定义会继承，所以那个版本永远通过。
+
+以 `whale_host_syms` 为准后立刻抓到 4 个真实缺口：`whale_jit_box_num`、`whale_jit_unbox_num`、`JS_WhaleNewFloat64`、`JS_WhaleNewBool`——全在 `whale_jit.c` 自己里定义，静态构建直接链接、从不查导出表，所以只有 DLL 形态会在运行期炸。补上 `JS_EXTERN` 后 99/99 全过。
+
+验证脚本本身有效：临时删掉 `whale_jit_box_num` 的 `JS_EXTERN`，`xmake check_exports` 报 `MISSING FROM THE DLL (1)` 并失败；恢复后通过。
+
+### 剩下的 12 例回退（都是设计限制，不是错误）
+
+`call_chain`（TCC）、`call_many_args`、`cf_ternary`、`cf_while`、`closure_counter`、`closure_two`、`locals64/128`、`nest1/2/3`、`stmts512`。全部**结果正确**，只是没编译。`call_chain` 的首个 bail 是 `OP_and` 遇到 `s + c(i)`（通用调用的结果不是 num 类型），属于数值子集的设计边界。
+
+### 验证
+
+- 压测 61 例：`wrong=0`（开工时 2）。
+- perftest 25 例：无 mismatch，exit 0。
+- `whale_test`：`whale api test: ok`；`whale_wasm_test`：`whale wasm test: ok`。
+- `xmake check_exports`：99 个 host symbol 全部导出。
+
+### 一个没修完的观察
+
+`call_chain` 里 `run` 的生成器 bail（`gen_ok=0`）之后，下一个函数 `c` 的编译单元里混进了 `run` 的循环体（`'L1' undeclared`）。加 `JS_WhaleTokSinkTruncate(0)` 到 bail 路径**没有**解决，说明残流不在 sink 里，而在别的地方（可能是 `whale_out_tok` 的所有者指针）。因为 `wrong=0`、只是多几次失败的编译尝试，没有继续追。下次动这块时先看 `whale_out_owner`。
+
+# <261> 压测回退 12 → 5：三个状态泄漏，都是"跳过了收尾"
+
+`<260>` 把 `wrong` 做到 0，但留了 12 例回退，还记了一个"没修完的观察"：`run` bail 之后 `c` 的编译单元混进了 `run` 的循环体。这一轮把那三个根因都找到了，回退降到 5，剩下的全部是明确的设计上限。
+
+## 1. bail 之后输出指针还指着上一个函数的循环缓冲
+
+`loop_begin()` 把 `whale_out_tok/num/len/cap` 切到该循环自己的缓冲区，`loop_end()` 是唯一切回去的地方。生成器 bail 走的是 `goto out`，跳过了 `loop_end()`——于是 `whale_loop_depth` 留在 1，`whale_out_*` 仍指向 `run` 的循环体。
+
+`fold_begin()` 只重置了 `go_len`，没有重置这些。所以下一个函数 `c` 的 token 全写进了 `run` 的循环缓冲，等那份缓冲被交出去时，`c` 的单元里就有了 `run` 的循环体：
+
+```
+whale jit: compile failed (gen_ok=0 at line 14371)   ← run 放弃
+[tokerr] failed at token 2009 of 2377:               ← c 只有 6 字节码
+whale jit: whale_jit_core_3 failed: 'L1' undeclared  ← run 的局部变量
+```
+
+修法是在 `fold_begin()` 里把 `whale_loop_depth = 0` 和 `whale_out_*` → `go_*` 一起重置。循环缓冲本身保留（`loop_begin()` 会复用），只重置"当前指向谁"。
+
+**连带效果**：这个修复还消掉了 `IAT.JS_WhaleVarRefPval` 的一串报错。那个符号在导出表里明明存在（`objdump -p` 能查到），报错是 `core_3` 失败之后的连锁污染——一个单元解析失败后，PE 的 `IAT.*` 助手符号留在共享符号表里，后面每次 `tcc_relocate` 都报一遍。`core_3` 干净了，后面 8 个 core 全部编译成功。
+
+## 2. peephole 吞掉了一条跳转目标指令
+
+`<load> <load> <binop> put_loc` 合成一条赋值，然后 `pos = p4 + l4` 跳过整段。如果这段里有别的跳转的目标，那个标签就永远不会发射：
+
+```
+L0 = 0 ;
+L4 : if ( ... ) goto L25 ;
+if ( ( ( ( I1 ) & 1 ) ) == 0 ) goto L18 ;
+_wsv [ 35 ] = ( L0 + L1 ) ;
+goto L20 ;          ← L20 是 put_loc 的位置
+L18 : L0 = L0 - L1 ;
+...
+```
+
+三元表达式 `c ? a : b` 编译成 `<a>; goto L; L2: <b>; L: put_loc`，汇合标签 `L` 正好指着那条 `put_loc`。peephole 把它吞了，`goto L20` 就没有落点。
+
+修法是吞之前先查 `whale_fuse_span_clear(targets, pos, p4 + l4)`——那个函数本来就在，是给"比较+分支"融合用的。被拒时 `dst = -1, l4 = 0`，`pos = p4` 停在 `put_loc` 上，下一轮正常处理。`cf_ternary` 因此编译成功。
+
+## 3. unroll 删掉增量语句，留下悬空的逗号
+
+`whale_loop_unroll` 展开一个 trip 数已知的循环时，把 `Lg = ...;`（归纳变量增量）整条删掉，因为 `g` 在每份副本里是字面量。但那条语句可能是逗号融合的：
+
+```
+acc = acc + j, j = j + 1;
+```
+
+删掉后半段只剩 `acc = acc + j,`，然后循环的退出标签紧跟着追加：
+
+```
+L0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;
+```
+
+TinyCC 把 `L23` 当表达式操作数解析，报 `'L23' undeclared`。
+
+修法是删语句时检查输出尾部：如果是 `,`，把它换回 `;`（不是删掉——前一条 store 的 `;` 已经被 `whale_comma_continue()` 吃掉了，直接删会变成 `L0=(L0+0) L0=(L0+1)`，两条语句粘在一起）。
+
+**注意**：`whale_comma_close()` 在这里不管用。逗号是在 `local_materialize()` 里通过 `whale_comma_continue()` 写进去的，而那个调用发生在标签发射之前很久。试过在 `targets[pos]` 分支和标签发射前各加一次 close，都没有效果——`WHALE_NO_COMMA=1` 能修好，但那只是把整个优化关掉。
+
+## 剩下的 5 例：都是设计上限
+
+| 用例 | 原因 |
+|---|---|
+| `locals64` | `var_count=66 > WHALE_JIT_MAX_SLOTS(64)`。`v0..v63` 加 `acc`、`i`。 |
+| `locals128` | 同上，`var_count=130`。 |
+| `closure_counter` | 首个 bail 是 `OP_call1`（pos=5），闭包调用不在数值子集里。 |
+| `closure_two` | 首个 bail 是 `OP_and`（pos=24）：`f(i)` 的返回值不是 num 类型，`&` 需要两个 num 操作数。 |
+| `stmts512` | 同上，`OP_and` 遇到非数值操作数。 |
+
+`closure_counter` 的 `OP_call1` 值得单独说：它不是"不能调用"，而是"调用的结果类型未知"。`<260>` 记过同一件事（`call_chain` 的 `OP_and` 遇到 `s + c(i)`）。这是数值子集的边界，不是 bug。
+
+## 验证
+
+| 项目 | 结果 |
+|---|---|
+| 压测 61 例 | `cases=61 ok=56 wrong=0 fallback=5`（开工 `ok=49 fallback=12`） |
+| perftest 26 例 | 无 mismatch，exit 0 |
+| `whale_test` | `whale api test: ok` |
+| `whale_wasm_test` | `whale wasm test: ok` |
+| `xmake check_exports` | 99 个 host symbol 全部导出 |
+
+## 一个教训
+
+三个 bug 是同一个形状：**一条路径提前返回，跳过了本该执行的收尾**。
+
+- `goto out` 跳过 `loop_end()` → 输出指针留在别人的缓冲里。
+- peephole 跳过 `put_loc` → 那条指令的标签身份丢了。
+- unroll 删掉半条逗号语句 → 分隔符悬空。
+
+`<259>` 记的 `realloc` 后所有者没更新也是这一类。下次看到"状态串到下一个函数"或者"标签找不到"，先问：**哪条提前返回跳过了什么收尾？**

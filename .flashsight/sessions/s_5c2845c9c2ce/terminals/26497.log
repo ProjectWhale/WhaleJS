@@ -1,0 +1,8 @@
+cases=61 ok=56 wrong=0 fallback=5
+
+=== FELL BACK TO INTERPRETER (correct, but not compiled) ===
+  closure_counter: tcc wwx64
+  closure_two: tcc wwx64
+  locals128: tcc wwx64
+  locals64: tcc wwx64
+  stmts512: tcc wwx64

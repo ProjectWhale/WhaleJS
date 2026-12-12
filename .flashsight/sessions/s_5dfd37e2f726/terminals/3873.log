@@ -1,0 +1,4 @@
+whale api test: ok
+RC=0
+  raised: InternalError: interrupted
+whale wasm test: ok

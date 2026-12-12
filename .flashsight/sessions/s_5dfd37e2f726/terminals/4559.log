@@ -1,0 +1,4 @@
+PROBE objshape best=938 avg=1044.2 check=4500001500000
+PROBE objshape best=926 avg=1027.3 check=4500001500000
+PROBE objshape best=955 avg=1049.4 check=4500001500000
+--- wwx64 ---

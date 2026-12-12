@@ -1,0 +1,6 @@
+[0m[32;1m[ 20%]:[0m [36;1m<whalejs_static>[0m cache compiling.debug src\whale_wwx64.c[0m
+[0m[32;1m[ 20%]:[0m [36;1m<whalejs_static>[0m cache compiling.debug src\tcc\whale_tcc_iface.c[0m
+[0m[32;1m[ 20%]:[0m [36;1m<whalejs_static>[0m cache compiling.debug src\tcc\lib\libtcc1.c[0m
+[0m[32;1m[ 75%]:[0m [36;1m<whalejs_static>[0m [36;1marchiving.debug libwhalejs.a[0m
+[0m[32;1m[ 80%]:[0m [36;1m<whalejs_cli>[0m [36;1mlinking.debug whalejs.exe[0m
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 11.781s[0m

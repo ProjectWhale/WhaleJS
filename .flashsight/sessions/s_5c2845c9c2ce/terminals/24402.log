@@ -1,0 +1,33 @@
+int JS_WhalePutGlobalNum(JSContext *ctx, int atom, double v)
+{
+    int ret;
+
+    ret = JS_SetGlobalVar(ctx, atom, JS_NewFloat64(ctx, v), 0);
+    return ret < 0 ? 0 : 1;
+}
+
+/* ---- typed-array support for the JIT ---------------------------------------
+ *
+ * The generated code has no JSValue domain: every value it holds is a C double.
+ * A typed array therefore cannot travel in a register - it lives in one of the
+ * frame's object slots (see WHALE_OBJ_SLOTS) and is referred to by its slot
+ * number, which is a compile-time constant in the generated code. These helpers
+ * do the object work; the JIT only ever passes slot numbers and numbers.
+ *
+ * Each returns 1 for "carry on" and 0 for "the generated code must deopt and
+ * let the interpreter run this frame". None of them may raise.
+ */
+
+/* Resolve a global the generator has decided is an object: park it in object
+   slot `slot`. Returns 1, or 0 to deopt (exception).
+
+   There is deliberately no "is it a number" variant. The generator asks
+   JS_WhaleGlobalIsU8Ctor while emitting, so it already knows which path this
+   global takes; a runtime answer here would give one stack slot two possible
+   identities, which the single-path generated code cannot express. */
+int JS_WhaleGetGlobalObj(JSContext *ctx, int atom, int slot)
+{
+    JSValue v = JS_GetGlobalVar(ctx, atom, false);
+
+=== 编译 ===
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 90.438s[0m

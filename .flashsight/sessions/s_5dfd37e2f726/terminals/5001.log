@@ -1,0 +1,4 @@
+[0m[32;1m[ 89%]:[0m [35;1m<whale_wasm_test>[0m [35;1mlinking.release whale_wasm_test.exe[0m
+interrupt: polls=3 (expected >=3)
+  raised: InternalError: interrupted
+whale wasm test: ok

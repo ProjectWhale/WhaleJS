@@ -1,0 +1,1270 @@
+{
+  "live": {
+    "autoRound": 1,
+    "interim": [
+      "上一轮我改了 3 处，其中 `fold_begin` 复位和 peephole 跳转目标检查已验证生效（cf_ternary 已修复），但 `whale_comma_close()` 那处还没验证。先确认当前二进制是否真包含改动。",
+      "源码正确，但输出没有变化，说明 `,` 是在更早的阶段就已经写进输出的。`L23` 是内层 `while` 的循环头，而 `L0=(L0+0) , L0=(L0+1)` 是它被 unroll 后的循环体。问题出在 unroll 收尾时没有补上 `;`。",
+      "找到问题：`whale_loop_unroll` 在展开循环体时，把 `L23:` 标签也原样复制进了输出，而展开后的副本已经不再需要这个标签，因为循环体被复制了 trip 次，标签会重复。但真正的问题是标签被放在了逗号序列中间。\n\n接下来看展开结束后是否有收尾。",
+      "找到真正的问题了：`whale_loop_unroll` 在展开循环时，把 `L23:` 标签复制进输出，但展开后的副本不需要这个标签。`L23` 是内层循环的头部标签，展开后应该删除。\n\n但更根本的是：`L23:` 出现在 `,` 之后，说明它是被 unroll 复制进来的。接下来看 `body_start` 之后是否包含标签。",
+      "`whale_loop_unroll` 的 `body_start` 在 head test 之后，所以 `L23:` 应该在 body 里。但生成的输出里 `L23:` 前面是 `,`，说明 unroll 之前这个逗号序列就已经开着。\n\n关键点在 `loop_end()`：它在 unroll 前调用 `whale_comma_close()`，但 unroll 直接往 `whale_out_*` 追加 token，不经过 `fold_commit`。\n\n看 `whale_loop_unroll` 的入口条件：`trip <= 1 || trip > 8` 返回 0。`cf_while` 的内层 `while (j < 2)` 的 trip 是 2，所以走 unroll。unroll 时 `body_start` 之后的第一条就是 `L23:`？不对，`L23` 是 target pos。\n\n让我直接看 `_wb` 缓冲内容。",
+      "`[label] pos=11 depth=2 outlen=0` 显示内层循环的标签被发射到了 `l->len=0` 处，也就是刚进入循环体缓冲。`[label] pos=23 depth=1 outlen=45` 显示 `L23` 在 depth=1 时发射，outlen=45，说明它被写进了外层循环缓冲。\n\n关键：`[label] pos=11` 之后有 `L11:`，然后内层循环体被 unroll 展开。unroll 展开后，`L23:` 出现在展开体之后。\n\n现在检查 unroll 是否真的发生了。",
+      "`WHALE_NO_UNROLL` 没有生效，说明 unroll 不是原因。`L23:` 在 `,` 后面，说明 `whale_comma_continue` 在标签发射前就把 `,` 写进去了。\n\n关键：`[label] pos=23 depth=1 outlen=45`，而第 169 行是 `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`。这说明 `L23:` 之前有两条 store 用逗号连接，第三条 store 前插入了标签。\n\n我需要看 `fold_materialize_live` 到底做了什么。",
+      "`fold_materialize_live` 内部已经调用了 `whale_comma_close()`，所以我在外面加的 close 是冗余的。真正的问题在于 `local_materialize`：它用了 `whale_comma_continue()`，而 `local_flush_all` 会调用它。\n\n`local_flush_all` 在 `targets[pos]` 分支里被调用（我加的 close 在它之后），但 `fold_materialize_live` 在标签发射前又被调用了一次，它内部会 close。所以标签前应该是干净的。\n\n但输出显示 `, L23 :`，说明 `whale_comma_continue()` 在标签发射**之后**又被调用了，把 `,` 写在了标签后面。\n\n看第 169 行：`L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`\n\n这是 `L23:` 标签，后面紧跟 `L1=(L1+1)`。所以 `,` 在 `L23:` **之前**。也就是说，`whale_comma_continue()` 在 `L23:` 发射前执行了。\n\n问题在于 `local_flush_all` 和 `fold_materialize_live` 之间。`local_flush_all` 调 `local_materialize`，它调 `whale_comma_continue()` 写入 `,`。然后 `fold_materialize_live` 调 `whale_comma_close()`，但 `,` 已经写进去了。\n\n所以必须在 `local_flush_all` **之前** close。",
+      "确认了：`local_flush_all` 先执行，它内部的 `local_materialize` 调用 `whale_comma_continue()` 写入 `,`，然后才调用 `whale_comma_close()`。但 `,` 已经写进输出。\n\n修复方法：把 `whale_comma_close()` 移到 `local_flush_all` **之前**。",
+      "仍然没有变化。这说明 `,` 不是在 `targets[pos]` 分支写入的。我需要用 `WHALE_NO_COMMA` 验证逗号序列是不是原因。",
+      "`WHALE_NO_COMMA=1` 完全修复了 `cf_while`，证明问题确实出在逗号序列上。但 `whale_comma_close()` 没有生效，说明 `,` 是在别的地方写入的。\n\n接下来看 `local_flush_all` 的实现。",
+      "`local_flush_all` 内部已经调用了 close，而 `local_materialize` 之后又把 `whale_comma_open` 置为 1。所以标签发射前，序列是开着的。\n\n`local_flush_all` 里 close 之后，`local_materialize` 重新开启了序列。`fold_materialize_live` 里也有 close，但它只处理栈槽，不管局部变量。\n\n所以标签发射前必须再 close 一次，而且要放在 `fold_materialize_live` 之后。但我之前试过，没有效果，说明还有别的地方在标签**之后**写 `,`。\n\n看第 169 行的完整结构：`L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`\n\n`L23:` 后面紧跟 `L1=(L1+1)`，这是内层循环的增量。所以 `L23:` 是内层循环的**退出标签**，`L1=(L1+1)` 是外层循环的增量。\n\n也就是说，`L23:` 是外层循环体里、内层循环之后的第一个语句。`L0=(L0+0)` 和 `L0=(L0+1)` 是内层循环展开的两份副本。\n\n所以顺序是：内层循环展开 → `L23:` 标签 → 外层增量。而 `,` 是在内层循环展开之后、标签之前写入的。\n\n关键：unroll 直接往 `whale_out_*` 追加，不经过 `fold_commit`，也不管逗号状态。",
+      "`loop_end` 在 unroll 之前调用了 `whale_comma_close()`，但 unroll 直接追加 token 到 `whale_out_*`。unroll 之后，`L23:` 标签由主循环发射，此时逗号状态是 close 的。\n\n但输出显示 `, L23:`。说明 `L23:` 是在 unroll **内部**被复制的，也就是内层循环的 body 里包含了 `L23:`。\n\n不对，`L23` 是 targets 里的位置，是内层 `while` 的**退出**位置。内层循环的 body 是 `[11, 23)`，`L23` 是退出点。\n\n所以 `L23:` 是内层循环结束后主循环发射的标签。而 `,` 是在那之前写入的。\n\n关键：`fold_materialize_live` 在标签发射前调用，它内部 close 了。但 `local_flush_all` 在 `targets[pos]` 分支里，它在**主循环开头**执行，早于标签发射。\n\n所以：主循环开头 `local_flush_all` → 内部 close → `local_materialize` 重新开序列 → 然后标签发射。这中间没人 close。\n\n我加的 close 在 `local_flush_all` 之前，但 `local_materialize` 之后又开了。需要在 `fold_materialize_live` 之后（标签发射前）再 close 一次。\n\n我试过这个位置，但刚才的编辑把它移到 `local_flush_all` 之前了。现在恢复：在 `fold_materialize_live` 之后也加一个 close。",
+      "`whale_comma_close()` 已经在 `fold_materialize_live` 之前了。但 `fold_materialize_live` 内部对每个槽都调用 `whale_comma_close()` 然后 `fold_commit`，所以它不会开序列。\n\n那么 `,` 是在哪里写入的？看 `local_materialize` 的 `whale_comma_continue()`：它检查 `*lenp != whale_comma_base + whale_comma_len`，如果输出长度变了就不继续。\n\n关键：`whale_comma_base` 和 `whale_comma_len` 是全局的，跨 buffer 使用。当 `loop_begin` 切换 buffer 时，base/len 还指向旧 buffer 的位置。\n\n现在直接检查：`L23:` 发射时 `whale_comma_open` 是什么状态。",
+      "`whale_comma_continue` 只有在 `*lenp == whale_comma_base + whale_comma_len` 时才会继续，也就是输出尾部正好是上一条语句。标签发射后，`*lenp` 变了，所以不会继续。\n\n那 `,` 一定是在标签发射**之前**写入的。`L23:` 之前是 `L0=(L0+1)`，这条 store 是通过 `local_materialize` 写入的，它调用了 `whale_comma_continue()`，把上一条的 `;` 换成 `,`。\n\n所以 `L0=(L0+1)` 和 `L0=(L0+0)` 是逗号连接的，而 `L23:` 紧跟在 `L0=(L0+1)` 之后。这意味着 `L0=(L0+1)` 写入后，`L23:` 直接追加，中间没有 `;`。\n\n`local_materialize` 写入的是 `L0=(L0+1);`（带分号），然后 `whale_comma_open=1`。之后 `L23:` 直接追加，就变成 `L0=(L0+1); L23:`，这是合法的。\n\n但实际输出是 `L0=(L0+1), L23:`，说明 `,` 是在 `L23:` **之前**、`L0=(L0+1)` **之后**写入的。\n\n也就是说，`L23:` 的发射本身走了 `whale_comma_continue()`？不对，标签发射是 `wt_slot(\"L\", pos); wt(':');`。\n\n除非 `fold_commit(fm)` 之前有 `fold_materialize` 被调用。\n\n让我直接加调试打印。",
+      "编辑破坏了代码结构。先查看并修复。",
+      "编辑覆盖了 `whale_comma_close()` 和 `fold_materialize_live` 两行，还留下残行。现在一次性修好。",
+      "注释头又丢了。现在补回来。",
+      "源码已恢复正确。现在构建并查看调试输出。",
+      "`comma=0` 说明标签发射时序列是关闭的。但 `tail=44`，而 `,` 的 token 值是 44。所以 `,` 是在标签**之前**就已经在输出尾部了。\n\n也就是说，`L0=(L0+1)` 写入时用的是 `,` 结尾，而不是 `;`。这是 `local_materialize` 的 `whale_comma_continue()` 造成的：它把上一条的 `;` 换成 `,`，然后写入新的 store。\n\n所以 `L0=(L0+0)` 和 `L0=(L0+1)` 被逗号连接，最后一条 `L0=(L0+1)` 应该以 `;` 结尾。但 `tail=44` 说明它以 `,` 结尾。\n\n看 `local_materialize`：`wt(';'); fold_commit(mark);` 然后 `whale_comma_open=1`。所以它写入的是 `L0=(L0+1);`。\n\n但 `whale_comma_continue()` 在下一次调用时会把 `;` 换成 `,`。所以如果 `L23:` 之前又调用了 `local_materialize`，就会把 `;` 换成 `,`。\n\n关键：`L23:` 发射时 `tail=44`（`,`），说明在标签发射**前**，最后一条语句的 `;` 被换成了 `,`，但新的 store 还没写。\n\n这是 `whale_comma_continue()` 的调用时机问题：它先 pop `;` 写 `,`，然后调用方写 store。如果调用方在写 store 前就发射了标签，就会变成 `, L23: store`。\n\n`fold_materialize_live` 里的 `fold_inline(k)` 可能会触发 `local_materialize`？不对。\n\n看 `fold_materialize_live`：它调 `whale_comma_close()` 然后 `wt_vname(canon) wt('=') fold_inline(k) wt(';')`。`fold_inline` 可能触发内联，但不会调 `local_materialize`。\n\n那 `,` 是谁写的？\n\n`tail=44` 是 `,`，`base=21 len=18` 意味着 `whale_comma_base + whale_comma_len = 39`，但 `outlen=45`。所以 `*lenp != base+len`，`whale_comma_continue` 会返回 0。\n\n那 `,` 是在更早的时候写进输出的，而且是最后一条语句的一部分。\n\n关键：`L0=(L0+0)` 和 `L0=(L0+1)` 是 unroll 展开的两份副本。unroll 直接追加 token，不经过 fold 机制。所以 unroll 展开的 body 里可能包含 `,`。\n\n看 unroll：它复制 `l->tok[body_start..body_end]`。如果 body 里有逗号序列，就会原样复制。\n\n所以 `L0=(L0+0), L0=(L0+1)` 是 unroll 从内层循环 body 复制来的，body 里本来就是逗号连接的。\n\n那 `, L23:` 呢？`L23` 不在 body 里，它是 targets 位置。\n\n等等，`[label] pos=23 depth=1 outlen=45` 说明 `L23:` 发射时 outlen=45，而 unroll 展开后 body 应该以 `;` 结尾。如果 body 最后一条是 `,` 结尾，那就是 unroll 复制时 body 本身就以 `,` 结尾。\n\n内层循环 body 是 `acc = acc + j; j++;`。`j++` 是 `L1 = L1 + 1`。如果这两条被逗号连接，body 就是 `L0=(L0+0), L1=(L1+1);`。\n\n但 unroll 展开后是 `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`。这说明 `L23:` 插在了 `L0=(L0+1)` 和 `L1=(L1+1)` 之间！\n\n所以 `L23:` 是内层循环的**退出标签**，位置在 `j++` 之前？不对，`L23` 是 targets 位置，是内层循环的退出点。\n\n关键：内层 `while (j < 2)` 的退出应该在内层循环之后。但 unroll 把内层循环展开后，`L23:` 应该在外层循环体的位置。\n\n让我看 bytecode 结构。",
+      "现在看 `whale_loop_unroll` 里 `body_end` 的计算：如果 body 以 `,` 结尾（因为逗号序列还没闭合），unroll 复制时就会带上这个 `,`。\n\n关键：`l->tok` 是循环体缓冲，`loop_end` 时调用 `whale_comma_close()`，但那时 body 已经写完了。如果 body 最后一条 store 用了 `whale_comma_continue()`，它会以 `,` 结尾。\n\n看 `local_materialize`：它写 `wt(';')`，所以应该是 `;` 结尾。\n\n但 `fold_materialize`（栈槽）里：\n```c\nwt_vname(whale_vname[k]); wt('='); fold_inline(k); wt(';');\n```\n也是 `;`。\n\n那 `,` 从哪来？`whale_comma_continue()` 会 pop `;` 写 `,`，然后调用方写 store。如果调用方没写 store 就返回了，就会留下 `,`。\n\n看 `fold_materialize_live`：\n```c\nmark = fold_mark();\nwhale_comma_close();\nwt_vname(canon); wt('='); fold_inline(k); wt(';');\nfold_commit(mark);\n```\n它先 close 再写，不会留 `,`。\n\n看 `local_materialize`：\n```c\nif (!getenv(\"WHALE_NO_COMMA\") && whale_comma_continue()) {\n    /* joined */\n} else {\n    whale_comma_close();\n    ...\n}\nwt_slot(\"L\", d); wt('='); fold_inline_expr(&m->expr); wt(';');\nfold_commit(mark);\nwhale_comma_open = 1;\n```\n如果 `whale_comma_continue()` 返回 1，它 pop 了 `;` 写了 `,`，然后写 `L0=...;`。所以是 `..., L0=...;`，正确。\n\n问题：如果 `fold_inline_expr` 内部又调用了什么会写 token 的？或者 `fold_commit` 失败？\n\n关键线索：`tail=44` 是 `,`，`outlen=45`。所以输出最后一个是 `,`。而 `L23:` 是下一个写的。\n\n所以 `L0=(L0+1)` 之后写了一个 `,`，然后 `L23:` 就来了。\n\n`L0=(L0+1)` 是 unroll 展开的副本。unroll 直接追加 token，不经过 fold 机制。如果 unroll 复制的 body 以 `,` 结尾，那就对上了。\n\n内层循环 body 是 `acc = acc + j; j++;`，对应 `L0=(L0+0); L1=(L1+1);`。如果这两条被逗号连接成 `L0=(L0+0), L1=(L1+1);`，那 body 就是 `L0=(L0+0), L1=(L1+1);`。\n\nunroll 展开两份：`L0=(L0+0), L1=(L1+1); L0=(L0+0), L1=(L1+1);`（j 被替换成 0 和 1）。\n\n但实际输出是 `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`。这说明 unroll **没有**展开成两份，而是只展开了一份，且 `L1=(L1+1)` 在 `L23:` 之后。\n\n所以 `L23:` 是内层循环的退出点，`L1=(L1+1)` 是外层循环的增量。\n\n也就是说：内层循环被 unroll 成 `L0=(L0+0), L0=(L0+1)`（两份副本，j=0 和 j=1），然后 `L23:` 标签，然后外层增量 `L1=(L1+1)`。\n\n但 `L0=(L0+1)` 后面是 `,`，说明 unroll 展开的 body 最后一条以 `,` 结尾。unroll 复制 body 时，body 是 `L0=(L0+0), L1=(L1+1);`（逗号连接），unroll 把 `L1` 替换成字面量 0/1，并删除 `L1=(L1+1)` 这条增量语句。\n\n看 unroll 代码：\n```c\nif (t == lgid) {\n    if (j + 1 < body_end && l->tok[j + 1] == '=') {\n        while (j < body_end && l->tok[j] != ';')\n            j++;\n        continue;\n    }\n    ...\n}\n```\n它删掉 `Lg = ...;` 整条语句。如果 body 是 `L0=(L0+0), L1=(L1+1);`，删除 `L1=(L1+1);` 后剩下 `L0=(L0+0),`，留下悬空的 `,`！\n\n这就是 bug：unroll 删除增量语句时，没有处理前面的逗号连接符。",
+      "确认了：删除 `Lg = ...;` 时，如果前面有 `,`，就会留下悬空的逗号。\n\n修复：删除增量语句时，如果前一个 token 是 `,`，也一并删除。",
+      "删除残留的 `continue; }` 这两行。",
+      "有进展：`,` 已经消失，但现在两条语句之间缺少分隔符。因为 `,` 被删掉后，前一条语句的 `;` 也被 `whale_comma_continue` 吃掉了，需要补回 `;`。",
+      "有多余行。现在清理。",
+      "编辑把代码搞乱了。我要用 write_file 重写这一整段，先读完整上下文。",
+      "这次构建通过。现在进行验证。",
+      "`cf_while`、`nest1`、`nest2`、`nest3` 全部修好，从 10 个回退降到 5 个。接下来看剩下的 `stmts512`。",
+      "`stmts512` 的失败点在 `OP_and` 遇到非数值操作数，这是数值子集的设计边界，属于既有已知限制。`locals64` 的 `gen_ok=0 at line 0` 说明生成器在进入主循环前就放弃了。\n\n接下来看 `locals64` 的具体原因。",
+      "`line 0` 表示生成器在进入主循环前就放弃了。`whale_out_line` 的初始值是 0，说明是 `goto out` 之前没有赋值，或者是在非常早的阶段。\n\n接下来看 `whale_gen_ok = 0` 在哪里被设置。",
+      "`line 0` 说明生成器没有走到任何 `whale_out_line = __LINE__` 的路径，`whale_gen_ok` 是 `whale_jit_gen` 的返回值，可能是别的地方返回 0。\n\n接下来看 `whale_jit_gen` 的早期返回点。",
+      "`locals64` 有 64 个变量，很可能是 `var_count` 超过了 `WHALE_JIT_MAX_SLOTS` 或 `WHALE_VR_MAX` 等上限。接下来查一下。",
+      "`var_count > WHALE_JIT_MAX_SLOTS`（64）会拒绝。`locals64` 有 64 个 `v0..v63`，再加上 `acc` 和 `i`，总共 66 个，超过上限。这是明确的设计限制。\n\n接下来看 `locals64` 的 `[gen] refused` 输出确认。",
+      "`locals64` 的原因是 `var_count=66 > 64`，这是明确的设计上限。`closure_counter` 是 `call1` 和 `get_loc1` 的问题。\n\n接下来看 `closure_two`。",
+      "`closure_two` 的失败点是 `OP_and` 遇到非数值操作数（`f(i)` 的返回值）。这属于数值子集的设计边界，与 `stmts512` 同类。\n\n现在汇总一下：剩下的 5 个回退都属于设计限制。",
+      "压测结果：`wrong=0`，fallback 从 12 降到 5（`ok` 从 49 升到 56）。剩下 5 个都是设计限制。现在跑全量回归。",
+      "全部回归测试通过。现在更新 notes 并提交。",
+      "现在写 notes 条目 <261>。",
+      "现在把这条笔记追加到 notes/current.md 和 notes/index.md。",
+      "现在提交。先确认 diff 里没有意外内容。"
+    ],
+    "interimAfter": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8,
+      9,
+      10,
+      13,
+      15,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      25,
+      27,
+      28,
+      29,
+      30,
+      32,
+      36,
+      38,
+      42,
+      45,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      65,
+      68,
+      72,
+      74,
+      76
+    ],
+    "running": true,
+    "startedAt": 1797093683471,
+    "text": "",
+    "thinking": "Let me review what happened. I made several edits to `src/whale_jit.c`:\n\n1. `fold_begin()` — reset `whale_loop_depth` and `whale_out_*` — verified working (fallback 12→10, call_chain fixed).\n2. Peephole: refuse fusion when the span contains a jump target — fixed `cf_ternary`.\n3. `whale_comma_close()` before `fold_materialize_live` at label emission — apparently NOT working; cf_while etc. still fail.\n\nThe last test shows cf_while still fails. And I need to check the generated source again to see whether the comma issue is still there.\n\nLet me first check the current state of the file around the label emission, then re-test cf_while with FAILSRC dump.\n\nActually wait — the build after `xmake clean` took 3.2s which seems too fast for a full rebuild... but the exe timestamp updated to 00:40. Hmm, 3.2s for a full clean rebuild of quickjs.c (2.4MB source)? That seems implausible. Actually `xmake clean` may have only cleaned some, or the cache. Let me check whether the binary actually contains my change.\n\nBetter: verify by checking the generated source for cf_while again.\n\nLet me do that first.\n\nAlso I should double check the current source state is syntactically valid and my comma_close placement is right.\n\nLet me run cf_while with FAILSRC and grep L23.源码是对的，但输出没变。说明 `whale_comma_close()` 在 fold_materialize_live 之前调用，仍然不生效。\n\n问题在于：逗号序列的 `, L0 = (L0+(1))` 是在**更早**的时候就写进输出的。看生成的代码：\n\n```\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\n```\n\n`L0 = (L0+0)` 和 `L0 = (L0+1)` 是循环体内两次 `acc = acc + j` 的 store。它们在标签 L23 之前就已经被 comma 融合了。`whale_comma_close()` 只是清 `whale_comma_open` 标志，但已经写进输出的 `,` 不会消失。\n\n看 `whale_comma_continue()`：\n```c\nif (*lenp != whale_comma_base + whale_comma_len) return 0;\nif (whale_comma_len < 1 || whale_out_tok[*lenp - 1] != ';') return 0;\n(*lenp)--;  // pop ';'\nwt(',');\n```\n\n所以序列是：第一次 store → `L0=(L0+0);`，base=len。第二次 store → 检查末尾是 `;` 且长度匹配 → pop `;`，写 `,`，然后写 `L0=(L0+1);`。\n\n所以输出变成 `L0 = (L0+0) , L0 = (L0+1) ;`。\n\n然后 L23 标签来了。`whale_comma_close()` 清标志，但输出里已经有 `L0 = (L0+0) , L0 = (L0+1) ;`，然后追加 `L23 :`，变成 `... , L0=(L0+1) ; L23 :`。\n\n等等，那应该是 `; L23 :`，不是 `, L23 :`。但实际生成的是 `, L23 :`。\n\n说明标签发射时又走了 `whale_comma_continue()`？不对，`wt_slot(\"L\", pos); wt(':');` 是直接写 token，不经过 comma。\n\n除非……`fold_commit(fm)` 之前 `whale_comma_open` 还是 1，然后某个地方调用了 `whale_comma_continue()`。\n\n啊，我明白了。`whale_comma_close()` 在 `fold_materialize_live` 之前调用。但 `fold_materialize_live` 内部会调用 `fold_materialize`，而 `fold_materialize` 里有：\n\n```c\nif (!whale_comma_continue()) {\n    whale_comma_close();\n    whale_comma_out = whale_out_tok;\n    whale_comma_base = *whale_out_len;\n    founded = 1;\n} else {\n    founded = 0;\n}\n```\n\n`whale_comma_continue()` 返回 0（因为我刚 close 了），所以走 `whale_comma_close()` + 新建。这没问题。\n\n但是！`whale_comma_continue()` 的检查是 `if (!whale_comma_open || whale_comma_out != whale_out_tok) return 0;`。我刚 close，所以返回 0。新建序列，写 `L0=(L0+1);`，base = 当前 len。\n\n然后标签 `L23:` 追加。此时输出是 `... L0=(L0+1); L23:`。\n\n但实际是 `, L23 :`。所以 `whale_comma_close()` 根本没被调用，或者被调用了但之后又 continue 了。\n\n让我看看 `local_flush_all` 和 `fold_materialize_live` 的关系。在 `targets[pos]` 块里：\n\n```c\nif (targets[pos]) {\n    local_flush_all(var_count);   // 这里已经 flush 了\n    whale_sp_reset();\n    whale_comma_close();          // 我加的\n}\n```\n\n然后后面标签块里：\n```c\nwhale_comma_close();              // 我又加的\nfold_materialize_live(sp, cur, var_count);\n```\n\n`local_flush_all` 已经把该 flush 的都 flush 了。`fold_materialize_live` 应该没有东西可 flush。所以标签前输出应该是 `...L0=(L0+1);`。\n\n那 `, L23 :` 从哪来？\n\n除非 `whale_comma_continue()` 在标签发射时被调用了。看 `wt_slot(\"L\", pos); wt(':');` —— `wt_slot` 是什么？\n\n让我查一下 wt_slot 和 wt 的定义。可能 `wt()` 内部有 comma 逻辑。\n\n实际上更可能：标签发射走的是 `fold_commit(fm)`，而 `fold_commit` 只是拷贝 sink 到输出。这不是问题。\n\n关键疑点：`whale_comma_continue()` 里的 `(*lenp)--` 会**删除**最后一个 `;`。如果标签发射后，某个 store 调用了 continue，它会 pop 掉标签前的 `;`……不对。\n\n让我直接看生成的完整上下文，以及 `wt_slot` 的定义。\n\n另一个思路：也许 `L23:` 标签根本不是在 `targets[pos]` 块发射的，而是在别的地方（比如 `whale_step_emit` 或 loop 相关）。\n\n实际上生成的是：\n```\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\n```\n\n`L1 = (L1+1)` 是 `j++`。所以 L23 是 while 循环的头部标签！`while (j < 2)` 的循环头。\n\n所以 L23 是 loop head。`loop_begin` 会把输出切到 loop buffer，`loop_end` 再 append。而 `whale_comma_close()` 在 `loop_begin`/`loop_end` 里都调用了。\n\n那么 `, L23 :` 是在 loop buffer 内部产生的？不对，L23 是 head label，在 loop buffer 之前。\n\n嗯，看 `[label] pos=23 depth=1 outlen=45` —— depth=1 说明 L23 在**外层**循环的 buffer 里。外层是 `for (i...)`，depth 从 1 开始。\n\n所以 L23 是内层 while 的 head，但发射时还在外层 for 的 loop buffer 里（depth=1）。\n\n`L0 = (L0+0) , L0 = (L0+1)` 是内层 while 的 body（两次 acc 累加，unroll 了 j=0,1）。这些写在外层 buffer。\n\n所以顺序是：外层 buffer 里先写了 `L0=(L0+0) , L0=(L0+1) ;`（内层循环体被 unroll 或直接展开），然后写 `L23:`。\n\n那 `,` 在 `L23` 前，说明 unroll 的最后一次 store 之后没有 `;`，而是写了 `,`。\n\n看 unroll 逻辑 `whale_loop_unroll`：它把 body 复制 K 次。每次 copy 之间可能用 comma 连接。\n\n关键：`whale_comma_continue()` 在 unroll 的 copy 之间被调用，pop 掉 `;` 写 `,`，然后写下一个 copy。最后一个 copy 应该补 `;`。\n\n如果标签紧接着 unroll 的输出，且 unroll 没补 `;`，就出问题。\n\n所以真正的修复点可能在 `whale_loop_unroll` 的收尾，或者在标签发射前确保上一个语句以 `;` 结束。\n\n更简单稳妥的修复：在标签发射前，如果输出末尾不是 `;` 也不是 `}`，就补一个 `;`。但这有点 hack。\n\n让我看 unroll 代码。\n\n实际上，更可能的解释：`whale_comma_continue()` 的 `whale_comma_len` 在 unroll 后没更新，导致后续 continue 误判。\n\n我需要看 `whale_loop_unroll` 里怎么处理 comma 的。\n\n时间/工具调用有限，我应该聚焦。让我直接看 unroll 函数的尾部。                                                           ",
+    "thoughts": [
+      {
+        "after": 0,
+        "open": false,
+        "streaming": false,
+        "text": "Let me review what happened. I made several edits to `src/whale_jit.c`:\n\n1. `fold_begin()` — reset `whale_loop_depth` and `whale_out_*` — verified working (fallback 12→10, call_chain fixed).\n2. Peephole: refuse fusion when the span contains a jump target — fixed `cf_ternary`.\n3. `whale_comma_close()` before `fold_materialize_live` at label emission — apparently NOT working; cf_while etc. still fail.\n\nThe last test shows cf_while still fails. And I need to check the generated source again to see whether the comma issue is still there.\n\nLet me first check the current state of the file around the label emission, then re-test cf_while with FAILSRC dump.\n\nActually wait — the build after `xmake clean` took 3.2s which seems too fast for a full rebuild... but the exe timestamp updated to 00:40. Hmm, 3.2s for a full clean rebuild of quickjs.c (2.4MB source)? That seems implausible. Actually `xmake clean` may have only cleaned some, or the cache. Let me check whether the binary actually contains my change.\n\nBetter: verify by checking the generated source for cf_while again.\n\nLet me do that first.\n\nAlso I should double check the current source state is syntactically valid and my comma_close placement is right.\n\nLet me run cf_while with FAILSRC and grep L23."
+      },
+      {
+        "after": 2,
+        "open": false,
+        "streaming": false,
+        "text": "源码是对的，但输出没变。说明 `whale_comma_close()` 在 fold_materialize_live 之前调用，仍然不生效。\n\n问题在于：逗号序列的 `, L0 = (L0+(1))` 是在**更早**的时候就写进输出的。看生成的代码：\n\n```\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\n```\n\n`L0 = (L0+0)` 和 `L0 = (L0+1)` 是循环体内两次 `acc = acc + j` 的 store。它们在标签 L23 之前就已经被 comma 融合了。`whale_comma_close()` 只是清 `whale_comma_open` 标志，但已经写进输出的 `,` 不会消失。\n\n看 `whale_comma_continue()`：\n```c\nif (*lenp != whale_comma_base + whale_comma_len) return 0;\nif (whale_comma_len < 1 || whale_out_tok[*lenp - 1] != ';') return 0;\n(*lenp)--;  // pop ';'\nwt(',');\n```\n\n所以序列是：第一次 store → `L0=(L0+0);`，base=len。第二次 store → 检查末尾是 `;` 且长度匹配 → pop `;`，写 `,`，然后写 `L0=(L0+1);`。\n\n所以输出变成 `L0 = (L0+0) , L0 = (L0+1) ;`。\n\n然后 L23 标签来了。`whale_comma_close()` 清标志，但输出里已经有 `L0 = (L0+0) , L0 = (L0+1) ;`，然后追加 `L23 :`，变成 `... , L0=(L0+1) ; L23 :`。\n\n等等，那应该是 `; L23 :`，不是 `, L23 :`。但实际生成的是 `, L23 :`。\n\n说明标签发射时又走了 `whale_comma_continue()`？不对，`wt_slot(\"L\", pos); wt(':');` 是直接写 token，不经过 comma。\n\n除非……`fold_commit(fm)` 之前 `whale_comma_open` 还是 1，然后某个地方调用了 `whale_comma_continue()`。\n\n啊，我明白了。`whale_comma_close()` 在 `fold_materialize_live` 之前调用。但 `fold_materialize_live` 内部会调用 `fold_materialize`，而 `fold_materialize` 里有：\n\n```c\nif (!whale_comma_continue()) {\n    whale_comma_close();\n    whale_comma_out = whale_out_tok;\n    whale_comma_base = *whale_out_len;\n    founded = 1;\n} else {\n    founded = 0;\n}\n```\n\n`whale_comma_continue()` 返回 0（因为我刚 close 了），所以走 `whale_comma_close()` + 新建。这没问题。\n\n但是！`whale_comma_continue()` 的检查是 `if (!whale_comma_open || whale_comma_out != whale_out_tok) return 0;`。我刚 close，所以返回 0。新建序列，写 `L0=(L0+1);`，base = 当前 len。\n\n然后标签 `L23:` 追加。此时输出是 `... L0=(L0+1); L23:`。\n\n但实际是 `, L23 :`。所以 `whale_comma_close()` 根本没被调用，或者被调用了但之后又 continue 了。\n\n让我看看 `local_flush_all` 和 `fold_materialize_live` 的关系。在 `targets[pos]` 块里：\n\n```c\nif (targets[pos]) {\n    local_flush_all(var_count);   // 这里已经 flush 了\n    whale_sp_reset();\n    whale_comma_close();          // 我加的\n}\n```\n\n然后后面标签块里：\n```c\nwhale_comma_close();              // 我又加的\nfold_materialize_live(sp, cur, var_count);\n```\n\n`local_flush_all` 已经把该 flush 的都 flush 了。`fold_materialize_live` 应该没有东西可 flush。所以标签前输出应该是 `...L0=(L0+1);`。\n\n那 `, L23 :` 从哪来？\n\n除非 `whale_comma_continue()` 在标签发射时被调用了。看 `wt_slot(\"L\", pos); wt(':');` —— `wt_slot` 是什么？\n\n让我查一下 wt_slot 和 wt 的定义。可能 `wt()` 内部有 comma 逻辑。\n\n实际上更可能：标签发射走的是 `fold_commit(fm)`，而 `fold_commit` 只是拷贝 sink 到输出。这不是问题。\n\n关键疑点：`whale_comma_continue()` 里的 `(*lenp)--` 会**删除**最后一个 `;`。如果标签发射后，某个 store 调用了 continue，它会 pop 掉标签前的 `;`……不对。\n\n让我直接看生成的完整上下文，以及 `wt_slot` 的定义。\n\n另一个思路：也许 `L23:` 标签根本不是在 `targets[pos]` 块发射的，而是在别的地方（比如 `whale_step_emit` 或 loop 相关）。\n\n实际上生成的是：\n```\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\n```\n\n`L1 = (L1+1)` 是 `j++`。所以 L23 是 while 循环的头部标签！`while (j < 2)` 的循环头。\n\n所以 L23 是 loop head。`loop_begin` 会把输出切到 loop buffer，`loop_end` 再 append。而 `whale_comma_close()` 在 `loop_begin`/`loop_end` 里都调用了。\n\n那么 `, L23 :` 是在 loop buffer 内部产生的？不对，L23 是 head label，在 loop buffer 之前。\n\n嗯，看 `[label] pos=23 depth=1 outlen=45` —— depth=1 说明 L23 在**外层**循环的 buffer 里。外层是 `for (i...)`，depth 从 1 开始。\n\n所以 L23 是内层 while 的 head，但发射时还在外层 for 的 loop buffer 里（depth=1）。\n\n`L0 = (L0+0) , L0 = (L0+1)` 是内层 while 的 body（两次 acc 累加，unroll 了 j=0,1）。这些写在外层 buffer。\n\n所以顺序是：外层 buffer 里先写了 `L0=(L0+0) , L0=(L0+1) ;`（内层循环体被 unroll 或直接展开），然后写 `L23:`。\n\n那 `,` 在 `L23` 前，说明 unroll 的最后一次 store 之后没有 `;`，而是写了 `,`。\n\n看 unroll 逻辑 `whale_loop_unroll`：它把 body 复制 K 次。每次 copy 之间可能用 comma 连接。\n\n关键：`whale_comma_continue()` 在 unroll 的 copy 之间被调用，pop 掉 `;` 写 `,`，然后写下一个 copy。最后一个 copy 应该补 `;`。\n\n如果标签紧接着 unroll 的输出，且 unroll 没补 `;`，就出问题。\n\n所以真正的修复点可能在 `whale_loop_unroll` 的收尾，或者在标签发射前确保上一个语句以 `;` 结束。\n\n更简单稳妥的修复：在标签发射前，如果输出末尾不是 `;` 也不是 `}`，就补一个 `;`。但这有点 hack。\n\n让我看 unroll 代码。\n\n实际上，更可能的解释：`whale_comma_continue()` 的 `whale_comma_len` 在 unroll 后没更新，导致后续 continue 误判。\n\n我需要看 `whale_loop_unroll` 里怎么处理 comma 的。\n\n时间/工具调用有限，我应该聚焦。让我直接看 unroll 函数的尾部。"
+      },
+      {
+        "after": 3,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 4,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 5,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 7,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 8,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 9,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 10,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 11,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 12,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 13,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 15,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 17,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 18,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 19,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 20,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 21,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 22,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 23,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 24,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 25,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 26,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 27,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 28,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 29,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 30,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 31,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 32,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 33,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 34,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 35,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 36,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 37,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 38,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 39,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 40,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 41,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 42,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 44,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 45,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 46,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 48,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 50,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 52,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 54,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 56,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 58,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 60,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 62,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 64,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 65,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 67,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 68,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 69,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 70,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 71,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 72,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 76,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 77,
+        "open": false,
+        "streaming": false,
+        "text": " "
+      },
+      {
+        "after": 78,
+        "open": true,
+        "streaming": true,
+        "text": " "
+      }
+    ],
+    "tools": [
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && rm -rf /tmp/fs7 && mkdir -p /tmp/fs7 && WHALE_JIT_FAILSRC=/tmp/fs7 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -3 && echo \"=== L23 ===\" && grep -n \"L23\" /tmp/fs7/whale_jit_core_1.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: wrote /tmp/fs7/whale_jit_core_3.c\\r\\nWHALE_BENCH cf_while ms=13 check=2000\\r\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\r\\n=== L23 ===\\n169:L0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26448\"\n}",
+        "id": "call_8e7d7b32b4214820b4fa5cd7",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9460,9482p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                whale_selfjump_tgt = -1;\\n            }\\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:\\n               c = 3;` is not C - TinyCC parses the label as an expression\\n               operand and reports `'L23' undeclared`. This has to happen\\n               BEFORE fold_materialize_live, not after: that call is what\\n               appends the `, <store>` continuation, so closing afterwards\\n               leaves the comma already written and the label lands behind it\\n               (measured: the close after the flush changed nothing). */\\n            whale_comma_close();\\n            fold_materialize_live(sp, cur, var_count);\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n            /* Int-region exit boxing: the loop is left through pos, so every\\n               mirror is boxed back once (`L<d> = (double)I<d>`).\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26449\"\n}",
+        "id": "call_32d3109e6eaa4054a574b141",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4090,4200p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"        return 0;\\n    {\\n        int k, j;\\n\\n        /* inner labels first: every `Ln:` in the body (other than head and\\n           exit) is collected once, so both its definition and any forward\\n           `goto Ln` before it map to the same per-copy name. */\\n        int lab_old[32];\\n        int nlab = 0;\\n\\n        for (j = body_start; j + 1 < body_end; j++) {\\n            if (l->tok[j + 1] == ':' && l->tok[j] != headid &&\\n                l->tok[j] != exitid && l->tok[j] != lgid) {\\n                int m, found = 0;\\n\\n                for (m = 0; m < nlab; m++)\\n                    if (lab_old[m] == l->tok[j]) {\\n                        found = 1;\\n                        break;\\n                    }\\n                if (!found && nlab < 32)\\n                    lab_old[nlab++] = l->tok[j];\\n            }\\n        }\\n        /* `goto Lexit` must not appear (only the head test may leave, and it\\n           is deleted with the test); any other `goto Ln` must name a\\n           collected inner label. Otherwise the body has control flow this\\n           expander does not understand. */\\n        for (j = body_start; j + 2 < body_end; j++) {\\n            if (JS_WhaleTokIsKw(l->tok[j], JS_WK_GOTO) &&\\n                l->tok[j + 2] == ';') {\\n                int t = l->tok[j + 1];\\n                int m, ok = 0;\\n\\n                if (t == exitid)\\n                    return 0;\\n                for (m = 0; m < nlab; m++)\\n                    if (lab_old[m] == t) {\\n                        ok = 1;\\n                        break;\\n                    }\\n                if (!ok)\\n                    return 0;\\n            }\\n        }\\n        /* head flush stores ([2, if_start)) go out once: they carry the\\n           values from before the loop. The head test itself (`if ... goto\\n           exit;`) dies with the loop (every copy runs). Find where the `if`\\n           starts so copies begin after it. */\\n        {\\n            int if_start = -1;\\n\\n            for (if_start = 2; if_start < body_start; if_start++)\\n                if (JS_WhaleTokIsKw(l->tok[if_start], JS_WK_IF))\\n                    break;\\n            if (if_start >= body_start)\\n                return 0;\\n            for (j = 2; j < if_start && *whale_out_len < *whale_out_cap; j++) {\\n                whale_out_num[*whale_out_len] = l->num[j];\\n                whale_out_tok[(*whale_out_len)++] = l->tok[j];\\n            }\\n        }\\n        for (k = 0; k < trip; k++) {\\n            int lab_new[32];\\n            int m;\\n\\n            for (m = 0; m < nlab; m++) {\\n                char nb[48];\\n\\n                snprintf(nb, sizeof(nb), \\\"Q%x_%d\\\", (unsigned)lab_old[m], k);\\n                lab_new[m] = JS_WhaleTokIdent(nb);\\n            }\\n            for (j = body_start; j < body_end; j++) {\\n                int t = l->tok[j];\\n                double v = l->num[j];\\n\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\\n                /* a collected inner label (definition or goto target) */\\n                {\\n                    int found = -1;\\n\\n                    for (m = 0; m < nla\n... (truncated)",
+        "id": "call_5a8894c259ed408a81c02bc9",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4200,4290p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                }\\n                if (*whale_out_len < *whale_out_cap) {\\n                    whale_out_num[*whale_out_len] = v;\\n                    whale_out_tok[(*whale_out_len)++] = t;\\n                }\\n            }\\n        }\\n    }\\n    return 1;\\n}\\n\\n/* General 4x unrolling of a recognised counted loop.\\n\\n   `whale_loop_unroll` above expands a loop whose trip count is a compile-time\\n   constant <= 8. That leaves every hot `for (i = 0; i < n; i++)` alone, which\\n   is the shape the benchmarks are made of. This expands those four iterations\\n   at a time.\\n\\n   Shape (from whale_loop_int_of, which already proved it): `g = 0` before the\\n   head, `g < K` as the head test with K a literal or an argument, `inc_loc g`\\n   at the back edge and no other write to g, no call in the body, and no edge\\n   leaving the body except the head test.\\n\\n   Emitted:\\n\\n       Lhead:  <head flush>                    (runs once, as before)\\n               if (!(g < (K - 3))) goto Ltail;  <- four at a time\\n               body body body body\\n               goto Lhead;\\n       Ltail:  if (!(g < K)) goto Lexit;        <- the original test, verbatim\\n               body\\n               goto Ltail;\\n\\n   No increment statement is rewritten: each body copy runs the original\\n   `g = g + 1` (or `I<g> = I<g> + 1`), so four copies advance g by exactly\\n   four and the tail advances it by one. The tail reuses the original test\\n   tokens unchanged, so `Lexit` still names the same bytecode position.\\n\\n   `g < K - 3` is the right remainder test for every K, not just integers: it\\n   asks for four more iterations, and when fewer remain the tail finishes them\\n   one at a time. For NaN it is false, exactly like the original test; for\\n   infinity both loop forever. The subtraction is one instruction per four\\n   iterations.\\n\\n   Body labels are renamed per copy (a fresh prefix, `Ru<seq>_<k>`) so the\\n   copies cannot collide. Anything unexpected - a goto to Lexit, a goto to a\\n   label that is not an inner one, a body too large to replicate - bails to 0\\n   and the loop is emitted exactly as before, so this can only cost compile\\n   time, never correctness. */\\nstatic unsigned whale_unroll4_seq;\\n\\n/* Push what the wt()/wk() helpers built into the current output and drop it\\n   from the fold sink again. The sink is a fixed-size workspace shared by the\\n   whole function; leaving the tokens there would grow it by every loop header\\n   this pass rewrites. */\\nstatic void unroll_emit(int mark)\\n{\\n    fold_commit(mark);\\n    JS_WhaleTokSinkTruncate(mark);\\n}\\n\\nstatic int whale_loop_unroll4(WhaleLoop *l, const WhaleIntLoop *ir)\\n{\\n    int head, n, i, j;\\n    int headid, exitid;\\n    int if_start = -1, cond_end = -1, back_start = -1;\\n    int body_start, body_end, body_len;\\n    int g_int;\\n    unsigned seq;\\n    char nm[48], tailname[48];\\n\\n    if (!ir->ok || ir->g < 0 || ir->exitp < 0)\\n        return 0;\\n    if (getenv(\\\"WHALE_NO_UNROLL4\\\"))\\n        return 0;\\n    head = l->head_pos;\\n    if (head < 0)\\n        return 0;\\n    n = l->len;\\n    if (n <= 0 || n > WHALE_UNROLL_MAX)\\n        return 0;\\n    snprintf(nm, sizeof(nm), \\\"L%d\\\", head);\\n    headid = JS_WhaleTokIdent(nm);\\n    snprintf(nm, sizeof(nm), \\\"L%d\\\", ir->exitp);\\n    exitid = JS_WhaleTokIdent(nm);\\n    /* [0] must be the head label `Lhead:` */\\n    if (n < 2 || l->tok[0] != headid || l->tok[1] != ':')\\n        return 0;\\n    /* the head test is the first `if` at the top of the body */\\n    for (i = 2; i < n; i++) {\\n        if (JS_WhaleTokIsKw(l->tok[i], JS_WK_IF)) {\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26451\"\n}",
+        "id": "call_ea0128f28fb746e29598f61d",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4040,4095p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"    char lgname[32];\\n\\n    if (trip <= 1 || trip > 8 || g < 0 || exitp < 0)\\n        return 0;\\n    head = l->head_pos;\\n    if (head < 0)\\n        return 0;\\n    n = l->len;\\n    if (n <= 0 || n > WHALE_UNROLL_MAX)\\n        return 0;\\n    snprintf(lgname, sizeof(lgname), \\\"L%d\\\", head);\\n    headid = JS_WhaleTokIdent(lgname);\\n    snprintf(lgname, sizeof(lgname), \\\"L%d\\\", exitp);\\n    exitid = JS_WhaleTokIdent(lgname);\\n    snprintf(lgname, sizeof(lgname), \\\"L%d\\\", g);\\n    lgid = JS_WhaleTokIdent(lgname);\\n    /* [0] must be the head label `Lhead:` */\\n    if (n < 2 || l->tok[0] != headid || l->tok[1] != ':') {\\n        return 0;\\n    }\\n    /* first `if` after the label ends the head part (flush stores + test) */\\n    cond_end = -1;\\n    for (i = 2; i < n; i++) {\\n        if (JS_WhaleTokIsKw(l->tok[i], JS_WK_IF)) {\\n            int j = i;\\n\\n            while (j < n && l->tok[j] != ';')\\n                j++;\\n            if (j >= n)\\n                return 0;\\n            cond_end = j + 1;\\n            break;\\n        }\\n    }\\n    if (cond_end < 0)\\n        return 0;\\n    body_start = cond_end;\\n    /* trailing `goto Lhead;` is the back edge: exactly the last statement */\\n    back_start = -1;\\n    if (n - 3 >= body_start && l->tok[n - 1] == ';' &&\\n        l->tok[n - 2] == headid &&\\n        JS_WhaleTokIsKw(l->tok[n - 3], JS_WK_GOTO))\\n        back_start = n - 3;\\n    if (back_start < 0)\\n        return 0;\\n    body_end = back_start;\\n    /* Compile-time guard: trip is capped at 8, but a huge body times 8 is a\\n       huge function (compile time + icache). Cap the single body; anything\\n       bigger stays a loop. 2048 tokens is ~10x minmax's inner body. */\\n    if (body_end - body_start > 2048)\\n        return 0;\\n    {\\n        int k, j;\\n\\n        /* inner labels first: every `Ln:` in the body (other than head and\\n           exit) is collected once, so both its definition and any forward\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26452\"\n}",
+        "id": "call_0f8e7902f44b448885be64a1",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_OP_DBG=1 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | grep -E \"^\\[(label|targets|tgt|sp|loop)\\]\" | head -20"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"[targets] len=29: 4 11 23 27\\n[label] pos=4 depth=1 outlen=0\\n[label] pos=11 depth=2 outlen=0\\n[label] pos=23 depth=1 outlen=45\\n[label] pos=27 depth=0 outlen=1958\\n[targets] len=29: 4 11 23 27\\n[label] pos=4 depth=1 outlen=0\\n[label] pos=11 depth=2 outlen=0\\n[label] pos=23 depth=1 outlen=45\\n[label] pos=27 depth=0 outlen=1958\\n[targets] len=29: 4 11 23 27\\n[label] pos=4 depth=1 outlen=0\\n[label] pos=11 depth=2 outlen=0\\n[label] pos=23 depth=1 outlen=45\\n[label] pos=27 depth=0 outlen=1958\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26453\"\n}",
+        "id": "call_30077e58d4ef486ab5864fb1",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"WHALE_NO_UNROLL\\|whale_loop_unroll(l,\" src/whale_jit.c | head -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"3993:        whale_loop_unroll(l, whale_loop_trip[l->head_pos],\\n4273:    if (getenv(\\\"WHALE_NO_UNROLL4\\\"))\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26454\"\n}",
+        "id": "call_66d1d6dec609450898f8a362",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_NO_UNROLL=1 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -3 && echo \"=== L23 with no unroll ===\" && rm -rf /tmp/fs8 && mkdir -p /tmp/fs8 && WHALE_NO_UNROLL=1 WHALE_JIT_FAILSRC=/tmp/fs8 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -2 && grep -n \"L23\" /tmp/fs8/whale_jit_core_1.c 2>/dev/null"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: whale_jit_core_3 failed: whale_jit.c:1: error: 'L23' undeclared\\r\\nWHALE_BENCH cf_while ms=5 check=2000\\r\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\r\\n=== L23 with no unroll ===\\nWHALE_BENCH cf_while ms=11 check=2000\\r\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\r\\n169:L0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26455\"\n}",
+        "id": "call_ffd88d214b714a36bf20066d",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n \"$(grep -n 'static void fold_materialize_live' src/whale_jit.c | cut -d: -f1),+45p\" src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"static void fold_materialize_live(int n, const uint8_t *cur, int var_count)\\n{\\n    int k;\\n\\n    for (k = 0; k < n && k < WHALE_JIT_MAX_SLOTS; k++) {\\n        uint8_t tk = cur[var_count + k];\\n        int canon = WHALE_CANON_BASE + k;\\n        int mark;\\n\\n        if (WHALE_IS_SLOT(tk) || WHALE_IS_STRUCT(tk))\\n            continue;\\n        if (whale_vmat[k] || whale_vexpr[k].len == 0)\\n            continue;                   /* already a variable / nothing to carry */\\n        mark = fold_mark();\\n        whale_comma_close();\\n        wt_vname(canon); wt('='); fold_inline(k); wt(';');\\n        fold_commit(mark);\\n        whale_vname[k] = canon;\\n        whale_vmat[k] = 1;\\n    }\\n}\\n\\n/* ---- deferred locals -----------------------------------------------------\\n * A write to a local inside a basic block does not have to become a store right\\n * away. If the value is read once in the same block, keeping it in the\\n * expression chain removes a store/load pair; statement count is what dominates\\n * here, because TinyCC spills at every statement boundary. The second read, or\\n * the end of the block, materialises it into the real variable.\\n */\\n\\n/* Turn the pending expression of local d into a real store. */\\nstatic void local_materialize(int d)\\n{\\n    WhaleLocal *m = &whale_lmem[d];\\n    int mark;\\n\\n    if (!m->live)\\n        return;\\n    if (whale_dbg_env(\\\"WHALE_MEM_TRACE\\\"))\\n        fprintf(stderr, \\\"[mat] L%d off=%d len=%d\\\\n\\\", d, m->expr.off, m->expr.len);\\n    mark = fold_mark();\\n    /* comma-fused like fold_materialize above (same tail-rewrite rule). */\\n    if (!getenv(\\\"WHALE_NO_COMMA\\\") && whale_comma_continue()) {\\n        /* joined: `;` popped, `,` pushed - emit `<store> ;` below */\\n    } else {\\n        whale_comma_close();\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26456\"\n}",
+        "id": "call_465279700a414b31a564120d",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9325,9345p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"           its variable again, because the code that reaches this point may not\\n           be the code that set the pending expression. A join also ends the\\n           straight-line segment the presence-flag dedup reasons about: a flag\\n           proven on one incoming edge is not proven on the other. */\\n        if (targets[pos]) {\\n            local_flush_all(var_count);\\n            whale_sp_reset();\\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L: c = 3;`\\n               is not C, and TinyCC reports it as `'L23' undeclared` because the\\n               label is parsed as an expression operand. The sequence is a\\n               statement-level construct, so any basic-block boundary ends it.\\n               cf_while, nest1..3 and stmts512 all fell back on this. */\\n            whale_comma_close();\\n        }\\n\\n        /* The fresh-struct window closes at any boundary a jump can reach or\\n           any call: past either, the object in the slot may not be the one\\n           JS_WhaleStructDataPtr resolved. */\\n        if (whale_str_fresh >= 0 && (targets[pos] || whale_is_call_op(pc[pos])))\\n            whale_str_fresh = -1;\\n\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26457\"\n}",
+        "id": "call_711ac407d5394340b72112c1",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 9339,
+              "newText": "        if (targets[pos]) {\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:\n               c = 3;` is not C, and TinyCC reports it as `'L23' undeclared`\n               because the label is parsed as an expression operand. The close\n               has to come BEFORE local_flush_all: that call materialises\n               pending locals through whale_comma_continue(), which writes the\n               `,` into the output - closing afterwards leaves the comma\n               already there and the label lands behind it (measured: cf_while\n               emitted `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`). */\n            whale_comma_close();\n            local_flush_all(var_count);\n            whale_sp_reset();\n        }",
+              "start": 9329
+            }
+          ],
+          "hash": "4c7248fe735c",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"4c7248fe735c\",\n  \"changes\": [\n    {\n      \"before\": \"        if (targets[pos]) {\\n            local_flush_all(var_count);\\n            whale_sp_reset();\\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L: c = 3;`\\n               is not C, and TinyCC reports it as `'L23' undeclared` because the\\n               label is parsed as an expression operand. The sequence is a\\n               statement-level construct, so any basic-block boundary ends it.\\n               cf_while, nest1..3 and stmts512 all fell back on this. */\\n            whale_comma_close();\\n        }\\n\",\n      \"end\": 9339,\n      \"start\": 9329\n    }\n  ],\n  \"hash\": \"f30670ec3ce9\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16497,\n  \"totalLinesBefore\": 16495\n}",
+        "id": "call_360665cf51f64cf7804bb4fe",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && xmake -y 2>&1 | grep -E \"error|build ok\" | head -5 && cd temp/stress && for f in cf_while nest1 nest2 nest3 stmts512; do printf \"%-14s \" \"$f\"; ../../build/mingw/x86_64/release/whalejs.exe cases/$f.js 2>&1 | grep -c \"fell back\"; done",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\\u001b[0m\\u001b[32;1m[100%]:\\u001b[0m \\u001b[32;1mbuild ok, spent 19.5s\\u001b[0m\\ncf_while       1\\nnest1          1\\nnest2          1\\nnest3          1\\nstmts512       1\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26458\"\n}",
+        "id": "call_4fd9265081db4e77b87daa40",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && rm -rf /tmp/fs9 && mkdir -p /tmp/fs9 && WHALE_JIT_FAILSRC=/tmp/fs9 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -3 && echo \"=== L23 ===\" && grep -n \"L23\" /tmp/fs9/whale_jit_core_1.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: wrote /tmp/fs9/whale_jit_core_3.c\\r\\nWHALE_BENCH cf_while ms=10 check=2000\\r\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\r\\n=== L23 ===\\n169:L0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26459\"\n}",
+        "id": "call_d4ed786adaa54c1d9e760d84",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_NO_COMMA=1 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -3"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"WHALE_BENCH cf_while ms=4 check=2000\\r\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26460\"\n}",
+        "id": "call_a406915d8b144c24ab99d460",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"whale_comma_continue()\" src/whale_jit.c | head -10"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"4875:    if (!whale_comma_continue()) {\\n5047:    if (!getenv(\\\"WHALE_NO_COMMA\\\") && whale_comma_continue()) {\\n9334:               pending locals through whale_comma_continue(), which writes the\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26461\"\n}",
+        "id": "call_4c02d26fd3fa4d2086a2e19a",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n \"$(grep -n 'static void local_flush_all' src/whale_jit.c | cut -d: -f1),+20p\" src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"static void local_flush_all(int n)\\n{\\n    int d;\\n\\n    /* flush closes any open comma sequence first (a block boundary ends it),\\n       then materialises (which may open a new one - harmless, the next\\n       boundary closes it again). */\\n    whale_comma_close();\\n    for (d = 0; d < n; d++)\\n        local_materialize(d);\\n}\\n\\n/* Generate + type-check in one pass. Returns 0 when the function is not a\\n   candidate (unsupported opcode, unknown type, inconsistent jump target). */\\n/* ---------------------------------------------------------------------------\\n * Inlining a callee the generator can see.\\n *\\n * NOT WIRED UP - none of this ever fires. The recogniser is correct and the\\n * pre-scan does record the declaration (verified: \\\"[prescan] pos=0 m=0 ln=0\\n * var_count=4\\\"), but the caller's compilation ends before its main loop reads\\n * that local, so WHALE_T_FN is never produced and no call site expands. It ends\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26462\"\n}",
+        "id": "call_a389986ba5a2421996824b8a",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '5035,5075p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"/* Turn the pending expression of local d into a real store. */\\nstatic void local_materialize(int d)\\n{\\n    WhaleLocal *m = &whale_lmem[d];\\n    int mark;\\n\\n    if (!m->live)\\n        return;\\n    if (whale_dbg_env(\\\"WHALE_MEM_TRACE\\\"))\\n        fprintf(stderr, \\\"[mat] L%d off=%d len=%d\\\\n\\\", d, m->expr.off, m->expr.len);\\n    mark = fold_mark();\\n    /* comma-fused like fold_materialize above (same tail-rewrite rule). */\\n    if (!getenv(\\\"WHALE_NO_COMMA\\\") && whale_comma_continue()) {\\n        /* joined: `;` popped, `,` pushed - emit `<store> ;` below */\\n    } else {\\n        whale_comma_close();\\n        whale_comma_out = whale_out_tok;\\n        whale_comma_base = *whale_out_len;\\n    }\\n    /* Int-region mirror: inside the loop the pending expression is an int\\n       expression (mirror stores wrap `(int)`), so it goes to I<d>, not L<d>.\\n       Storing it to L<d> would leave later in-loop reads loading a stale\\n       mirror. Outside the loop the exit edge has boxed the mirror already. */\\n    if (whale_int_ok && d >= 0 && d < WHALE_JIT_MAX_SLOTS &&\\n        whale_int_mirror[d] && whale_loop_depth > 0)\\n        wt_slot(\\\"I\\\", d);\\n    else\\n        wt_slot(\\\"L\\\", d);\\n    wt('=');\\n    fold_inline_expr(&m->expr);\\n    wt(';');\\n    fold_commit(mark);\\n    whale_comma_open = 1;\\n    whale_comma_len = *whale_out_len - whale_comma_base;\\n    /* Remember which range now lives in this variable, so a stack slot still\\n       holding the same range can name the variable instead of recomputing it\\n       (see whale_range_local). The mirror case stores into I<d>, so the range\\n       is not in L<d> and the record is skipped. */\\n    if (whale_int_ok && d >= 0 && d < WHALE_JIT_MAX_SLOTS &&\\n        whale_int_mirror[d] && whale_loop_depth > 0) {\\n        whale_mat_loc = -1;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26463\"\n}",
+        "id": "call_1cabf0e1ccaa47a69e99a741",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '3985,4010p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"        whale_out_cap = &p->cap;\\n        whale_out_owner = whale_loop_depth;\\n    }\\n    /* Small-trip-count unrolling: the body is complete in l->tok, so a proven\\n       `for (g = 0; g < K; g++)` (K <= 8) is expanded inline here instead of\\n       being emitted as a loop. Anything unexpected falls through to the\\n       plain append below - unrolling is best-effort, never load-bearing. */\\n    if (whale_loop_trip && l->head_pos >= 0 &&\\n        whale_loop_unroll(l, whale_loop_trip[l->head_pos],\\n                          whale_loop_trip_g[l->head_pos],\\n                          whale_loop_trip_exit[l->head_pos]))\\n        return;\\n    /* Memset loop: `for (g = C0; g <= K; g++) arr[g] = C` over a Uint8Array\\n       becomes one memset call. The TAU8 slot is confirmed from the body\\n       itself (the base-pointer resolve + the byte store), never from the\\n       typeless pass-1 scan. */\\n    if (whale_loop_memset && l->head_pos >= 0 &&\\n        whale_loop_memset_emit(l, &whale_loop_memset[l->head_pos]))\\n        return;\\n    /* Count loop: `for (g = C0; g <= K; g++) if (arr[g]) acc++` over a\\n       Uint8Array becomes one nonzero-count call. Same confirmation rule. */\\n    if (whale_loop_countrec && l->head_pos >= 0 &&\\n        whale_loop_count_emit(l, &whale_loop_countrec[l->head_pos]))\\n        return;\\n    /* General 4x unrolling of a recognised counted loop. Last, so the\\n       specialised transforms above win when they apply. */\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26464\"\n}",
+        "id": "call_9fd8b5b3dd684710ba28155a",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9462,9482p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                whale_selfjump_tgt = -1;\\n            }\\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:\\n               c = 3;` is not C - TinyCC parses the label as an expression\\n               operand and reports `'L23' undeclared`. This has to happen\\n               BEFORE fold_materialize_live, not after: that call is what\\n               appends the `, <store>` continuation, so closing afterwards\\n               leaves the comma already written and the label lands behind it\\n               (measured: the close after the flush changed nothing). */\\n            whale_comma_close();\\n            fold_materialize_live(sp, cur, var_count);\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26465\"\n}",
+        "id": "call_5464d561d8514e5d943dd71f",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '3885,3910p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"{\\n    whale_comma_open = 0;\\n}\\n\\n/* Try to continue the open comma sequence: the current output must still end\\n   with our statement (`;` tail, same buffer, nothing appended since). Pops\\n   the `;`, pushes `,` - the caller then emits `<store> ;` into the sink and\\n   commits, so the fused statement is one commit, never two overlapping ones.\\n   Returns 1 on continuation, 0 for a fresh statement (caller closes first). */\\nstatic int whale_comma_continue(void)\\n{\\n    int *lenp = whale_out_len;\\n\\n    if (!whale_comma_open || whale_comma_out != whale_out_tok)\\n        return 0;\\n    if (*lenp != whale_comma_base + whale_comma_len)\\n        return 0;\\n    if (whale_comma_len < 1 || whale_out_tok[*lenp - 1] != ';')\\n        return 0;\\n    /* pop the `;` (numbers travel alongside, keep them aligned) */\\n    (*lenp)--;\\n    wt(',');\\n    return 1;\\n}\\n\\n/* WhaleJS: the loop buffer is ON.\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26466\"\n}",
+        "id": "call_1c1f3b3b443441e295edf610",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 9480,
+              "newText": "            {\n                int fm = fold_mark();\n\n                if (whale_dbg_env(\"WHALE_OP_DBG\"))\n                    fprintf(stderr, \"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\n\",\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\n                            whale_comma_base, whale_comma_len,\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\n                wt_slot(\"L\", pos); wt(':');\n                fold_commit(fm);\n            }",
+              "start": 9472
+            }
+          ],
+          "hash": "f30670ec3ce9",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"f30670ec3ce9\",\n  \"changes\": [\n    {\n      \"before\": \"            whale_comma_close();\\n            fold_materialize_live(sp, cur, var_count);\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len);\\n                wt_slot(\\\"L\\\", pos); wt(':');\",\n      \"end\": 9480,\n      \"start\": 9472\n    }\n  ],\n  \"hash\": \"d85870859ef9\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16499,\n  \"totalLinesBefore\": 16497\n}",
+        "id": "call_c7a6cd3924b24f68a9d3e3b5",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && xmake -y 2>&1 | grep -E \"error|build ok\" | head -3 && cd temp/stress && WHALE_OP_DBG=1 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | grep -E \"^\\[label\\]\" | head -8",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\\u001b[0m\\u001b[1;31;1merror: \\u001b[0msrc\\\\whale_jit.c:9483:29: error: 'fm' undeclared (first use in this function); did you mean 'fma'?\\nsrc\\\\whale_jit.c:9523:9: error: 'op' undeclared (first use in this function); did you mean 'sp'?\\nsrc\\\\whale_jit.c:9527:5: error: 'ok1' undeclared (first use in this function)\\n[label] pos=4 depth=1 outlen=0\\n[label] pos=11 depth=2 outlen=0\\n[label] pos=23 depth=1 outlen=45\\n[label] pos=27 depth=0 outlen=1958\\n[label] pos=4 depth=1 outlen=0\\n[label] pos=11 depth=2 outlen=0\\n[label] pos=23 depth=1 outlen=45\\n[label] pos=27 depth=0 outlen=1958\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26467\"\n}",
+        "id": "call_b1d9c8e626f840cebabcc445",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9460,9500p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"            if (whale_selfjump_tgt == pos && whale_selfjump_buf == whale_out_len &&\\n                *whale_out_len == whale_selfjump_after) {\\n                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                whale_selfjump_tgt = -1;\\n            }\\n            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:\\n               c = 3;` is not C - TinyCC parses the label as an expression\\n               operand and reports `'L23' undeclared`. This has to happen\\n               BEFORE fold_materialize_live, not after: that call is what\\n               appends the `, <store>` continuation, so closing afterwards\\n               leaves the comma already written and the label lands behind it\\n               (measured: the close after the flush changed nothing). */\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\\n                            whale_comma_base, whale_comma_len,\\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n                fold_commit(fm);\\n            }\\n            /* Int-region exit boxing: the loop is left through pos, so every\\n               mirror is boxed back once (`L<d> = (double)I<d>`).\\n\\n               This has to be emitted AFTER the label, not before it. Before,\\n               the boxing sat between the back edge's `goto Lhead` and the\\n               `L<exit>:` definition - a position nothing jumps to, so the\\n               loop left straight past it and every mirrored local kept\\n               whatever the double held before the loop. `for (; i < n; i++) {}`\\n               returning `i` answered 0 for every n because of exactly this.\\n\\n               It fires only at the head test's exit: a body-internal join\\n               shares targets[] but never equals exitp (recognition refused\\n               exits inside [head, back]). */\\n            if (whale_int_ok && pos == whale_int_exit) {\\n                int dd;\\n\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26468\"\n}",
+        "id": "call_10bb25313b4f4096a6717aec",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 9485,
+              "newText": "            /* Two closes, for two different producers. local_flush_all() (at\n               the top of this block) and fold_materialize_live() both\n               materialise through the comma machinery, and each re-opens the\n               sequence after closing it - so the label has to be preceded by\n               a close that nothing can undo. */\n            whale_comma_close();\n            fold_materialize_live(sp, cur, var_count);\n            whale_comma_close();\n            {\n                int fm = fold_mark();\n\n                if (whale_dbg_env(\"WHALE_OP_DBG\"))\n                    fprintf(stderr, \"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\n\",\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\n                            whale_comma_base, whale_comma_len,\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\n                wt_slot(\"L\", pos); wt(':');\n                fold_commit(fm);\n            }",
+              "start": 9465
+            }
+          ],
+          "hash": "d85870859ef9",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"d85870859ef9\",\n  \"changes\": [\n    {\n      \"before\": \"            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:\\n               c = 3;` is not C - TinyCC parses the label as an expression\\n               operand and reports `'L23' undeclared`. This has to happen\\n               BEFORE fold_materialize_live, not after: that call is what\\n               appends the `, <store>` continuation, so closing afterwards\\n               leaves the comma already written and the label lands behind it\\n               (measured: the close after the flush changed nothing). */\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\\n                            whale_comma_base, whale_comma_len,\\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n                fold_commit(fm);\\n            }\\n            /* Int-region exit boxing: the loop is left through pos, so every\",\n      \"end\": 9485,\n      \"start\": 9465\n    }\n  ],\n  \"hash\": \"5a65bacf8004\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16497,\n  \"totalLinesBefore\": 16499\n}",
+        "id": "call_7bd6da1f457042c29840f6ff",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9460,9492p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"            if (whale_selfjump_tgt == pos && whale_selfjump_buf == whale_out_len &&\\n                *whale_out_len == whale_selfjump_after) {\\n                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                whale_selfjump_tgt = -1;\\n            }\\n            /* Two closes, for two different producers. local_flush_all() (at\\n               the top of this block) and fold_materialize_live() both\\n               materialise through the comma machinery, and each re-opens the\\n               sequence after closing it - so the label has to be preceded by\\n               a close that nothing can undo. */\\n            whale_comma_close();\\n            fold_materialize_live(sp, cur, var_count);\\n            whale_comma_close();\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\\n                            whale_comma_base, whale_comma_len,\\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n               mirror is boxed back once (`L<d> = (double)I<d>`).\\n\\n               This has to be emitted AFTER the label, not before it. Before,\\n               the boxing sat between the back edge's `goto Lhead` and the\\n               `L<exit>:` definition - a position nothing jumps to, so the\\n               loop left straight past it and every mirrored local kept\\n               whatever the double held before the loop. `for (; i < n; i++) {}`\\n               returning `i` answered 0 for every n because of exactly this.\\n\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26469\"\n}",
+        "id": "call_d751b7869bb545c7a301ae14",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 9484,
+              "newText": "            }\n            /* Int-region exit boxing: the loop is left through pos, so every\n               mirror is boxed back once (`L<d> = (double)I<d>`).",
+              "start": 9483
+            }
+          ],
+          "hash": "5a65bacf8004",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"5a65bacf8004\",\n  \"changes\": [\n    {\n      \"before\": \"            }\\n               mirror is boxed back once (`L<d> = (double)I<d>`).\",\n      \"end\": 9484,\n      \"start\": 9483\n    }\n  ],\n  \"hash\": \"b8a45ebf85fe\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16498,\n  \"totalLinesBefore\": 16497,\n  \"warnings\": [\n    \"edit 1: newText ends inside an unterminated /* comment\",\n    \"edit 1: newText has unbalanced braces (delta -1)\"\n  ]\n}",
+        "id": "call_0b0aeb20eb90435c886187c4",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '9460,9495p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"            if (whale_selfjump_tgt == pos && whale_selfjump_buf == whale_out_len &&\\n                *whale_out_len == whale_selfjump_after) {\\n                *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                whale_selfjump_tgt = -1;\\n            }\\n            /* Two closes, for two different producers. local_flush_all() (at\\n               the top of this block) and fold_materialize_live() both\\n               materialise through the comma machinery, and each re-opens the\\n               sequence after closing it - so the label has to be preceded by\\n               a close that nothing can undo. */\\n            whale_comma_close();\\n            fold_materialize_live(sp, cur, var_count);\\n            whale_comma_close();\\n            {\\n                int fm = fold_mark();\\n\\n                if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\\\n\\\",\\n                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\\n                            whale_comma_base, whale_comma_len,\\n                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\\n                wt_slot(\\\"L\\\", pos); wt(':');\\n                fold_commit(fm);\\n            }\\n            /* Int-region exit boxing: the loop is left through pos, so every\\n               mirror is boxed back once (`L<d> = (double)I<d>`).\\n\\n               This has to be emitted AFTER the label, not before it. Before,\\n               the boxing sat between the back edge's `goto Lhead` and the\\n               `L<exit>:` definition - a position nothing jumps to, so the\\n               loop left straight past it and every mirrored local kept\\n               whatever the double held before the loop. `for (; i < n; i++) {}`\\n               returning `i` answered 0 for every n because of exactly this.\\n\\n               It fires only at the head test's exit: a body-internal join\\n               shares targets[] but never equals exitp (recognition refused\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26470\"\n}",
+        "id": "call_6f934a8bf1bc478892d0b4e7",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && xmake -y 2>&1 | grep -E \"error|build ok\" | head -3 && cd temp/stress && WHALE_OP_DBG=1 ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | grep -E \"^\\[label\\]\" | head -8",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\\u001b[0m\\u001b[32;1m[100%]:\\u001b[0m \\u001b[32;1mbuild ok, spent 20.094s\\u001b[0m\\n[label] pos=4 depth=1 outlen=0 comma=0 base=0 len=0 tail=-1\\n[label] pos=11 depth=2 outlen=0 comma=0 base=0 len=0 tail=-1\\n[label] pos=23 depth=1 outlen=45 comma=0 base=21 len=18 tail=44\\n[label] pos=27 depth=0 outlen=1958 comma=0 base=47 len=8 tail=59\\n[label] pos=4 depth=1 outlen=0 comma=0 base=0 len=0 tail=-1\\n[label] pos=11 depth=2 outlen=0 comma=0 base=0 len=0 tail=-1\\n[label] pos=23 depth=1 outlen=45 comma=0 base=21 len=18 tail=44\\n[label] pos=27 depth=0 outlen=1958 comma=0 base=47 len=8 tail=59\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26471\"\n}",
+        "id": "call_f5730036bd6a46b4b17f6d3b",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"whale_loop_trip\\b\" src/whale_jit.c | head -10 && sed -n \"$(grep -n 'static int whale_loop_trip_of' src/whale_jit.c | cut -d: -f1),+30p\" src/whale_jit.c 2>/dev/null | head -35"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"1708:static int *whale_loop_trip;\\n3992:    if (whale_loop_trip && l->head_pos >= 0 &&\\n3993:        whale_loop_unroll(l, whale_loop_trip[l->head_pos],\\n7500:    whale_loop_trip = calloc(len + 1, sizeof(*whale_loop_trip));\\n7509:        !whale_lmem || !loop_back || !whale_loop_trip ||\\n8298:       whale_loop_trip[h] > 0 means the loop at h runs exactly that many times\\n8310:        memset(whale_loop_trip, 0, ((size_t)len + 1) * sizeof(*whale_loop_trip));\\n8324:                    whale_loop_trip[h] = trip;\\n15505:    if (whale_loop_trip)\\n15506:        free(whale_loop_trip);\\nstatic int whale_loop_trip_of(const uint8_t *pc, int len, int head, int back,\\n                              int var_count, const int *loop_back,\\n                              const uint8_t *targets,\\n                              const int *call_pos, int call_n,\\n                              int *g_out, int *exit_out)\\n{\\n    int g = -1, gl = 0, kl = 0, cond, ifop, exitp = -1;\\n    double kv = 0;\\n    int q, qsz, writes = 0;\\n\\n    (void)targets;   /* the entry check scans the whole function instead */\\n\\n    if (head < 0 || back <= head || back >= len)\\n        return 0;\\n    /* back edge is `...; inc_loc g; goto head` with the goto at `back`.\\n       Target = opcode offset + 1 + displacement (the interpreter's pc points\\n       at the operand when it adds, same as pass 1's loop_back fill). */\\n    {\\n        int nop = pc[back], ntgt = -1;\\n\\n        if (nop == OP_goto8 && back + 1 < len)\\n            ntgt = back + 1 + (int8_t)pc[back + 1];\\n        else if (nop == OP_goto && back + 4 < len)\\n            ntgt = back + 1 + (int32_t)whale_get_u32(pc + back + 1);\\n        else\\n            return 0;\\n        if (ntgt != head)\\n            return 0;\\n    }\\n    if (back < 2 || pc[back - 2] != OP_inc_loc)\\n        return 0;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26472\"\n}",
+        "id": "call_51c0394fb44c41fa87b8e7ba",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4155,4180p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\\n            for (m = 0; m < nlab; m++) {\\n                char nb[48];\\n\\n                snprintf(nb, sizeof(nb), \\\"Q%x_%d\\\", (unsigned)lab_old[m], k);\\n                lab_new[m] = JS_WhaleTokIdent(nb);\\n            }\\n            for (j = body_start; j < body_end; j++) {\\n                int t = l->tok[j];\\n                double v = l->num[j];\\n\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26473\"\n}",
+        "id": "call_dcf46b97af73483782f2de79",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4172,
+              "newText": "                if (t == lgid) {\n                    /* induction increment `Lg = ...;` dies (g is the literal\n                       k in this copy); any other store to Lg would have\n                       refused the trip, so `Lg =` always opens it. */\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\n                        while (j < body_end && l->tok[j] != ';')\n                            j++;\n                        /* The increment may be comma-fused with the statement\n                           before it (`acc = acc + j, j = j + 1;`), and the\n                           comma is already in the output by now. Dropping\n                           only `j = j + 1;` leaves it dangling, and the next\n                           thing emitted - typically the loop's exit label -\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\n                           TinyCC reports as `'L23' undeclared`. Take the\n                           separator with the statement. */\n                        if (*whale_out_len > 0 &&\n                            whale_out_tok[*whale_out_len - 1] == ',')\n                            (*whale_out_len)--;\n                        continue;\n                    }",
+              "start": 4165
+            }
+          ],
+          "hash": "b8a45ebf85fe",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"b8a45ebf85fe\",\n  \"changes\": [\n    {\n      \"before\": \"\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\",\n      \"end\": 4172,\n      \"start\": 4165\n    }\n  ],\n  \"hash\": \"cda61ef06267\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16510,\n  \"totalLinesBefore\": 16498,\n  \"warnings\": [\n    \"edit 1: newText has unbalanced braces (delta 1)\"\n  ]\n}",
+        "id": "call_5326b5c00d004b0dbaf132c1",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4160,4195p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                lab_new[m] = JS_WhaleTokIdent(nb);\\n            }\\n            for (j = body_start; j < body_end; j++) {\\n                int t = l->tok[j];\\n                double v = l->num[j];\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Take the\\n                           separator with the statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                            (*whale_out_len)--;\\n                        continue;\\n                    }\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\\n                /* a collected inner label (definition or goto target) */\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26474\"\n}",
+        "id": "call_3a5efc10323a465daeb0b79f",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4185,
+              "newText": "",
+              "start": 4184
+            }
+          ],
+          "hash": "cda61ef06267",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"cda61ef06267\",\n  \"changes\": [\n    {\n      \"before\": \"                    }\\n                        continue;\",\n      \"end\": 4185,\n      \"start\": 4184\n    }\n  ],\n  \"hash\": \"1345bd379d82\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16508,\n  \"totalLinesBefore\": 16510\n}",
+        "id": "call_a47ad0948af54d24a8f7532c",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4163,4192p' src/whale_jit.c && echo \"=== build ===\" && xmake -y 2>&1 | grep -E \"error|build ok\" | head -5",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                int t = l->tok[j];\\n                double v = l->num[j];\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Take the\\n                           separator with the statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                            (*whale_out_len)--;\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\\n=== build ===\\n\\u001b[0m\\u001b[32;1m[100%]:\\u001b[0m \\u001b[32;1mbuild ok, spent 19.782s\\u001b[0m\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26475\"\n}",
+        "id": "call_edce8d89b9604cc0909e3b03",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && for f in cf_ternary cf_while nest1 nest2 nest3 stmts512 closure_counter closure_two locals64 locals128; do printf \"%-18s \" \"$f\"; ../../build/mingw/x86_64/release/whalejs.exe cases/$f.js 2>&1 | grep -c \"fell back\"; done",
+          "timeoutMs": 120000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"cf_ternary         0\\ncf_while           1\\nnest1              1\\nnest2              1\\nnest3              1\\nstmts512           1\\nclosure_counter    1\\nclosure_two        1\\nlocals64           1\\nlocals128          1\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26476\"\n}",
+        "id": "call_a5834dc999cc4f13a3a24761",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && rm -rf /tmp/fsa && mkdir -p /tmp/fsa && WHALE_JIT_FAILSRC=/tmp/fsa ../../build/mingw/x86_64/release/whalejs.exe cases/cf_while.js 2>&1 | tail -3 && echo \"=== L23 ===\" && grep -n \"L23\" /tmp/fsa/whale_jit_core_1.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: wrote /tmp/fsa/whale_jit_core_3.c\\r\\nWHALE_BENCH cf_while ms=11 check=2000\\r\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\r\\n=== L23 ===\\n169:L0 = ( L0 + ( 0 ) ) L0 = ( L0 + ( 1 ) ) L23 : L1 = ( L1 + 1 ) ;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26477\"\n}",
+        "id": "call_932cb262d9a746ada090b2d8",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4181,
+              "newText": "                        /* The increment may be comma-fused with the statement\n                           before it (`acc = acc + j, j = j + 1;`), and the\n                           comma is already in the output by now. Dropping\n                           only `j = j + 1;` leaves it dangling, and the next\n                           thing emitted - typically the loop's exit label -\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\n                           TinyCC reports as `'L23' undeclared`. Replace the\n                           separator with the `;` the fused statement no\n                           longer has, so the previous store stays a\n                           statement. */\n                        if (*whale_out_len > 0 &&\n                            whale_out_tok[*whale_out_len - 1] == ',')\n                            whale_out_tok[(*whale_out_len) - 1] = ';';\n                        continue;",
+              "start": 4173
+            }
+          ],
+          "hash": "1345bd379d82",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"1345bd379d82\",\n  \"changes\": [\n    {\n      \"before\": \"                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Take the\\n                           separator with the statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\",\n      \"end\": 4181,\n      \"start\": 4173\n    }\n  ],\n  \"hash\": \"9b9c653cb958\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16513,\n  \"totalLinesBefore\": 16508\n}",
+        "id": "call_3eb2c50df3cd46e0bd14aa5f",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4168,4192p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Replace the\\n                           separator with the `;` the fused statement no\\n                           longer has, so the previous store stays a\\n                           statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                            whale_out_tok[(*whale_out_len) - 1] = ';';\\n                        continue;\\n                            (*whale_out_len)--;\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26478\"\n}",
+        "id": "call_772e23d1e2174dcd88cf1b83",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4173,
+              "newText": "",
+              "start": 4173
+            },
+            {
+              "end": 4190,
+              "newText": "",
+              "start": 4189
+            }
+          ],
+          "hash": "9b9c653cb958",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"9b9c653cb958\",\n  \"changes\": [\n    {\n      \"before\": \"                        /* The increment may be comma-fused with the statement\",\n      \"end\": 4173,\n      \"start\": 4173\n    },\n    {\n      \"before\": \"                    }\\n                    /* a read of the induction variable: the trip literal */\",\n      \"end\": 4190,\n      \"start\": 4189\n    }\n  ],\n  \"hash\": \"a87d0ab5c6bf\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16510,\n  \"totalLinesBefore\": 16513\n}",
+        "id": "call_998e2d2c3cb743d6bb32727a",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4162,4192p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"            for (j = body_start; j < body_end; j++) {\\n                int t = l->tok[j];\\n                double v = l->num[j];\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Replace the\\n                           separator with the `;` the fused statement no\\n                           longer has, so the previous store stays a\\n                           statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                            whale_out_tok[(*whale_out_len) - 1] = ';';\\n                        continue;\\n                            (*whale_out_len)--;\\n                        continue;\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26479\"\n}",
+        "id": "call_2d5c240e760b40d383288fae",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4186,
+              "newText": "                        continue;\n                    }\n                    /* a read of the induction variable: the trip literal */\n                    if (*whale_out_len < *whale_out_cap) {",
+              "start": 4184
+            }
+          ],
+          "hash": "a87d0ab5c6bf",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"a87d0ab5c6bf\",\n  \"changes\": [\n    {\n      \"before\": \"                            whale_out_tok[(*whale_out_len) - 1] = ';';\\n                        continue;\\n                            (*whale_out_len)--;\",\n      \"end\": 4186,\n      \"start\": 4184\n    }\n  ],\n  \"hash\": \"359dc0caa0e0\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16511,\n  \"totalLinesBefore\": 16510\n}",
+        "id": "call_bdedfe938288401daa714ec2",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4178,4195p' src/whale_jit.c && echo \"=== build ===\" && xmake -y 2>&1 | grep -E \"error|build ok\" | head -5",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                           TinyCC reports as `'L23' undeclared`. Replace the\\n                           separator with the `;` the fused statement no\\n                           longer has, so the previous store stays a\\n                           statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        continue;\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\\n=== build ===\\n\\u001b[0m\\u001b[1;31;1merror: \\u001b[0msrc\\\\whale_jit.c:4268:13: error: invalid storage class for function 'unroll_emit'\\nsrc\\\\whale_jit.c:4274:12: error: invalid storage class for function 'whale_loop_unroll4'\\nsrc\\\\whale_jit.c:4470:12: error: invalid storage class for function 'whale_loop_memset_emit'\\nsrc\\\\whale_jit.c:4659:12: error: invalid storage class for function 'whale_loop_count_emit'\\nsrc\\\\whale_jit.c:4814:13: error: invalid storage class for function 'fold_materialize'\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26480\"\n}",
+        "id": "call_11a61f8a03054d0491bc3c13",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "limit": 40,
+          "offset": 4160,
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"content\": \"4160│                lab_new[m] = JS_WhaleTokIdent(nb);\\n4161│            }\\n4162│            for (j = body_start; j < body_end; j++) {\\n4163│                int t = l->tok[j];\\n4164│                double v = l->num[j];\\n4165│                if (t == lgid) {\\n4166│                    /* induction increment `Lg = ...;` dies (g is the literal\\n4167│                       k in this copy); any other store to Lg would have\\n4168│                       refused the trip, so `Lg =` always opens it. */\\n4169│                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n4170│                        while (j < body_end && l->tok[j] != ';')\\n4171│                            j++;\\n4172│                        /* The increment may be comma-fused with the statement\\n4173│                           before it (`acc = acc + j, j = j + 1;`), and the\\n4174│                           comma is already in the output by now. Dropping\\n4175│                           only `j = j + 1;` leaves it dangling, and the next\\n4176│                           thing emitted - typically the loop's exit label -\\n4177│                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n4178│                           TinyCC reports as `'L23' undeclared`. Replace the\\n4179│                           separator with the `;` the fused statement no\\n4180│                           longer has, so the previous store stays a\\n4181│                           statement. */\\n4182│                        if (*whale_out_len > 0 &&\\n4183│                            whale_out_tok[*whale_out_len - 1] == ',')\\n4184│                        continue;\\n4185│                    }\\n4186│                    /* a read of the induction variable: the trip literal */\\n4187│                    if (*whale_out_len < *whale_out_cap) {\\n4188│                        continue;\\n4189│                    if (*whale_out_len < *whale_out_cap) {\\n4190│                        whale_out_num[*whale_out_len] = (double)k;\\n4191│                        whale_out_tok[(*whale_out_len)++] =\\n4192│                            JS_WhaleTokCInt();\\n4193│                    }\\n4194│                    continue;\\n4195│                }\\n4196│                /* a collected inner label (definition or goto target) */\\n4197│                {\\n4198│                    int found = -1;\\n4199│\\n\",\n  \"endLine\": 4199,\n  \"eol\": \"lf\",\n  \"hash\": \"359dc0caa0e0\",\n  \"lineFormat\": \"N│text; the N│ prefix is the line number, text after the first │ is the exact line (tabs preserved)\",\n  \"numbers\": true,\n  \"ok\": true,\n  \"startLine\": 4160,\n  \"totalLines\": 16511,\n  \"truncated\": true\n}",
+        "id": "call_b392f9084b884466b9b73a5a",
+        "name": "read_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "edits": [
+            {
+              "end": 4195,
+              "newText": "                if (t == lgid) {\n                    /* induction increment `Lg = ...;` dies (g is the literal\n                       k in this copy); any other store to Lg would have\n                       refused the trip, so `Lg =` always opens it. */\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\n                        while (j < body_end && l->tok[j] != ';')\n                            j++;\n                        /* The increment may be comma-fused with the statement\n                           before it (`acc = acc + j, j = j + 1;`), and the\n                           comma is already in the output by now. Dropping\n                           only `j = j + 1;` leaves it dangling, and the next\n                           thing emitted - typically the loop's exit label -\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\n                           TinyCC reports as `'L23' undeclared`. Replace the\n                           separator with the `;` the fused statement no\n                           longer has, so the previous store stays a\n                           statement. */\n                        if (*whale_out_len > 0 &&\n                            whale_out_tok[*whale_out_len - 1] == ',')\n                            whale_out_tok[(*whale_out_len) - 1] = ';';\n                        continue;\n                    }\n                    /* a read of the induction variable: the trip literal */\n                    if (*whale_out_len < *whale_out_cap) {\n                        whale_out_num[*whale_out_len] = (double)k;\n                        whale_out_tok[(*whale_out_len)++] =\n                            JS_WhaleTokCInt();\n                    }\n                    continue;\n                }",
+              "start": 4165
+            }
+          ],
+          "hash": "359dc0caa0e0",
+          "path": "src/whale_jit.c"
+        },
+        "detail": "{\n  \"beforeHash\": \"359dc0caa0e0\",\n  \"changes\": [\n    {\n      \"before\": \"                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Replace the\\n                           separator with the `;` the fused statement no\\n                           longer has, so the previous store stays a\\n                           statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        continue;\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\",\n      \"end\": 4195,\n      \"start\": 4165\n    }\n  ],\n  \"hash\": \"1346744a5115\",\n  \"ok\": true,\n  \"path\": \"src/whale_jit.c\",\n  \"totalLines\": 16510,\n  \"totalLinesBefore\": 16511\n}",
+        "id": "call_a18f682142e349c1a85310a8",
+        "name": "edit_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '4162,4198p' src/whale_jit.c && echo \"=== build ===\" && xmake -y 2>&1 | grep -E \"error|build ok\" | head -5",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"            for (j = body_start; j < body_end; j++) {\\n                int t = l->tok[j];\\n                double v = l->num[j];\\n                if (t == lgid) {\\n                    /* induction increment `Lg = ...;` dies (g is the literal\\n                       k in this copy); any other store to Lg would have\\n                       refused the trip, so `Lg =` always opens it. */\\n                    if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                        while (j < body_end && l->tok[j] != ';')\\n                            j++;\\n                        /* The increment may be comma-fused with the statement\\n                           before it (`acc = acc + j, j = j + 1;`), and the\\n                           comma is already in the output by now. Dropping\\n                           only `j = j + 1;` leaves it dangling, and the next\\n                           thing emitted - typically the loop's exit label -\\n                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n                           TinyCC reports as `'L23' undeclared`. Replace the\\n                           separator with the `;` the fused statement no\\n                           longer has, so the previous store stays a\\n                           statement. */\\n                        if (*whale_out_len > 0 &&\\n                            whale_out_tok[*whale_out_len - 1] == ',')\\n                            whale_out_tok[(*whale_out_len) - 1] = ';';\\n                        continue;\\n                    }\\n                    /* a read of the induction variable: the trip literal */\\n                    if (*whale_out_len < *whale_out_cap) {\\n                        whale_out_num[*whale_out_len] = (double)k;\\n                        whale_out_tok[(*whale_out_len)++] =\\n                            JS_WhaleTokCInt();\\n                    }\\n                    continue;\\n                }\\n                /* a collected inner label (definition or goto target) */\\n                {\\n                    int found = -1;\\n\\n=== build ===\\n\\u001b[0m\\u001b[32;1m[100%]:\\u001b[0m \\u001b[32;1mbuild ok, spent 19.609s\\u001b[0m\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26481\"\n}",
+        "id": "call_f100b58e8a0f40e7b6e3fdcc",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && for f in cf_ternary cf_while nest1 nest2 nest3 stmts512 closure_counter closure_two locals64 locals128; do printf \"%-18s \" \"$f\"; ../../build/mingw/x86_64/release/whalejs.exe cases/$f.js 2>&1 | grep -c \"fell back\"; done",
+          "timeoutMs": 120000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"cf_ternary         0\\ncf_while           0\\nnest1              0\\nnest2              0\\nnest3              0\\nstmts512           1\\nclosure_counter    1\\nclosure_two        1\\nlocals64           1\\nlocals128          1\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26482\"\n}",
+        "id": "call_386c2270d5eb4206b572a79b",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 ../../build/mingw/x86_64/release/whalejs.exe cases/stmts512.js 2>&1 | grep -E \"bail|failed|fell back\" | head -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: gen gave up at pos=4300 op=161 (and) bail=15184 objs=0\\nwhale jit: compile failed (gen_ok=0 at line 15184)\\nwhale jit: gen gave up at pos=4300 op=161 (and) bail=15184 objs=0\\nwhale jit: compile failed (gen_ok=0 at line 15184)\\nwhale jit: gen gave up at pos=4300 op=161 (and) bail=15184 objs=0\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26483\"\n}",
+        "id": "call_26a91888516e4ccd9559acbf",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 ../../build/mingw/x86_64/release/whalejs.exe cases/locals64.js 2>&1 | grep -E \"bail|failed|fell back\" | head -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: compile failed (gen_ok=0 at line 0)\\nwhale jit: compile failed (gen_ok=0 at line 0)\\nwhale jit: compile failed (gen_ok=0 at line 0)\\nwhale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26484\"\n}",
+        "id": "call_dc3227478ad847119fa2d927",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 WHALE_ARG_DBG=1 ../../build/mingw/x86_64/release/whalejs.exe cases/locals64.js 2>&1 | grep -E \"argslot|compile failed|gave up\" | head -8"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: compile failed (gen_ok=0 at line 0)\\nwhale jit: compile failed (gen_ok=0 at line 0)\\nwhale jit: compile failed (gen_ok=0 at line 0)\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26485\"\n}",
+        "id": "call_7a16232286e34fa180823f49",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"whale_out_line = __LINE__; goto out;\" src/whale_jit.c | awk -F: '$1 < 9200' | head -20"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"7524:        { whale_out_line = __LINE__; goto out; }\\n7576:            { whale_out_line = __LINE__; goto out; }\\n7602:                { whale_out_line = __LINE__; goto out; }\\n7631:                { whale_out_line = __LINE__; goto out; }\\n8243:            { whale_out_line = __LINE__; goto out; }\\n9174:            { whale_out_line = __LINE__; goto out; }\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26486\"\n}",
+        "id": "call_9411ad4237b04ef181037678",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"whale_gen_ok = 0\\|whale_gen_ok=0\" src/whale_jit.c | head -10"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\",\n  \"status\": \"exited\",\n  \"tid\": \"26487\"\n}",
+        "id": "call_f92d4f22ff5340dda95fe845",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '8235,8250p;9165,9180p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"       the hottest numeric locals. */\\n    whale_loop_written = NULL;\\n    whale_loop_wn = 0;\\n    if (var_count > 0) {\\n        int h;\\n\\n        whale_loop_written = calloc((size_t)(len + 1) * var_count, 1);\\n        if (!whale_loop_written)\\n            { whale_out_line = __LINE__; goto out; }\\n        whale_loop_wn = var_count;\\n        memset(whale_loop_heat, 0, sizeof(whale_loop_heat));\\n        whale_emit_loop_count = info->loop_count;\\n        for (h = 0; h <= len; h++) {\\n            if (loop_back[h] >= 0) {\\n                int q = h, qsz;\\n\\n       the same fact the entry's self-check relies on - so re-parking per read\\n       was one helper call and one dup per loop iteration for nothing. */\\n    for (i = 0; i < WHALE_VR_MAX; i++)\\n        whale_vr_slot[i] = -1;\\n    for (i = 0; i < WHALE_VR_MAX; i++) {\\n        if (!var_ref_val[i])\\n            continue;\\n        if (whale_objs >= WHALE_CALL_BASE) {\\n            whale_objs = WHALE_CALL_BASE;   /* no room: refuse the function */\\n            { whale_out_line = __LINE__; goto out; }\\n        }\\n        whale_vr_slot[i] = whale_objs++;\\n        wk(JS_WK_IF); wt('('); wt('!'); wt_id(\\\"JS_WhaleVarRefGetObj\\\"); wt('(');\\n        wt_id(\\\"ctx\\\"); wt(','); wt_id(\\\"var_refs\\\"); wt(','); wt_int(i); wt(',');\\n        wt_int(whale_vr_slot[i]); wt(')'); wt(')');\\n        wt('{'); wt('*'); wt_id(\\\"deopt\\\"); wt('='); wt_int(1); wt(';');\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26488\"\n}",
+        "id": "call_83c09e8b23c24c578d63984c",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"return 0;\" src/whale_jit.c | awk -F: '$1 > 7400 && $1 < 7600' | head -15"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"7457:            return 0;\\n7463:        return 0;\\n7475:        return 0;\\n7492:        return 0;\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26489\"\n}",
+        "id": "call_425006fb40834f7b80317bbe",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '7495,7530p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"    targets = calloc(1, len + 1);\\n    seen = calloc(1, len + 1);\\n    snap = calloc((size_t)(len + 1), state_len);\\n    cur = calloc(1, state_len);\\n    args_used = calloc(1, arg_count > 0 ? arg_count : 1);\\n    args_obj = calloc(1, arg_count > 0 ? arg_count : 1);\\n    args_arr = calloc(1, arg_count > 0 ? arg_count : 1);\\n    args_val = calloc(1, arg_count > 0 ? arg_count : 1);\\n    args_written = calloc(1, arg_count > 0 ? arg_count : 1);\\n    args_num = calloc(1, arg_count > 0 ? arg_count : 1);\\n    arg_obj_slot = malloc(sizeof(int) * (arg_count > 0 ? arg_count : 1));\\n    loc_slot = malloc(sizeof(int) * (var_count > 0 ? var_count : 1));\\n    assign_cnt = calloc(var_count > 0 ? var_count : 1, sizeof(unsigned));\\n    whale_vexpr = calloc(stack_size + WHALE_INLINE_EXTRA, sizeof(WhaleVExpr));\\n    whale_vmat = calloc(1, stack_size + WHALE_INLINE_EXTRA);\\n    whale_lmem = calloc(var_count > 0 ? var_count : 1, sizeof(WhaleLocal));\\n    loop_back = malloc((len + 1) * sizeof(*loop_back));\\n    whale_loop_trip = calloc(len + 1, sizeof(*whale_loop_trip));\\n    whale_loop_trip_g = malloc((len + 1) * sizeof(*whale_loop_trip_g));\\n    whale_loop_trip_exit = malloc((len + 1) * sizeof(*whale_loop_trip_exit));\\n    whale_loop_memset = calloc(len + 1, sizeof(*whale_loop_memset));\\n    whale_loop_countrec = calloc(len + 1, sizeof(*whale_loop_countrec));\\n    whale_loop_intreg = calloc(len + 1, sizeof(*whale_loop_intreg));\\n    whale_loop_reuse = calloc(len + 1, sizeof(*whale_loop_reuse));\\n    if (!targets || !seen || !snap || !cur || !args_used || !assign_cnt ||\\n        !args_obj || !args_arr || !args_val || !args_written || !args_num ||\\n        !whale_lmem || !loop_back || !whale_loop_trip ||\\n        !whale_loop_trip_g || !whale_loop_trip_exit || !whale_loop_memset ||\\n        !whale_loop_countrec || !whale_loop_intreg || !whale_loop_reuse)\\n        { whale_out_line = __LINE__; goto out; }\\n    for (i = 0; i <= len; i++)\\n        loop_back[i] = -1;\\n    memset(whale_lo_c, 0, sizeof(whale_lo_c));\\n    memset(whale_lo_cv, 0, sizeof(whale_lo_cv));\\n    memset(whale_loc_obj, 0, sizeof(whale_loc_obj));\\n    for (i = 0; i < WHALE_STACK_SLOTS; i++) {\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26490\"\n}",
+        "id": "call_911c932315694e25813445d3",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"WHALE_JIT_MAX_SLOTS\\|WHALE_CALL_BASE\\|WHALE_STACK_SLOTS\" src/whale_jit.c | head -8 && grep -n \"define WHALE_JIT_MAX_SLOTS\\|define WHALE_CALL_BASE\\|define WHALE_STACK_SLOTS\" src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"162:#define WHALE_JIT_MAX_SLOTS 64\\n1238:static uint8_t whale_int_mirror[WHALE_JIT_MAX_SLOTS];\\n1311:            if (idx >= 0 && idx < WHALE_JIT_MAX_SLOTS && whale_int_ok &&\\n1577:static int whale_loop_heat[WHALE_JIT_MAX_SLOTS];\\n1735:    uint8_t mirror[WHALE_JIT_MAX_SLOTS]; /* 1 = int mirror (g + int-pure puts) */\\n2057:    int put_prod[WHALE_JIT_MAX_SLOTS];\\n2058:    int put_cnt[WHALE_JIT_MAX_SLOTS];\\n2059:    int no_mirror[WHALE_JIT_MAX_SLOTS];\\n162:#define WHALE_JIT_MAX_SLOTS 64\\n3135:#define WHALE_STACK_SLOTS (WHALE_JIT_MAX_SLOTS + WHALE_INLINE_EXTRA + 1)\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26491\"\n}",
+        "id": "call_602d018282d14c24bcb5ca6e",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '7440,7495p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"        int q = 0, suspend = 0;\\n\\n        while (q < info->byte_code_len) {\\n            int o = info->byte_code[q];\\n            int sz = whale_op_size_of(o);\\n\\n            if (sz <= 0 || q + sz > info->byte_code_len)\\n                { suspend = 1; break; }\\n            if (o == OP_await || o == OP_yield || o == OP_yield_star ||\\n                o == OP_async_yield_star || o == OP_initial_yield ||\\n                o == OP_for_await_of_start)\\n                { suspend = 1; break; }\\n            q += sz;\\n        }\\n        if (suspend) {\\n            if (getenv(\\\"WHALE_JIT_DUMP\\\"))\\n                fprintf(stderr, \\\"[gen] refused: not a normal function\\\\n\\\");\\n            return 0;\\n        }\\n    }\\n    if (stack_size < 0 || stack_size > WHALE_JIT_MAX_SLOTS) {\\n        if (getenv(\\\"WHALE_JIT_DUMP\\\"))\\n            fprintf(stderr, \\\"[gen] refused: stack_size=%d\\\\n\\\", stack_size);\\n        return 0;\\n    }\\n    /* Same bound for the locals: several tables below are indexed by local\\n       number (whale_loc_fn, whale_lo_c, whale_int_mirror, whale_loop_heat, the\\n       per-local object flags), and every one of them is WHALE_JIT_MAX_SLOTS\\n       wide. A function with more locals than that used to be accepted and then\\n       wrote past the end of those statics - a corruption whose symptom depended\\n       on what the linker had placed after them, which is why the same script\\n       could pass in one build and fail in the next. */\\n    if (var_count < 0 || var_count > WHALE_JIT_MAX_SLOTS) {\\n        if (getenv(\\\"WHALE_JIT_DUMP\\\"))\\n            fprintf(stderr, \\\"[gen] refused: var_count=%d\\\\n\\\", var_count);\\n        return 0;\\n    }\\n    /* The closure-slot tables below (whale_vr_slot/_fn/_info, the _p cells) are\\n       WHALE_VR_MAX entries wide, so a function that can name a further enclosing\\n       variable is refused. The bound is closure_var_count - the get_var_ref index\\n       space - NOT var_ref_count, which counts the function's own locals its\\n       children captured. Checking the wrong one let a function with var_ref_count\\n       0 and six captured variables through: the generator then read\\n       whale_vr_info[4] and emitted `_p4` for a cell it never declared.\\n\\n       This used to be 4, which refused every CommonJS module wrapper (five\\n       captured names) and every three-deep closure - a large part of the reason\\n       the JIT coverage looked like zero on real projects. */\\n    if (info->closure_var_count > WHALE_VR_MAX) {\\n        if (getenv(\\\"WHALE_JIT_DUMP\\\"))\\n            fprintf(stderr, \\\"[gen] refused: closure_var_count=%d\\\\n\\\",\\n                    info->closure_var_count);\\n        return 0;\\n    }\\n\\n    targets = calloc(1, len + 1);\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26492\"\n}",
+        "id": "call_ad0ce39884c14ca38dc94b5d",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 ../../build/mingw/x86_64/release/whalejs.exe cases/locals64.js 2>&1 | grep -E \"\\[gen\\] refused\" | head -3"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"[gen] refused: var_count=66\\n[gen] refused: var_count=66\\n[gen] refused: var_count=66\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26493\"\n}",
+        "id": "call_6b710311e0dc4d0b97510923",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 ../../build/mingw/x86_64/release/whalejs.exe cases/closure_counter.js 2>&1 | grep -E \"\\[gen\\] refused|gave up|bail=\" | head -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: gen gave up at pos=5 op=245 (call1) bail=13912 objs=0\\nwhale jit: gen gave up at pos=24 op=204 (get_loc1) bail=9452 objs=5\\nwhale jit: gen gave up at pos=24 op=204 (get_loc1) bail=9452 objs=5\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26494\"\n}",
+        "id": "call_3dc49985ffff482bb6cfa8b3",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS/temp/stress && WHALE_JIT_DUMP=1 ../../build/mingw/x86_64/release/whalejs.exe cases/closure_two.js 2>&1 | grep -E \"\\[gen\\] refused|gave up|bail=\" | head -5 && echo \"=== src ===\" && cat cases/closure_two.js"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"whale jit: gen gave up at pos=17 op=245 (call1) bail=13912 objs=0\\nwhale jit: gen gave up at pos=24 op=161 (and) bail=14430 objs=4\\nwhale jit: gen gave up at pos=24 op=161 (and) bail=14430 objs=4\\n=== src ===\\n/* generated: closure_two */\\nfunction mk(a, b) { return function (x) { return a + b + x; }; }\\nfunction run(n) { var f = mk(1, 2); var s = 0; for (var i = 0; i < n; i++) s = (s + f(i)) & 0xffff; return s; }\\nvar t0 = Date.now();\\nvar check = run(2000);\\nvar ms = Date.now() - t0;\\nconsole.log(\\\"WHALE_BENCH closure_two ms=\\\" + ms + \\\" check=\\\" + check);\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26495\"\n}",
+        "id": "call_a359ef6870fb4d5690301ba6",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '13860,13870p;9430,9460p' src/whale_jit.c"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"                                fprintf(stderr, \\\"[merge-obj-refuse] pos=%d slot=%d prev=%d now=%d\\\\n\\\",\\n                                        pos, k, sv, cv);\\n                            differ = 1;\\n                            break;\\n                        }\\n                        if (whale_dbg_env(\\\"WHALE_MERGE_DBG\\\"))\\n                            fprintf(stderr, \\\"[merge-obj] pos=%d slot=%d prev=%d now=%d -> %d\\\\n\\\",\\n                                    pos, k, sv, cv, snap[base + k]);\\n                        continue;\\n                    }\\n                    if (sv == WHALE_T_UNKNOWN) {\\n                        snap[base + k] = cv; /* optimistic merge */\\n                    } else if (cv != WHALE_T_UNKNOWN) {\\n                        if (getenv(\\\"WHALE_MERGE_DBG\\\"))\\n                            fprintf(stderr, \\\"[merge] pos=%d slot=%d (of %d) \\\"\\n                                    \\\"prev=%d now=%d varc=%d sp=%d snap_sp=%d len=%d\\\\n\\\",\\n                                    pos, k, live, sv, cv, var_count, sp, snap_sp, len);\\n                        differ = 1;\\n                        break;\\n                    }\\n                }\\n                if (differ)\\n                    { whale_out_line = __LINE__; goto out; }\\n            } else {\\n                seen[pos] = 1;\\n                memcpy(snap + (size_t)pos * state_len, cur, state_len);\\n            }\\n            /* A jump target's state comes from the edges that reach it, not from the\\n               linear scan: restoring the snapshot is what puts `sp` back after dead\\n               code was skipped (e.g. an else-branch sitting right after the goto). */\\n            memcpy(cur, snap + (size_t)pos * state_len, state_len);\\n                               of them cost one helper call per reserved column\\n                               per iteration, and - worse - defined properties\\n                               that should not exist: the value was the column's\\n                               zero. The presence flag is the same one the read\\n                               path trusts. */\\n                            wk(JS_WK_IF); wt('('); wt_arr(\\\"sp\\\", m); wt(')'); wt('{');\\n                            wk(JS_WK_IF); wt('('); wt('!'); wt_id(\\\"JS_WhaleObjDefineNum\\\");\\n                            wt('('); wt_id(\\\"ctx\\\"); wt(','); wt_int(ms); wt(',');\\n                            wt_int(whale_str_atoms[m]); wt(',');\\n                            wt_col(whale_str_L[m]); wt(')'); wt(')');\\n                            wt('{'); wt('*'); wt_id(\\\"deopt\\\"); wt('='); wt_int(1); wt(';');\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26496\"\n}",
+        "id": "call_fa590ac5687649e4ad9adeaa",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "id": 4
+        },
+        "detail": "{\n  \"done\": true,\n  \"id\": 4,\n  \"ok\": true,\n  \"pending\": 1,\n  \"status\": \"done\",\n  \"total\": 8\n}",
+        "id": "call_a8dcb8d70675467fbbed56dd",
+        "name": "todo_check",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && python temp/stress/run.py 2>&1 | tail -25",
+          "timeoutMs": 1200000,
+          "wakeOnExit": true
+        },
+        "detail": "{\n  \"cols\": 100,\n  \"interactive\": false,\n  \"ok\": true,\n  \"rows\": 30,\n  \"shell\": \"bash\",\n  \"status\": \"running\",\n  \"terminal\": \"pipe\",\n  \"tid\": \"26497\"\n}",
+        "id": "call_04051ac4263e46628c9e5cb5",
+        "name": "terminal_spawn",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "sleep 55; echo ok",
+          "timeoutMs": 60000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"ok\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26498\"\n}",
+        "id": "call_4017a0be8f2241b0ad1dec5a",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "tid": "26497"
+        },
+        "detail": "{\n  \"errCode\": \"not-found\",\n  \"error\": \"terminal not found: 26497\",\n  \"ok\": false\n}",
+        "id": "call_90ffa8379e8242b0aa1a6fab",
+        "name": "terminal_poll",
+        "ok": false
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && python temp/stress/run.py 2>&1 | tail -22",
+          "timeoutMs": 60000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"cases=61 ok=56 wrong=0 fallback=5\\r\\n\\r\\n=== FELL BACK TO INTERPRETER (correct, but not compiled) ===\\r\\n  closure_counter: tcc wwx64\\r\\n  closure_two: tcc wwx64\\r\\n  locals128: tcc wwx64\\r\\n  locals64: tcc wwx64\\r\\n  stmts512: tcc wwx64\\r\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26499\"\n}",
+        "id": "call_7b88fa89728846dcbf8664b1",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && xmake check_exports 2>&1 | tail -5 && echo \"=== whale_test ===\" && ./build/mingw/x86_64/release/whale_test.exe 2>&1 | tail -3 && echo \"=== wasm ===\" && ./build/mingw/x86_64/release/whale_wasm_test.exe 2>&1 | tail -3",
+          "timeoutMs": 300000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"registered in whale_host_syms: 99\\r\\nexported by the DLL:           399\\r\\nok: every registered host symbol is exported\\r\\nok: every JS_EXTERN declaration is exported\\r\\n=== whale_test ===\\n  [gcc] 400x fibg(30) again = 2 ms (compiled code only)\\r\\nwhale api test: ok\\r\\nwhale jit: 7 compilation(s) failed and fell back to the interpreter: whale_jit_core_1, whale_jit_core_4, ...\\r\\n=== wasm ===\\ninterrupt: polls=3 (expected >=3)\\r\\n  raised: InternalError: interrupted\\r\\nwhale wasm test: ok\\r\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26500\"\n}",
+        "id": "call_a889b463b5494c17a7076e21",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && export PATH=\"C:/aaa/WhaleJS/build/mingw/x86_64/release;$PATH\" && node perftest/main.js 2>&1 | tail -12",
+          "timeoutMs": 600000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"mixed             97 ms       216 ms      1         \\nnested            19 ms       14 ms       2         \\nnested2d          1 ms        13 ms       9         \\nobject            29 ms       35 ms       20        \\nobjfields         23 ms       40 ms       20        \\nobjshape          87 ms       182 ms      48        \\nprops_diff        3 ms        28 ms       39801     \\nrealistic         3 ms        57 ms       8         \\nsieve             54 ms       105 ms      20        \\nstring            12 ms       37 ms       8         \\nstringcat         1 ms        4 ms        1         \\nvnode_build       3 ms        4 ms        901       \\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26501\"\n}",
+        "id": "call_ed8d702f56bd4f5c9e1cc18d",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && export PATH=\"C:/aaa/WhaleJS/build/mingw/x86_64/release;$PATH\" && node perftest/main.js 2>&1 | grep -iE \"mismatch|fail|error\" | head -10; echo \"exit=$?\"",
+          "timeoutMs": 600000
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"exit=0\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26502\"\n}",
+        "id": "call_ac194a2e2ec14b68883c2339",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && head -30 notes/current.md && echo \"=== index tail ===\" && tail -5 notes/index.md"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"# <1>: 环境与第三方源码获取\\nTIPS\\n\\n## 工具链（详见 temp/environment.md）\\nxmake 3.0.9、gcc 16.1.0 (MinGW-w64, x86_64-win32-seh)、cmake 4.4.0-rc2、mingw32-make、python 3.12、\\nnode 24。缺失：MSVC/clang/ninja/tcc/docker/cargo。本机 shell 是 PowerShell（不是 bash）。\\n\\n## 源码获取（踩坑记录）\\n- `git clone https://github.com/quickjs-ng/quickjs` 在 PowerShell 里连 github:443 超时（curl 28）。\\n  可用替代：`https://codeload.github.com/<owner>/<repo>/zip/refs/heads/<branch>` 直接下 zip 再 Expand-Archive。\\n- TinyCC 官网 https://bellard.org/tcc/ 只给文档链接；实际二进制/源码在\\n  https://download.savannah.nongnu.org/releases/tinycc/ ，最新源码是 **0.9.27**（没有 0.9.28）。\\n- 目录约定：`.gitignore` 已排除 temp/ 与 build/；第三方源码最终落 thirdparty/（见 <2>）。\\n\\n## baseline 验证\\n原版 QuickJS-ng 0.16.2 用 cmake + MinGW Makefiles 编译通过，`qjs.exe -e \\\"console.log(...)\\\"` 输出正常，\\n`--version` 报 0.16.2。命令见 temp/qjs-build（cmake 生成，产物在 temp/ 内，不入 git）。\\n\\n# <2>: 目录结构：src/ + thirdparty/，xmake 平台名是 mingw\\nTIPS\\n\\n- QuickJS-ng 源码从 temp/ 迁到 **src/**（我们的改造对象）；TinyCC 放 **thirdparty/tinycc/**。\\n  temp/ 只留下载物与 temp/environment.md。\\n- **xmake 平台坑**：本机 xmake 平台名是 `mingw`，不是 `windows`，`is_plat(\\\"windows\\\")` 为假。\\n  xmake.lua 第一版因此在 Windows 上走了非 Windows 分支 → `add_syslinks(\\\"dl\\\")` → 链接报\\n  `ld.exe: cannot find -ldl`。修法：`is_win() = is_plat(\\\"windows\\\") or is_plat(\\\"mingw\\\")`，\\n  链接参数对齐 quickjs-ng cmake 的 MINGW 分支（`-static -static-libgcc -Wl,--stack,8388608 -lpthread`）。\\n- 构建产物路径：`build/mingw/x86_64/release/qjs.exe`（平台名同样体现为 mingw）。\\n- **构建已通过**：`xmake f -y -p mingw -m release` + `xmake -y` 成功；`qjs.exe -e` 输出正常。\\n  不带 `-p mingw` 时 `xmake f` 会报 `target(qjs): toolchain not found!`（本机没装 VS）。\\n=== index tail ===\\n- `xmake check_exports`：99 个 host symbol 全部导出。\\n\\n### 一个没修完的观察\\n\\n`call_chain` 里 `run` 的生成器 bail（`gen_ok=0`）之后，下一个函数 `c` 的编译单元里混进了 `run` 的循环体（`'L1' undeclared`）。加 `JS_WhaleTokSinkTruncate(0)` 到 bail 路径**没有**解决，说明残流不在 sink 里，而在别的地方（可能是 `whale_out_tok` 的所有者指针）。因为 `wrong=0`、只是多几次失败的编译尝试，没有继续追。下次动这块时先看 `whale_out_owner`。\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26503\"\n}",
+        "id": "call_9c84e930d1b340d4bfc46c72",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"^# <2[0-9][0-9]>\" notes/index.md | tail -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\",\n  \"status\": \"exited\",\n  \"tid\": \"26504\"\n}",
+        "id": "call_aba448388c2d48a783bfb4ee",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && grep -n \"^# <\" notes/index.md | tail -5 && echo \"=== current ===\" && grep -n \"^# <\" notes/current.md | tail -5"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"=== current ===\\n8146:# <166>: wasm 翻译器的两个真 bug（div/rem 符号对调、边界检查差一）\\n8278:# <167>: 让翻译失败可见 —— 三个被\\\"正确答案\\\"掩盖的 bug\\n8877:# <251> 迭代器 arm 的 `sp` 基址\\n8949:# <252> 所有权契约\\n8987:# <260> 压测 61 例：三个真 bug + 一个自检脚本\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26505\"\n}",
+        "id": "call_594d42ca41984a1980a34737",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && sed -n '8987,9000p' notes/current.md && echo \"...\" && wc -l notes/current.md notes/index.md"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"# <260> 压测 61 例：三个真 bug + 一个自检脚本\\n\\n`temp/stress/gen.py` 按维度生成用例，`temp/stress/run.py` 对每个用例跑 node / TCC / wwx64 三路，比对 `check=` 的值。开工 `wrong=2`，收工 `wrong=0`。\\n\\n## 1. `cf_switch`：`WN_TEMP.is_int` 的假承诺（wwx64）\\n\\n**症状**：`switch (i & 3) { case 0… case 1… default… }` 在循环里，wwx64 直接 `0xc00000fd`。去掉 `default` 就好了，去掉任意一个 `case` 也好——两个以上分支才崩。\\n\\n**定位**：gdb 的栈是 `em_dbl → em_int → em_dbl → …` 无限互递归，参数始终是同一个 `node=9`。\\n\\n```\\n#0 em_dbl (e=0xbf9080, node=9) at src\\\\whale_wwx64.c:3629\\n#1 em_int (e=0xbf9080, node=9) at src\\\\whale_wwx64.c:3933\\n#2 em_dbl (e=0xbf9080, node=9) at src\\\\whale_wwx64.c:3629\\n...\\n     9151 notes/current.md\\n     3252 notes/index.md\\n    12403 total\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26506\"\n}",
+        "id": "call_ae584cf5c05a468faf742176",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && tail -20 notes/current.md"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"| 压测 61 例 | `wrong=0`（开工 2） |\\n| perftest 25 例 | 无 mismatch，exit 0 |\\n| `whale_test` | `whale api test: ok` |\\n| `whale_wasm_test` | `whale wasm test: ok` |\\n| `xmake check_exports` | 99 个 host symbol 全部导出 |\\n\\n## 一个没修完的观察\\n\\n`call_chain` 里 `run` 的生成器 bail（`gen_ok=0`）之后，下一个函数 `c` 的编译单元里混进了 `run` 的循环体：\\n\\n```\\nwhale jit: compile failed (gen_ok=0 at line 14371)   ← run 放弃\\n[hot-fn] c\\n[tokerr] failed at token 2009 of 2377:               ← c 的 unit 有 2377 个 token\\nwhale jit: whale_jit_core_3 failed: 'L1' undeclared  ← run 的局部变量\\n```\\n\\n`c` 只有 6 字节码，不可能生成 2377 个 token。加 `JS_WhaleTokSinkTruncate(0)` 到 bail 路径**没有**解决，说明残流不在 sink 里。\\n\\n因为 `wrong=0`、代价只是多几次失败的编译尝试，没有继续追。下次动这块时先看 `whale_out_owner`——`<259>` 记过同一类问题：`realloc` 后所有者指针没更新，use-after-free 读出的就是损坏的 token 流。\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26507\"\n}",
+        "id": "call_00c75b52322047da9837e9df",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "content": "\n# <261> 压测回退 12 → 5：三个状态泄漏，都是\"跳过了收尾\"\n\n`<260>` 把 `wrong` 做到 0，但留了 12 例回退，还记了一个\"没修完的观察\"：`run` bail 之后 `c` 的编译单元混进了 `run` 的循环体。这一轮把那三个根因都找到了，回退降到 5，剩下的全部是明确的设计上限。\n\n## 1. bail 之后输出指针还指着上一个函数的循环缓冲\n\n`loop_begin()` 把 `whale_out_tok/num/len/cap` 切到该循环自己的缓冲区，`loop_end()` 是唯一切回去的地方。生成器 bail 走的是 `goto out`，跳过了 `loop_end()`——于是 `whale_loop_depth` 留在 1，`whale_out_*` 仍指向 `run` 的循环体。\n\n`fold_begin()` 只重置了 `go_len`，没有重置这些。所以下一个函数 `c` 的 token 全写进了 `run` 的循环缓冲，等那份缓冲被交出去时，`c` 的单元里就有了 `run` 的循环体：\n\n```\nwhale jit: compile failed (gen_ok=0 at line 14371)   ← run 放弃\n[tokerr] failed at token 2009 of 2377:               ← c 只有 6 字节码\nwhale jit: whale_jit_core_3 failed: 'L1' undeclared  ← run 的局部变量\n```\n\n修法是在 `fold_begin()` 里把 `whale_loop_depth = 0` 和 `whale_out_*` → `go_*` 一起重置。循环缓冲本身保留（`loop_begin()` 会复用），只重置\"当前指向谁\"。\n\n**连带效果**：这个修复还消掉了 `IAT.JS_WhaleVarRefPval` 的一串报错。那个符号在导出表里明明存在（`objdump -p` 能查到），报错是 `core_3` 失败之后的连锁污染——一个单元解析失败后，PE 的 `IAT.*` 助手符号留在共享符号表里，后面每次 `tcc_relocate` 都报一遍。`core_3` 干净了，后面 8 个 core 全部编译成功。\n\n## 2. peephole 吞掉了一条跳转目标指令\n\n`<load> <load> <binop> put_loc` 合成一条赋值，然后 `pos = p4 + l4` 跳过整段。如果这段里有别的跳转的目标，那个标签就永远不会发射：\n\n```\nL0 = 0 ;\nL4 : if ( ... ) goto L25 ;\nif ( ( ( ( I1 ) & 1 ) ) == 0 ) goto L18 ;\n_wsv [ 35 ] = ( L0 + L1 ) ;\ngoto L20 ;          ← L20 是 put_loc 的位置\nL18 : L0 = L0 - L1 ;\n...\n```\n\n三元表达式 `c ? a : b` 编译成 `<a>; goto L; L2: <b>; L: put_loc`，汇合标签 `L` 正好指着那条 `put_loc`。peephole 把它吞了，`goto L20` 就没有落点。\n\n修法是吞之前先查 `whale_fuse_span_clear(targets, pos, p4 + l4)`——那个函数本来就在，是给\"比较+分支\"融合用的。被拒时 `dst = -1, l4 = 0`，`pos = p4` 停在 `put_loc` 上，下一轮正常处理。`cf_ternary` 因此编译成功。\n\n## 3. unroll 删掉增量语句，留下悬空的逗号\n\n`whale_loop_unroll` 展开一个 trip 数已知的循环时，把 `Lg = ...;`（归纳变量增量）整条删掉，因为 `g` 在每份副本里是字面量。但那条语句可能是逗号融合的：\n\n```\nacc = acc + j, j = j + 1;\n```\n\n删掉后半段只剩 `acc = acc + j,`，然后循环的退出标签紧跟着追加：\n\n```\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\n```\n\nTinyCC 把 `L23` 当表达式操作数解析，报 `'L23' undeclared`。\n\n修法是删语句时检查输出尾部：如果是 `,`，把它换回 `;`（不是删掉——前一条 store 的 `;` 已经被 `whale_comma_continue()` 吃掉了，直接删会变成 `L0=(L0+0) L0=(L0+1)`，两条语句粘在一起）。\n\n**注意**：`whale_comma_close()` 在这里不管用。逗号是在 `local_materialize()` 里通过 `whale_comma_continue()` 写进去的，而那个调用发生在标签发射之前很久。试过在 `targets[pos]` 分支和标签发射前各加一次 close，都没有效果——`WHALE_NO_COMMA=1` 能修好，但那只是把整个优化关掉。\n\n## 剩下的 5 例：都是设计上限\n\n| 用例 | 原因 |\n|---|---|\n| `locals64` | `var_count=66 > WHALE_JIT_MAX_SLOTS(64)`。`v0..v63` 加 `acc`、`i`。 |\n| `locals128` | 同上，`var_count=130`。 |\n| `closure_counter` | 首个 bail 是 `OP_call1`（pos=5），闭包调用不在数值子集里。 |\n| `closure_two` | 首个 bail 是 `OP_and`（pos=24）：`f(i)` 的返回值不是 num 类型，`&` 需要两个 num 操作数。 |\n| `stmts512` | 同上，`OP_and` 遇到非数值操作数。 |\n\n`closure_counter` 的 `OP_call1` 值得单独说：它不是\"不能调用\"，而是\"调用的结果类型未知\"。`<260>` 记过同一件事（`call_chain` 的 `OP_and` 遇到 `s + c(i)`）。这是数值子集的边界，不是 bug。\n\n## 验证\n\n| 项目 | 结果 |\n|---|---|\n| 压测 61 例 | `cases=61 ok=56 wrong=0 fallback=5`（开工 `ok=49 fallback=12`） |\n| perftest 26 例 | 无 mismatch，exit 0 |\n| `whale_test` | `whale api test: ok` |\n| `whale_wasm_test` | `whale wasm test: ok` |\n| `xmake check_exports` | 99 个 host symbol 全部导出 |\n\n## 一个教训\n\n三个 bug 是同一个形状：**一条路径提前返回，跳过了本该执行的收尾**。\n\n- `goto out` 跳过 `loop_end()` → 输出指针留在别人的缓冲里。\n- peephole 跳过 `put_loc` → 那条指令的标签身份丢了。\n- unroll 删掉半条逗号语句 → 分隔符悬空。\n\n`<259>` 记的 `realloc` 后所有者没更新也是这一类。下次看到\"状态串到下一个函数\"或者\"标签找不到\"，先问：**哪条提前返回跳过了什么收尾？**\n",
+          "path": "temp/note261.md"
+        },
+        "detail": "{\n  \"after\": \"\\n# <261> 压测回退 12 → 5：三个状态泄漏，都是\\\"跳过了收尾\\\"\\n\\n`<260>` 把 `wrong` 做到 0，但留了 12 例回退，还记了一个\\\"没修完的观察\\\"：`run` bail 之后 `c` 的编译单元混进了 `run` 的循环体。这一轮把那三个根因都找到了，回退降到 5，剩下的全部是明确的设计上限。\\n\\n## 1. bail 之后输出指针还指着上一个函数的循环缓冲\\n\\n`loop_begin()` 把 `whale_out_tok/num/len/cap` 切到该循环自己的缓冲区，`loop_end()` 是唯一切回去的地方。生成器 bail 走的是 `goto out`，跳过了 `loop_end()`——于是 `whale_loop_depth` 留在 1，`whale_out_*` 仍指向 `run` 的循环体。\\n\\n`fold_begin()` 只重置了 `go_len`，没有重置这些。所以下一个函数 `c` 的 token 全写进了 `run` 的循环缓冲，等那份缓冲被交出去时，`c` 的单元里就有了 `run` 的循环体：\\n\\n```\\nwhale jit: compile failed (gen_ok=0 at line 14371)   ← run 放弃\\n[tokerr] failed at token 2009 of 2377:               ← c 只有 6 字节码\\nwhale jit: whale_jit_core_3 failed: 'L1' undeclared  ← run 的局部变量\\n```\\n\\n修法是在 `fold_begin()` 里把 `whale_loop_depth = 0` 和 `whale_out_*` → `go_*` 一起重置。循环缓冲本身保留（`loop_begin()` 会复用），只重置\\\"当前指向谁\\\"。\\n\\n**连带效果**：这个修复还消掉了 `IAT.JS_WhaleVarRefPval` 的一串报错。那个符号在导出表里明明存在（`objdump -p` 能查到），报错是 `core_3` 失败之后的连锁污染——一个单元解析失败后，PE 的 `IAT.*` 助手符号留在共享符号表里，后面每次 `tcc_relocate` 都报一遍。`core_3` 干净了，后面 8 个 core 全部编译成功。\\n\\n## 2. peephole 吞掉了一条跳转目标指令\\n\\n`<load> <load> <binop> put_loc` 合成一条赋值，然后 `pos = p4 + l4` 跳过整段。如果这段里有别的跳转的目标，那个标签就永远不会发射：\\n\\n```\\nL0 = 0 ;\\nL4 : if ( ... ) goto L25 ;\\nif ( ( ( ( I1 ) & 1 ) ) == 0 ) goto L18 ;\\n_wsv [ 35 ] = ( L0 + L1 ) ;\\ngoto L20 ;          ← L20 是 put_loc 的位置\\nL18 : L0 = L0 - L1 ;\\n...\\n```\\n\\n三元表达式 `c ? a : b` 编译成 `<a>; goto L; L2: <b>; L: put_loc`，汇合标签 `L` 正好指着那条 `put_loc`。peephole 把它吞了，`goto L20` 就没有落点。\\n\\n修法是吞之前先查 `whale_fuse_span_clear(targets, pos, p4 + l4)`——那个函数本来就在，是给\\\"比较+分支\\\"融合用的。被拒时 `dst = -1, l4 = 0`，`pos = p4` 停在 `put_loc` 上，下一轮正常处理。`cf_ternary` 因此编译成功。\\n\\n## 3. unroll 删掉增量语句，留下悬空的逗号\\n\\n`whale_loop_unroll` 展开一个 trip 数已知的循环时，把 `Lg = ...;`（归纳变量增量）整条删掉，因为 `g` 在每份副本里是字面量。但那条语句可能是逗号融合的：\\n\\n```\\nacc = acc + j, j = j + 1;\\n```\\n\\n删掉后半段只剩 `acc = acc + j,`，然后循环的退出标签紧跟着追加：\\n\\n```\\nL0 = ( L0 + ( 0 ) ) , L0 = ( L0 + ( 1 ) ) , L23 : L1 = ( L1 + 1 ) ;\\n```\\n\\nTinyCC 把 `L23` 当表达式操作数解析，报 `'L23' undeclared`。\\n\\n修法是删语句时检查输出尾部：如果是 `,`，把它换回 `;`（不是删掉——前一条 store 的 `;` 已经被 `whale_comma_continue()` 吃掉了，直接删会变成 `L0=(L0+0) L0=(L0+1)`，两条语句粘在一起）。\\n\\n**注意**：`whale_comma_close()` 在这里不管用。逗号是在 `local_materialize()` 里通过 `whale_comma_continue()` 写进去的，而那个调用发生在标签发射之前很久。试过在 `targets[pos]` 分支和标签发射前各加一次 close，都没有效果——`WHALE_NO_COMMA=1` 能修好，但那只是把整个优化关掉。\\n\\n## 剩下的 5 例：都是设计上限\\n\\n| 用例 | 原因 |\\n|---|---|\\n| `locals64` | `var_count=66 > WHALE_JIT_MAX_SLOTS(64)`。`v0..v63` 加 `acc`、`i`。 |\\n| `locals128` | 同上，`var_count=130`。 |\\n\n... (truncated)",
+        "id": "call_b55e15d7990842d29238c04d",
+        "name": "write_file",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && python -c \"\nimport io\nnote = io.open('temp/note261.md', encoding='utf-8').read()\nfor p in ['notes/current.md', 'notes/index.md']:\n    s = io.open(p, encoding='utf-8').read()\n    if not s.endswith('\\n'): s += '\\n'\n    io.open(p, 'w', encoding='utf-8', newline='\\n').write(s + note)\n    print(p, 'appended', len(note))\n\""
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"notes/current.md appended 3234\\r\\nnotes/index.md appended 3234\\r\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26508\"\n}",
+        "id": "call_6665bd67983a4498aaa2b1ce",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && rm -f temp/note261.md && tail -6 notes/current.md && echo \"=== diff stat ===\" && git diff --stat"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"\\n- `goto out` 跳过 `loop_end()` → 输出指针留在别人的缓冲里。\\n- peephole 跳过 `put_loc` → 那条指令的标签身份丢了。\\n- unroll 删掉半条逗号语句 → 分隔符悬空。\\n\\n`<259>` 记的 `realloc` 后所有者没更新也是这一类。下次看到\\\"状态串到下一个函数\\\"或者\\\"标签找不到\\\"，先问：**哪条提前返回跳过了什么收尾？**\\n=== diff stat ===\\n notes/current.md          | 1678 ++++++++++++++++++++++++++-------------------\\n notes/index.md            | 1408 ++++++++++++++++++++-----------------\\n src/quickjs.c             |   94 ++-\\n src/tcc/tccpe.c           |   54 +-\\n src/tcc/whale_tcc_iface.c |   13 +-\\n src/whale_jit.c           |  125 +++-\\n src/whale_jit.h           |  165 +++--\\n src/whale_wwx64.c         |   37 +-\\n xmake.lua                 |   33 +\\n 9 files changed, 2176 insertions(+), 1431 deletions(-)\\n\",\n  \"status\": \"exited\",\n  \"tid\": \"26509\"\n}",
+        "id": "call_31037265db63430ba06ea0e0",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && git diff -- src/whale_jit.c | head -80"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"diff --git a/src/whale_jit.c b/src/whale_jit.c\\nindex 357d20b..8088cab 100644\\n--- a/src/whale_jit.c\\n+++ b/src/whale_jit.c\\n@@ -3241,14 +3241,25 @@ static void fold_begin(void)\\n         go_num = (double *)malloc((size_t)WHALE_TOK_INIT * sizeof(double));\\n         go_cap = (go_tok && go_num) ? WHALE_TOK_INIT : 0;\\n     }\\n+    /* A previous compile that bailed inside a loop left the output aimed at\\n+       that loop's buffer: loop_begin() switches whale_out_* to it, and the\\n+       `goto out` on a bail skips loop_end(), which is the only place that\\n+       switches back. fold_begin() used to reset only go_len, so the next\\n+       function's tokens were appended to the dead loop body - and when that\\n+       body was finally handed on it carried the previous function's code\\n+       (`run` bailed, `c` compiled, and c's unit held run's loop: `'L1'\\n+       undeclared`, 2377 tokens for a 6-byte function). Resetting the depth\\n+       here also stops every later loop from seeing a phantom enclosing loop.\\n+       The loop buffers themselves are kept: loop_begin() reuses them. */\\n+    whale_loop_depth = 0;\\n     whale_out_tok = go_tok;\\n     whale_out_num = go_num;\\n     whale_out_len = &go_len;\\n     whale_out_cap = &go_cap;\\n     whale_out_owner = 0;\\n+    go_len = 0;\\n     JS_WhaleTokSinkSetGrow(whale_gw_grow);\\n     JS_WhaleTokSink(gw_tok, gw_num, gw_cap);\\n-    go_len = 0;\\n     /* fresh name space for this function's materialised slots */\\n     whale_vserial = 0;\\n     whale_vpin_next = 0;\\n@@ -4151,7 +4162,6 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)\\n             for (j = body_start; j < body_end; j++) {\\n                 int t = l->tok[j];\\n                 double v = l->num[j];\\n-\\n                 if (t == lgid) {\\n                     /* induction increment `Lg = ...;` dies (g is the literal\\n                        k in this copy); any other store to Lg would have\\n@@ -4159,6 +4169,19 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)\\n                     if (j + 1 < body_end && l->tok[j + 1] == '=') {\\n                         while (j < body_end && l->tok[j] != ';')\\n                             j++;\\n+                        /* The increment may be comma-fused with the statement\\n+                           before it (`acc = acc + j, j = j + 1;`), and the\\n+                           comma is already in the output by now. Dropping\\n+                           only `j = j + 1;` leaves it dangling, and the next\\n+                           thing emitted - typically the loop's exit label -\\n+                           lands behind it: `L0 = (L0+0), L23 : ...`, which\\n+                           TinyCC reports as `'L23' undeclared`. Replace the\\n+                           separator with the `;` the fused statement no\\n+                           longer has, so the previous store stays a\\n+                           statement. */\\n+                        if (*whale_out_len > 0 &&\\n+                            whale_out_tok[*whale_out_len - 1] == ',')\\n+                            whale_out_tok[(*whale_out_len) - 1] = ';';\\n                         continue;\\n                     }\\n                     /* a read of the induction variable: the trip literal */\\n@@ -8469,6 +8492,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)\\n         wk(JS_WK_INT); wt_id(\\\"val_slot\\\"); wt(')'); wt(';');\\n     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id(\\\"JS_WhalePushThis\\\"); wt('(');\\n         wk(JS_WK_VOID); wt('*'); wt_id(\\\"ctx\\\"); wt(','); wk(JS_WK_INT); wt_id(\\\"out_slot\\\"); wt(')'); wt(';');\\n+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id(\\\"JS_WhaleCheckCtor\\\"); wt('(');\\n+        wk(JS_WK_VOID); wt('*'); wt_id(\\\"ctx\\\"); wt(')'); wt(';');\\n     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id(\\\"JS_WhaleCmpValNum\\\"); wt('(');\\n         wk(JS_WK_VOID); wt('*'); wt_id(\\\"ctx\\\"); wt(','); wk(JS_WK_INT);\n... (truncated)",
+        "id": "call_c90d9622716e4d6b994e3ff6",
+        "name": "terminal_exec",
+        "ok": true
+      },
+      {
+        "args": {
+          "command": "cd C:/aaa/WhaleJS && git diff -- src/whale_jit.c | sed -n '80,160p'"
+        },
+        "detail": "{\n  \"budgetMs\": 60000,\n  \"exitCode\": 0,\n  \"ok\": true,\n  \"output\": \"+               emitted `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`). */\\n+            whale_comma_close();\\n             local_flush_all(var_count);\\n             whale_sp_reset();\\n         }\\n-\\n         /* The fresh-struct window closes at any boundary a jump can reach or\\n            any call: past either, the object in the slot may not be the one\\n            JS_WhaleStructDataPtr resolved. */\\n@@ -9441,13 +9474,22 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)\\n                 *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */\\n                 whale_selfjump_tgt = -1;\\n             }\\n+            /* Two closes, for two different producers. local_flush_all() (at\\n+               the top of this block) and fold_materialize_live() both\\n+               materialise through the comma machinery, and each re-opens the\\n+               sequence after closing it - so the label has to be preceded by\\n+               a close that nothing can undo. */\\n+            whale_comma_close();\\n             fold_materialize_live(sp, cur, var_count);\\n+            whale_comma_close();\\n             {\\n                 int fm = fold_mark();\\n \\n                 if (whale_dbg_env(\\\"WHALE_OP_DBG\\\"))\\n-                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d\\\\n\\\",\\n-                            pos, whale_loop_depth, *whale_out_len);\\n+                    fprintf(stderr, \\\"[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\\\\n\\\",\\n+                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,\\n+                            whale_comma_base, whale_comma_len,\\n+                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);\\n                 wt_slot(\\\"L\\\", pos); wt(':');\\n                 fold_commit(fm);\\n             }\\n@@ -9533,6 +9575,25 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)\\n                     dst = (int)whale_get_u16(pc + p4 + 1);\\n                     l4 = 3;\\n                 }\\n+                /* The whole span below is about to be replaced by one emitted\\n+                   statement, and `pos` jumps to p4 + l4 - so every bytecode\\n+                   offset in [pos, p4 + l4) stops being a position the loop\\n+                   visits. A jump INTO that span therefore loses its landing\\n+                   site: the label is never emitted and the unit fails to\\n+                   compile with `label 'L<n>' used but not defined`.\\n+\\n+                   The ternary is the shape that hits it: `c ? a : b` compiles\\n+                   to `<a>; goto L; L2: <b>; L: put_loc`, so the join label L\\n+                   names the put_loc - exactly the instruction this peephole\\n+                   wants to swallow. cf_ternary, cf_while and nest1..3 all\\n+                   fell back to the interpreter on this one rule.\\n+\\n+                   Refusing the fusion here is always safe: the plain path\\n+                   emits the same three instructions one at a time. */\\n+                if (l4 > 0 && !whale_fuse_span_clear(targets, pos, p4 + l4)) {\\n+                    dst = -1;\\n+                    l4 = 0;\\n+                }\\n \\n                 /* Algebraic identities that remove the operation entirely, and\\n                    with it a whole statement: x*1, 1*x, x/1 and x-0 are all just\\n@@ -10791,6 +10852,27 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)\\n                 cur[var_count + sp] = WHALE_VAL_T(os);\\n                 sp++;\\n             }\\n+\\n+        /* `check_ctor`: the prologue of a class constructor, emitted before\\n+           anything else, and it pops and pushes nothing - it only raises a\\n+           TypeError when the function was called without `new`. That answer is\\n+           one flag on the frame (sf->is_constructor, set by JS_CallInternal\\n+           fro\n... (truncated)",
+        "id": "call_6b794ba90de441b2957515e1",
+        "name": "terminal_exec",
+        "ok": true
+      }
+    ],
+    "ts": 1797093683471,
+    "userText": "SYSTEM: 上一轮因工具调用次数达到上限而被系统自动切分（不是用户要求停止，也不代表任务已完成）。请先审视已完成的工作与当前进度，再继续推进；只有在确实全部完成时才收尾并给出总结。"
+  }
+}

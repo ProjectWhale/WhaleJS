@@ -1,0 +1,25 @@
+diff --git a/src/quickjs.c b/src/quickjs.c
+index 96fa3a2..cd5e2aa 100644
+--- a/src/quickjs.c
++++ b/src/quickjs.c
+@@ -4726,7 +4726,6 @@ int JS_WhaleGetGlobalNum(JSContext *ctx, int atom, double *out)
+     JS_FreeValue(ctx, v);   /* no-op for numbers, but a global may be an object */
+     return ok;
+ }
+-
+ /* ---- typed-array support for the JIT ---------------------------------------
+  *
+  * The generated code has no JSValue domain: every value it holds is a C double.
+@@ -5897,6 +5896,10 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
+                     }
+                     if (whale_gen_objs > 0)
+                         objs1 = 1;
++                    /* The self reading was tried first and failed; this one
++                       worked, so that was the guess being wrong, not a
++                       fallback. Withdraw its report. */
++                    JS_WhaleJitFailUndo();
+                 }
+                 JS_WhaleJitSpeculative(0);
+             }
+=== 编译 ===
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 92.047s[0m

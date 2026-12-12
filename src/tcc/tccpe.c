@@ -1227,6 +1227,21 @@ static int pe_check_symbols(struct pe_info *pe)
     int sym_index, sym_end;
     int ret = 0;
 
+    /* WhaleJS: a failed link must not leave its IAT slots behind.
+
+       This function creates one `IAT.<name>` helper symbol per imported
+       function, and pe_build_imports() is what later points it at the thunk.
+       When the link fails (an undefined symbol, a parse error upstream) that
+       second step never runs, so the helpers stay SHN_UNDEF in the shared
+       symbol table - and the NEXT tcc_relocate() walks them, sees undefined
+       symbols, and fails too. One bad unit then poisons every compile after
+       it, which is exactly what WhaleNode reported as "undefined symbol
+       'IAT.JS_WhaleVarRefPval'" on a function that never referenced it.
+
+       Rolling the helper symbols back here costs nothing on the success path:
+       pe_build_imports() runs right after this returns and re-creates them. */
+    int iat_mark = symtab_section->data_offset;
+
     pe_align_section(text_section, 8);
 
     sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
@@ -1237,15 +1252,37 @@ static int pe_check_symbols(struct pe_info *pe)
 
             const char *name = (char*)symtab_section->link->data + sym->st_name;
             unsigned type = ELFW(ST_TYPE)(sym->st_info);
-            int imp_sym = pe_find_import(pe->s1, sym);
+            int imp_sym;
             struct import_symbol *is;
+
+            /* An `IAT.<name>` helper left behind by a link that failed. Its
+               thunk and its real symbol went with that unit, so there is
+               nothing to bind it to; pe_build_imports() would have rebound it
+               on the success path. Treat it as satisfied - otherwise every
+               later relocate reports it, and one failed compile poisons the
+               whole JIT. */
+            if (strncmp(name, "IAT.", 4) == 0) {
+                sym->st_info = ELFW(ST_INFO)(STB_WEAK, STT_NOTYPE);
+                continue;
+            }
+
+            imp_sym = pe_find_import(pe->s1, sym);
 
             if (whale_dbg_env("WHALE_JIT_DUMP"))
                 fprintf(stderr, "[pe] undef '%s' type=%u other=0x%x -> imp_sym=%d\n",
                         name, type, (unsigned)sym->st_other, imp_sym);
 
-            if (imp_sym <= 0)
+            /* An `IAT.<name>` helper this function created for an earlier link
+               that then failed. Its real symbol is gone (the unit was rolled
+               back), so there is nothing to bind it to and nothing that uses
+               it - every thunk that referenced it went with the unit. Skipping
+               it is what stops one failed compile from making every later one
+               report it. */
+            if (imp_sym <= 0) {
+                if (strncmp(name, "IAT.", 4) == 0)
+                    continue;
                 goto not_found;
+            }
 
             if (type == STT_NOTYPE) {
                 /* symbols from assembler have no type, find out which */
@@ -1344,6 +1381,19 @@ static int pe_check_symbols(struct pe_info *pe)
             /* if -rdynamic option, then export all non local symbols */
             sym->st_other |= ST_PE_EXPORT;
         }
+    }
+    /* A failed link never reaches pe_build_imports(), so the `IAT.<name>`
+       helpers created above stay SHN_UNDEF in the shared symbol table - and the
+       next tcc_relocate() walks them, finds undefined symbols, and fails too.
+       One bad unit then poisons every compile after it.
+
+       Dropping them is enough: the thunks that referenced them went with the
+       failed unit, and pe_build_imports() re-creates every helper it needs on
+       the success path. Helpers left over from an EARLIER unit are handled by
+       the `IAT.` skip at the top of the loop. */
+    if (ret) {
+        symtab_section->data_offset = iat_mark;
+        pe->s1->nb_pe_import_syms = 0;
     }
     return ret;
 }

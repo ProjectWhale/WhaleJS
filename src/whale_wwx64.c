@@ -1268,7 +1268,12 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
             memset(&t, 0, sizeof(t)); t.a = -1; t.b = -1;
             t.op = WN_TEMP;
             t.aux = (int32_t)sp_pos;
-            t.is_int = w->nodes[na].is_int;
+            /* WS_MAT stores through ww_movsd_rsp, so a temp slot always holds a
+               double - never propagate is_int here. Doing so made the temp
+               claim an int32 the slot does not carry, and em_dbl then routed it
+               to em_int, which has no WN_TEMP case and fell back to em_dbl:
+               the two recursed on the same node until the stack ran out. */
+            t.size = 1;
             t.size = 1;
             na = wn_new(w, &t);
             if (na < 0)
@@ -1360,7 +1365,9 @@ static int wwx64_spill_stack(WWT *w, int from)
             memset(&t, 0, sizeof(t)); t.a = -1; t.b = -1;
             t.op = WN_TEMP;
             t.aux = (int32_t)i;
-            t.is_int = w->nodes[nd].is_int;
+            /* the slot is written as a double by WS_MAT - see the note in
+               wn_bin's materialise path */
+            t.size = 1;
             t.size = 1;
             nd = wn_new(w, &t);
             if (nd < 0)
@@ -1823,7 +1830,8 @@ static int wwx64_walk(WWT *w)
                         memset(&t, 0, sizeof(t)); t.a = -1; t.b = -1;
                         t.op = WN_TEMP;
                         t.aux = (int32_t)(w->sp - 1);
-                        t.is_int = w->nodes[nd].is_int;
+                        /* the slot is written as a double by WS_MAT */
+                        t.size = 1;
                         t.size = 1;
                         nd = wn_new(w, &t);
                         if (nd < 0)
@@ -2638,8 +2646,16 @@ static int wwx64_allocate(WWAn *a)
     for (k = 0; k < a->nlocal && ok; k++) {
         WWLocal *l = &a->loc[k];
 
-        if (l->ndefs > 31)
-            continue;           /* rare shape; single-def reads still work */
+        /* The reaching-definition set is a uint64_t, so a local with more than
+           31 definitions cannot be resolved. Skipping it here was wrong: the
+           local still got a register group, so its reads loaded whatever the
+           group happened to hold - a 31-statement accumulator returned NaN
+           while the interpreter returned the right answer. Refuse the whole
+           function instead; the generator then emits it as before. */
+        if (l->ndefs > 31) {
+            ok = 0;
+            goto out;
+        }
         for (i = 0; i < l->nuses; i++) {
             int us = l->use_stmt[i];
             int nsites = 0, first = -1;
@@ -3617,7 +3633,12 @@ static int em_dbl(WWEmit *e, int node)
             return -1;
         return r;
     }
-    if (n->is_int) {
+    /* Only nodes em_int can actually lower belong here. WN_TEMP is the one
+       node whose is_int flag is never set (its slot always holds a double), but
+       a stale flag would send this into em_int, which has no WN_TEMP case and
+       would call straight back - unbounded mutual recursion, and the crash
+       showed up as a stack overflow during compilation of a `switch`. */
+    if (n->is_int && n->op != WN_TEMP) {
         int g = em_int(e, node);
 
         if (g < 0)
@@ -3920,7 +3941,9 @@ static int em_int(WWEmit *e, int node)
     default:
         break;
     }
-    /* a double value into the int domain */
+    /* A double value into the int domain. WN_TEMP is excluded for the same
+       reason em_dbl excludes it: its slot holds a double, so it must be loaded
+       and converted, never handed back to em_dbl as an int-flagged node. */
     {
         int rx = em_dbl(e, node);
 

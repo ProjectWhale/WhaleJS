@@ -1,0 +1,21 @@
+cases=61 ok=48 wrong=2 fallback=11
+
+=== WRONG ANSWERS ===
+  call_chain: node=14960 tcc=14960 wwx=None
+      ndefined symbol 'IAT.JS_WhaleVarRefPval' (and more)
+whale jit: 3 compilation(s) failed and fell back to the interpreter: whale_jit_core_3, whale_jit_core_6, ...
+  cf_switch: node=4500 tcc=4500 wwx=None
+      WHALE_BENCH cf_switch ms=3 check=4500
+
+=== FELL BACK TO INTERPRETER (correct, but not compiled) ===
+  call_many_args: tcc wwx64
+  cf_ternary: tcc 
+  cf_while: tcc 
+  closure_counter: tcc wwx64
+  closure_two: tcc wwx64
+  locals128: tcc wwx64
+  locals64: tcc wwx64
+  nest1: tcc 
+  nest2: tcc 
+  nest3: tcc 
+  stmts512: tcc wwx64

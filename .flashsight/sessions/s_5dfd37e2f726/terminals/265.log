@@ -1,0 +1,7 @@
+370:static int newreg(FnCtx *f, WType t)
+928:static void emit_loop_check(FnCtx *f)
+963:static void emit_call_direct(FnCtx *f, uint32_t idx, int is_return)
+1022:static void emit_bounds(FnCtx *f, int addr, int width)
+1044:static void emit_addr(FnCtx *f, int slot, int base, uint32_t offset)
+1057:static void translate(FnCtx *f)
+2241:    translate(f);

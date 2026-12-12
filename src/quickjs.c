@@ -4207,8 +4207,31 @@ static JSValue whale_box_number(JSContext *ctx, double d)
     }
     return JS_NewFloat64(ctx, d);
 }
+/* alloca() belongs to the frame of the function it appears in. If the compiler
+   inlines this into its caller, the allocation is released only when THAT
+   function returns - so a loop calling a compiled callee accumulated one frame
+   per iteration and overflowed the stack after ~100 calls (measured: 99 fine,
+   100 SEGV).
+
+   `__attribute__((noinline))` is the obvious fix and is not usable here: it is
+   a gcc extension, and this file is also parsed by TinyCC through the JIT's
+   token path, which rejects it. A volatile function pointer is the portable
+   equivalent - the compiler cannot inline through an indirect call it cannot
+   resolve at compile time. */
+static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
+                                JSValue *args, JSValue *ret);
+static int (* volatile whale_fast_call_fp)(JSContext *, JSValue, int,
+                                           JSValue *, JSValue *) =
+    whale_fast_call_impl;
+
 static int whale_fast_call(JSContext *ctx, JSValue func, int argc,
                            JSValue *args, JSValue *ret)
+{
+    return whale_fast_call_fp(ctx, func, argc, args, ret);
+}
+
+static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
+                                JSValue *args, JSValue *ret)
 {
     JSRuntime *rt = ctx->rt;
     JSObject *p;
@@ -4218,6 +4241,10 @@ static int whale_fast_call(JSContext *ctx, JSValue func, int argc,
     JSContext *callee_ctx;
     size_t alloca_size;
     int whale_obj_n, i, whale_deopt;
+    /* Set when the frame-free entry refused because its identity check failed.
+       Carried down to the wrapper path, which is the only place that knows how
+       to swap in the other reading (see the nat entry block below). */
+    int whale_nat_deopt = 0;
 
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
         return 0;
@@ -4248,22 +4275,56 @@ static int whale_fast_call(JSContext *ctx, JSValue func, int argc,
                 break;
             }
         }
+        /* The stack check the ordinary path below does, moved up to cover this
+           one too. The nat entry is recursive through JS_WhaleCallValue the
+           same way any other function is - a chain of mutually calling
+           functions (run -> c -> b -> a) re-enters it three deep per iteration
+           of an outer loop, and the check used to live *below* this block, so
+           the nat path never saw it. Measured: a three-deep chain overflowed
+           the stack after ~100 loop iterations while a two-deep one survived,
+           because each level consumed a native frame with nothing counting.
+           Returning 0 falls through to the ordinary path, which reports the
+           overflow as a JS exception rather than dying on the guard page. */
+        if (ok && js_check_stack_overflow(rt, 0))
+            ok = 0;
         if (ok) {
             /* The closure cell area travels with the call: a self-recursive
-               callee's core proves its call target through it. */
-            double r = ((double (*)(JSContext *, double *, int *, void *))
+               callee's core proves its call target through it. `func` travels
+               too - the entry runs the identity check the wrapper runs, and a
+               failed check deopts to the wrapper, which swaps in the reading
+               that calls the captured helper instead of recursing. */
+            double r = ((double (*)(JSContext *, double *, int *, void *,
+                                     JSValue))
                         b->whale_nat_entry)(ctx, dargs, &ddeopt,
-                                            (void *)p->u.func.var_refs);
+                                            (void *)p->u.func.var_refs, func);
 
             if (!ddeopt) {
                 *ret = whale_box_number(ctx, r);
                 return 1;
-            }        }
+            }
+            /* deopt 3 is the entry check failing: this function was compiled
+               under the "the closure slot is me" reading and the slot holds a
+               captured helper instead. The wrapper below owns the fix - it
+               swaps in the other reading - so fall through to it rather than
+               returning 0. Returning 0 sent the call to JS_Call, which landed
+               back here, ran the same failing entry, and looped: each round
+               pushed another host frame, and the stack ran out after ~100
+               iterations of an outer loop. */
+            if (ddeopt == 3)
+                whale_nat_deopt = 3;
+        }
     }
     /* The entry's wrapper reads args[i] directly; a missing argument would
        have to be filled with undefined first, and a captured variable needs
        the interpreter's var_ref area. Both are rare - leave them to JS_Call. */
-    if (argc != b->arg_count || b->var_ref_count != 0)
+    /* A captured variable normally means "let JS_Call build the var_ref
+       area". The one exception is a nat entry that just refused on its
+       identity check: the wrapper below is what swaps in the other reading,
+       and it builds that area itself. Sending this case to JS_Call instead
+       only re-entered this function and failed the same way. */
+    if (argc != b->arg_count)
+        return 0;
+    if (b->var_ref_count != 0 && whale_nat_deopt != 3)
         return 0;
     if (js_check_stack_overflow(rt, 0))
         return 0;
@@ -4315,7 +4376,7 @@ static int whale_fast_call(JSContext *ctx, JSValue func, int argc,
         }
     }
 
-    whale_deopt = 0;
+    whale_deopt = whale_nat_deopt;
     {
         /* Same version-table dispatch as JS_CallInternal above. */
         int ver_gen = 0;
@@ -4531,7 +4592,7 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
    this pointer instead of two helper calls per access. The pointer is stable
    for the whole call - a detached var_ref points at its own value, an open
    one at the capturing frame's slot, and neither moves. */
-JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx)
+JS_EXTERN JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx)
 {
     JSVarRef **vrs = (JSVarRef **)var_refs;
     JSVarRef *vr;
@@ -22832,6 +22893,25 @@ int JS_WhaleSpecialObjectNewTarget(void)
     return OP_SPECIAL_OBJECT_NEW_TARGET;
 }
 
+/* `check_ctor`: 1 when this frame was entered as a constructor, 0 after raising
+   the TypeError the interpreter's OP_check_ctor raises.
+
+   The interpreter answers this from a local of JS_CallInternal (new_target);
+   the frame carries the same fact as is_constructor, which JS_CallInternal sets
+   from JS_CALL_FLAG_CONSTRUCTOR. So the compiled path needs no new state - only
+   the flag, which is already there. */
+int JS_WhaleCheckCtor(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+
+    if (!sf)
+        return 1;               /* no frame to judge: do not invent an error */
+    if (!sf->is_constructor) {
+        JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+        return 0;
+    }
+    return 1;
+}
 int JS_WhaleSpecialObject(JSContext *ctx, int arg, int out_slot)
 {
     JSValue v;

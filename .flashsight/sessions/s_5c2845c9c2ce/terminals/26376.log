@@ -1,0 +1,75 @@
+===== cf_ternary (tcc) =====
+[tokerr] failed at token 2059 of 2272:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_1: whale_jit.c:1: error: label 'L20' used but not defined
+whale jit: FAILED to compile whale_jit_core_1
+[tokerr] failed at token 2059 of 2272:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_2: whale_jit.c:1: error: label 'L20' used but not defined
+[tokerr] failed at token 2041 of 2254:
+===== cf_while (tcc) =====
+[tokerr] failed at token 1947 of 2188:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_1: whale_jit.c:1: error: 'L23' undeclared
+whale jit: FAILED to compile whale_jit_core_1
+[tokerr] failed at token 1947 of 2188:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_2: whale_jit.c:1: error: 'L23' undeclared
+[tokerr] failed at token 1947 of 2188:
+===== closure_counter (tcc) =====
+whale jit: compile failed (gen_ok=0 at line 13864)
+whale jit: FAILED to compile whale_jit_core_2
+whale jit: compile failed (gen_ok=0 at line 9432)
+whale jit: compile failed (gen_ok=0 at line 9432)
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_2
+===== closure_two (tcc) =====
+whale jit: compile failed (gen_ok=0 at line 13864)
+whale jit: FAILED to compile whale_jit_core_1
+whale jit: compile failed (gen_ok=0 at line 14382)
+whale jit: compile failed (gen_ok=0 at line 14382)
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1
+===== locals64 (tcc) =====
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: FAILED to compile whale_jit_core_1
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1
+===== locals128 (tcc) =====
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: FAILED to compile whale_jit_core_1
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: compile failed (gen_ok=0 at line 0)
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1
+===== nest1 (tcc) =====
+[tokerr] failed at token 2053 of 2294:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_1: whale_jit.c:1: error: 'L32' undeclared
+whale jit: FAILED to compile whale_jit_core_1
+[tokerr] failed at token 2053 of 2294:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_2: whale_jit.c:1: error: 'L32' undeclared
+[tokerr] failed at token 2053 of 2294:
+===== nest2 (tcc) =====
+[tokerr] failed at token 2089 of 2343:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_1: whale_jit.c:1: error: 'L39' undeclared
+whale jit: FAILED to compile whale_jit_core_1
+[tokerr] failed at token 2089 of 2343:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_2: whale_jit.c:1: error: 'L39' undeclared
+[tokerr] failed at token 2089 of 2343:
+===== nest3 (tcc) =====
+[tokerr] failed at token 2119 of 2386:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_1: whale_jit.c:1: error: 'L49' undeclared
+whale jit: FAILED to compile whale_jit_core_1
+[tokerr] failed at token 2119 of 2386:
+whale jit: compile failed (gen_ok=1 at line 0)
+whale jit: whale_jit_core_2: whale_jit.c:1: error: 'L49' undeclared
+[tokerr] failed at token 2119 of 2386:
+===== stmts512 (tcc) =====
+whale jit: compile failed (gen_ok=0 at line 15136)
+whale jit: FAILED to compile whale_jit_core_1
+whale jit: compile failed (gen_ok=0 at line 15136)
+whale jit: compile failed (gen_ok=0 at line 15136)
+whale jit: 1 compilation(s) failed and fell back to the interpreter: whale_jit_core_1

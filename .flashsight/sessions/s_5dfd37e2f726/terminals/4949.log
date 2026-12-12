@@ -1,0 +1,108 @@
+== bitops TCC
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0
+== bitops wwx64
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0
+== loop_sum TCC
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0
+== loop_sum wwx64
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0
+== nested TCC
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0
+== nested wwx64
+node:net:440
+      throw new ErrnoException(err, 'open');
+      ^
+
+Error: open EISDIR
+    at new Socket (node:net:440:13)
+    at createWritableStdioStream (node:internal/bootstrap/switches/is_main_thread:83:18)
+    at process.getStdout [as stdout] (node:internal/bootstrap/switches/is_main_thread:153:12)
+    at console.get (node:internal/console/constructor:221:38)
+    at console.value (node:internal/console/constructor:290:39)
+    at console.log (node:internal/console/constructor:416:26)
+    at Object.<anonymous> (C:\aaa\WhaleJS\temp\lowvar.js:23:9)
+    at Module._compile (node:internal/modules/cjs/loader:1854:14)
+    at Object..js (node:internal/modules/cjs/loader:1985:10)
+    at Module.load (node:internal/modules/cjs/loader:1577:32)
+
+Node.js v24.17.0

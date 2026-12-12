@@ -1,0 +1,5 @@
+[0mchecking for platform ... [32;1mmingw (x86_64)[0m
+[0mchecking for Mingw SDK ... [32;1mC:\Program Files\mingw64 (x86_64-w64-mingw32-)[0m
+      |               ^~[0m
+[0m[32;1m[ 92%]:[0m [36;1m<whalejs_shared>[0m [36;1mlinking.release whalejs.dll[0m
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 58.844s[0m

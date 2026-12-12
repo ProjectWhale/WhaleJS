@@ -1,0 +1,5 @@
+?? .flashsight/
+=== 最终验证 ===
+all check values match
+whale jit: 7 compilation(s) failed and fell back to the interpreter: whale_jit_core_1, whale_jit_core_4, ...
+whale wasm test: ok

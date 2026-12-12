@@ -1,0 +1,6 @@
+stage1 struct: OK, 85001 bytes
+===verify===
+218:    int stk_node[MAX_DEPTH];
+241:     * stk_node[sp] is the node id on the stack; stk_reg[sp] is the temp
+244:        N_LOCAL, N_CONST, N_TEMP, N_BINOP, N_CMP, N_CALL2, N_CALL1,
+255:    int nnode;

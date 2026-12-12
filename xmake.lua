@@ -35,6 +35,39 @@ option_end()
 --   * demo/CLI exe —— 归档只有库，没有可执行文件。
 -- 打包逻辑在 tools/whale_pack.lua（用 xmake l 跑，那里 io 完整可用，zip 纯 Lua
 -- 写，不依赖外部 tar/zip）；task 只负责保证库已构建并传配置。
+-- 导出表自检：whale_jit.h 里每个 JS_EXTERN 声明都必须在 DLL 的导出表里。
+-- 生成的代码把这些名字当 host symbol 交给 TinyCC 解析，声明了却没导出会在
+-- 编译中途报 `undefined symbol 'IAT.<name>'`，而且会污染共享的 TCC 状态、
+-- 连带后面每一次编译都失败（JS_WhaleVarRefPval / JS_WhaleObjSlotNum 都是
+-- 这么发现的）。跑法：xmake check_exports
+-- 打包逻辑在 tools/whale_pack.lua（用 xmake l 跑，那里 io 完整可用，zip 纯 Lua
+-- 写，不依赖外部 tar/zip）；task 只负责保证库已构建并传配置。
+task("check_exports")
+    set_menu {
+        usage  = "xmake check_exports",
+        description = "Verify every JS_EXTERN in whale_jit.h is exported by the DLL",
+    }
+    on_run(function ()
+        import("core.project.config")
+
+        local script = path.join(os.projectdir(), "tools", "check_exports.py")
+        local dll = path.join(os.projectdir(), "build", "mingw", "x86_64",
+                              "release", "whalejs.dll")
+        -- objdump comes from the mingw toolchain the build already uses; the
+        -- script takes it through the environment so it does not have to guess.
+        os.setenv("OBJDUMP", "C:/Program Files/mingw64/bin/objdump.exe")
+        -- The script writes its verdict to a file: xmake's os.exec/os.iorunv
+        -- return values differ between versions, and a task that reports the
+        -- wrong thing is worse than no task at all.
+        local stamp = path.join(os.tmpdir(), "whale_exports_ok")
+        os.tryrm(stamp)
+        os.exec("python \"%s\" --dll \"%s\" --stamp \"%s\"", script, dll, stamp)
+        if not os.isfile(stamp) then
+            raise("export table does not match whale_jit.h (run tools/check_exports.py for details)")
+        end
+        print("ok: every JS_EXTERN declaration is exported")
+    end)
+
 task("whale_pack")
     set_menu {
         usage  = "xmake whale_pack",

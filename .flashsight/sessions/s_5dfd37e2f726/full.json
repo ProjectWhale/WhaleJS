@@ -1,0 +1,290 @@
+{
+  "configVersion": 13,
+  "continuousFailures": 0,
+  "meta": {
+    "createdAt": 1793781630250,
+    "cwd": "C:\\aaa\\WhaleJS",
+    "pid": "p_efa5ae23",
+    "sid": "s_5dfd37e2f726",
+    "title": "Optimizing Wasm via Stackifier",
+    "titleSummarized": true
+  },
+  "sessionSettings": {
+    "autoMode": true,
+    "enterSend": "enter",
+    "filePerm": "full",
+    "model": "deepseek-v4.1-flash-1017",
+    "provider": "pr_ce57357b",
+    "thinking": "max"
+  },
+  "snapshots": [],
+  "systemOps": [
+    {
+      "detail": {
+        "model": "selfdeploy/deepseek-v4-flash"
+      },
+      "op": "setModel",
+      "t": 1793781652626
+    },
+    {
+      "detail": {
+        "configVersion": 1
+      },
+      "op": "refreshConfig",
+      "t": 1793781652634
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1793970664910
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1793970664974
+    },
+    {
+      "detail": {
+        "configVersion": 2
+      },
+      "op": "refreshConfig",
+      "t": 1793970665025
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1793983480430
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1793983480518
+    },
+    {
+      "detail": {
+        "configVersion": 3
+      },
+      "op": "refreshConfig",
+      "t": 1793983480587
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4-pro-0813"
+      },
+      "op": "setModel",
+      "t": 1793983659469
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1793983659544
+    },
+    {
+      "detail": {
+        "configVersion": 4
+      },
+      "op": "refreshConfig",
+      "t": 1793983659582
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1793983665070
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1793983665186
+    },
+    {
+      "detail": {
+        "configVersion": 5
+      },
+      "op": "refreshConfig",
+      "t": 1793983665240
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794019404253
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1794019404375
+    },
+    {
+      "detail": {
+        "configVersion": 6
+      },
+      "op": "refreshConfig",
+      "t": 1794019404438
+    },
+    {
+      "detail": {
+        "model": "deepseek-flash"
+      },
+      "op": "setModel",
+      "t": 1794019503118
+    },
+    {
+      "detail": {
+        "provider": "pr_c8dd2d7e"
+      },
+      "op": "setProvider",
+      "t": 1794019503209
+    },
+    {
+      "detail": {
+        "configVersion": 7
+      },
+      "op": "refreshConfig",
+      "t": 1794019503336
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794019520003
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1794019520124
+    },
+    {
+      "detail": {
+        "configVersion": 8
+      },
+      "op": "refreshConfig",
+      "t": 1794019520234
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794019619081
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1794019619203
+    },
+    {
+      "detail": {
+        "configVersion": 9
+      },
+      "op": "refreshConfig",
+      "t": 1794019619323
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794019663550
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1794019663662
+    },
+    {
+      "detail": {
+        "configVersion": 10
+      },
+      "op": "refreshConfig",
+      "t": 1794019663726
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794028443180
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1794028443219
+    },
+    {
+      "detail": {
+        "configVersion": 11
+      },
+      "op": "refreshConfig",
+      "t": 1794028443294
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash"
+      },
+      "op": "setModel",
+      "t": 1794028452868
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1794028452900
+    },
+    {
+      "detail": {
+        "configVersion": 12
+      },
+      "op": "refreshConfig",
+      "t": 1794028452976
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash-1017"
+      },
+      "op": "setModel",
+      "t": 1796632113507
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1796632113790
+    },
+    {
+      "detail": {
+        "configVersion": 13
+      },
+      "op": "refreshConfig",
+      "t": 1796632113972
+    }
+  ],
+  "turnCount": 376
+}

@@ -1,0 +1,5 @@
+collect2.exe: error: ld returned 1 exit status
+[0m
+sh: C:/Program Files/xmake/xmake.exe: Error 0xffffffff
+fib(30)=832040 30ms
+=== dump ===

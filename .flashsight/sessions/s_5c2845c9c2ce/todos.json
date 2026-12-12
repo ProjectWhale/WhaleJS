@@ -1,0 +1,50 @@
+[
+  {
+    "done": true,
+    "doneAt": 1797089568870,
+    "id": 1,
+    "task": "确认基线：构建 + 压测 61 例 + check_exports + perftest"
+  },
+  {
+    "done": true,
+    "doneAt": 1797091064430,
+    "id": 2,
+    "task": "复现 call_chain 的残留 token 流并定位泄漏点"
+  },
+  {
+    "done": true,
+    "doneAt": 1797091080265,
+    "id": 3,
+    "task": "修复残流泄漏并验证 c 的编译单元干净"
+  },
+  {
+    "done": true,
+    "doneAt": 1797094564566,
+    "id": 4,
+    "task": "逐个分析剩余回退用例的首个 bail 原因"
+  },
+  {
+    "done": false,
+    "doneAt": 0,
+    "id": 5,
+    "task": "全量回归 + 更新 notes + 提交"
+  },
+  {
+    "done": true,
+    "doneAt": 1797090957654,
+    "id": 6,
+    "task": "在 fold_begin 里复位 whale_loop_depth 与 whale_out_* 指向"
+  },
+  {
+    "done": true,
+    "doneAt": 1797090957655,
+    "id": 7,
+    "task": "验证 call_chain 的 core_3 token 数回到干净值"
+  },
+  {
+    "done": true,
+    "doneAt": 1797091053275,
+    "id": 8,
+    "task": "查 core_3 之后 IAT 连锁失败是否随之消失"
+  }
+]

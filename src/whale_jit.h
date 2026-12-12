@@ -222,7 +222,7 @@ void JS_WhaleJitFailUndo(void);
 void *JS_WhaleJitLastNatEntry(void);
 
 /* services the engine provides to the generator */
-int JS_WhaleVarRefIsSelf(JSContext *ctx, void **var_refs, int idx, JSValue self);
+JS_EXTERN int JS_WhaleVarRefIsSelf(JSContext *ctx, void **var_refs, int idx, JSValue self);
 /* Fill `out` with the bytecode of the function literal in cpool[idx], so the
    generator can look inside a callee that was declared in the same body. Returns
    0 when that pool entry is not a function. */
@@ -231,67 +231,70 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
 /* Closure slot read/write as a number. 0 to deopt: no binding, or a value that
    is not a number. This is what lets a function that captures an enclosing
    variable stay in the JIT instead of falling back to the interpreter. */
-int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out);
-int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v);
+JS_EXTERN int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out);
+JS_EXTERN int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v);
 /* Store the value parked in object slot `slot` into closure slot idx. This is
    the generic counterpart that `set_var_ref` needs: it keeps the value on the
    stack, and a function stored with `var c = makeCounter()` has to travel as
    the JSValue it is. */
-int JS_WhaleVarRefSetVal(JSContext *ctx, void *var_refs, int idx, int slot);
+JS_EXTERN int JS_WhaleVarRefSetVal(JSContext *ctx, void *var_refs, int idx, int slot);
 /* Is closure slot idx initialised? Returns 1 when it is (or when there is no
    such cell), 0 after raising the ReferenceError the interpreter's
    OP_get_var_ref_check would - a captured `let`/`const` read before its
    declaration. That opcode was the most common bail in the second WhaleNode
    report (44 of 157) because the parser emits it for every captured binding. */
-int JS_WhaleVarRefCheck(JSContext *ctx, void *var_refs, int idx);
+JS_EXTERN int JS_WhaleVarRefCheck(JSContext *ctx, void *var_refs, int idx);
 /* `typeof` of a value the generator already typed: parks the resulting string
    in out_slot. kind 0=number 1=boolean 2=function 3=object. */
-int JS_WhaleTypeofKind(JSContext *ctx, int kind, int out_slot);
+JS_EXTERN int JS_WhaleTypeofKind(JSContext *ctx, int kind, int out_slot);
 /* `typeof` of a parked value: parks the result string in object slot `slot`
    and answers 1, or 0 to deopt. A parked value is the only operand whose type
    is not a compile-time fact - every other kind the generator holds has a
    known typeof, so those fold without a call. */
-int JS_WhaleTypeofValue(JSContext *ctx, int val_slot, int out_slot);
+JS_EXTERN int JS_WhaleTypeofValue(JSContext *ctx, int val_slot, int out_slot);
 /* The prologue initialisations the parser emits as OP_special_object:
    `this.active_func`, the home object, `arguments`, the var object. Parks the
    answer in `out_slot`. 0 = this variant needs a JS_CallInternal local the JIT
    frame does not carry (new.target), so the caller refuses at compile time
    rather than deopting on every call. */
-int JS_WhaleSpecialObject(JSContext *ctx, int arg, int out_slot);
+JS_EXTERN int JS_WhaleSpecialObject(JSContext *ctx, int arg, int out_slot);
 /* The OP_special_object argument for `new.target`. It lives in quickjs.c's own
    enum, and the generator has to name it to know which variant to refuse at
    compile time rather than deopt on - so the engine hands over the number
    instead of a second copy of the enum drifting out of step. */
-int JS_WhaleSpecialObjectNewTarget(void);
+JS_EXTERN int JS_WhaleSpecialObjectNewTarget(void);
+/* `check_ctor`: 1 when this frame was entered as a constructor, 0 after raising
+   the TypeError the interpreter raises. Pops and pushes nothing. */
+JS_EXTERN int JS_WhaleCheckCtor(JSContext *ctx);
 /* `this`, with the interpreter's sloppy/strict rules, parked in `out_slot`.
    The receiver is neither an argument nor a local: the parser emits push_this
    in the prologue precisely to create the local, so it has to come from the
    frame. */
-int JS_WhalePushThis(JSContext *ctx, int out_slot);
+JS_EXTERN int JS_WhalePushThis(JSContext *ctx, int out_slot);
 /* Write parameter `idx` to the frame's argument slot, for a function that also
    builds an `arguments` object (which aliases arg_buf). A numeric value and a
    parked one, because either can be stored. */
-int JS_WhaleArgSetNum(JSContext *ctx, int idx, double v);
-int JS_WhaleArgSetVal(JSContext *ctx, int idx, int val_slot);
+JS_EXTERN int JS_WhaleArgSetNum(JSContext *ctx, int idx, double v);
+JS_EXTERN int JS_WhaleArgSetVal(JSContext *ctx, int idx, int val_slot);
 /* Is the value parked in `slot` nil? mode 0 = null or undefined, 1 = undefined,
    2 = null. The generator's operand types fold this away; only an opaque
    parked value has to be asked. */
-int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode);
+JS_EXTERN int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode);
 /* Compare two parked values (`===`, `==`, `<`, ...) and answer 0/1 in the double
    domain. The generator's operand slots are the two sources; only one scratch
    slot is needed, where JS_WhaleBinopVal needs three - and a comparison has no
    result value to park at all. 0 = exception or unsupported operator, so the
    caller deopts. */
-int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *out);
+JS_EXTERN int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *out);
 /* Park whatever closure slot idx holds in object slot `slot`, whatever kind of
    value it is. Used when the slot feeds a call: the value is either this
    function (self-recursion) or an enclosing closure's function. */
-int JS_WhaleVarRefGetObj(JSContext *ctx, void *var_refs, int idx, int slot);
-int JS_WhaleCheckStack(JSContext *ctx);
-void JS_WhaleDeoptNote(JSContext *ctx, int flag);   /* WHALE_DEOPT_DBG: did this call really run compiled? */
-void JS_WhaleDeoptWhy(JSContext *ctx, int code);    /* deopt census: 0=guard 1=shape 2=tag */
+JS_EXTERN int JS_WhaleVarRefGetObj(JSContext *ctx, void *var_refs, int idx, int slot);
+JS_EXTERN int JS_WhaleCheckStack(JSContext *ctx);
+JS_EXTERN void JS_WhaleDeoptNote(JSContext *ctx, int flag);   /* WHALE_DEOPT_DBG: did this call really run compiled? */
+JS_EXTERN void JS_WhaleDeoptWhy(JSContext *ctx, int code);    /* deopt census: 0=guard 1=shape 2=tag */
 /* Diagnostic: a generated core reports the value it is about to return. */
-void JS_WhaleCoreRet(JSContext *ctx, int tag, double v);
+JS_EXTERN void JS_WhaleCoreRet(JSContext *ctx, int tag, double v);
 int JS_WhaleOpSize(int op);   /* bytecode operand size, from the interpreter table */
 
 /* ---- mixed compilation: the single-instruction fallback ----
@@ -314,21 +317,21 @@ int JS_WhaleStepCovers(int op);
 /* how many values an opcode pops / pushes; -1 when op is not an opcode */
 void JS_WhaleOpArity(int op, int *n_pop, int *n_push);
 /* put generator-side value i on the operand stack: a number, or a parked object */
-int JS_WhaleStepPushNum(JSContext *ctx, int i, double v);
-int JS_WhaleStepPushSlot(JSContext *ctx, int i, int slot);
+JS_EXTERN int JS_WhaleStepPushNum(JSContext *ctx, int i, double v);
+JS_EXTERN int JS_WhaleStepPushSlot(JSContext *ctx, int i, int slot);
 /* run the instruction at bytecode offset pc_off; 0 = engine threw or not covered */
-int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push);
+JS_EXTERN int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push);
 /* read result i back: whether it is a number, its number, or park it in a slot */
-int JS_WhaleStepOutIsNum(JSContext *ctx, int i);
-double JS_WhaleStepOutNum(JSContext *ctx, int i);
-int JS_WhaleStepOutSlot(JSContext *ctx, int i, int slot);
+JS_EXTERN int JS_WhaleStepOutIsNum(JSContext *ctx, int i);
+JS_EXTERN double JS_WhaleStepOutNum(JSContext *ctx, int i);
+JS_EXTERN int JS_WhaleStepOutSlot(JSContext *ctx, int i, int slot);
 /* Result i as a boolean: whether it is one, and its 0/1 value. A stepped
    instruction whose result is a boolean (is_null and friends) does not need an
    object slot for it. */
-int JS_WhaleStepOutIsBool(JSContext *ctx, int i);
-int JS_WhaleStepOutBool(JSContext *ctx, int i);
+JS_EXTERN int JS_WhaleStepOutIsBool(JSContext *ctx, int i);
+JS_EXTERN int JS_WhaleStepOutBool(JSContext *ctx, int i);
 /* release the first n operand slots - they are only this instruction's stage */
-void JS_WhaleStepClear(JSContext *ctx, int n);
+JS_EXTERN void JS_WhaleStepClear(JSContext *ctx, int n);
 
 /* Object slots: the GC-visible place for the JIT to keep an object across a
    helper call (see WHALE_OBJ_SLOTS above). The engine implements these against
@@ -390,7 +393,7 @@ JS_EXTERN int JS_WhaleObjDefineAtom(JSContext *ctx, int obj_slot, int field_atom
    `out_slot`, using the caller's (shape, pointer) cache pair. 0 means deopt -
    not an object, no such property, or an accessor. This is the nested-record
    arm: `v.props` is an object, so the numeric read above can only refuse it. */
-int JS_WhaleObjFieldVal(JSContext *ctx, int slot, int atom,
+JS_EXTERN int JS_WhaleObjFieldVal(JSContext *ctx, int slot, int atom,
                         void **shape_cache, void **ptr_cache, int out_slot,
                         int *deopt);
 
@@ -412,7 +415,7 @@ JS_EXTERN int JS_WhaleCpoolClosure(JSContext *ctx, int idx, int k);
 JS_EXTERN int JS_WhaleObjSetName(JSContext *ctx, int slot, int atom);
 /* Truthiness of the value parked in slot k as 0/1, or -1 on a bad slot. */
 JS_EXTERN int JS_WhaleObjToBool(JSContext *ctx, int slot);
-JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it back */
+JS_EXTERN JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it back */
 /* Park a plain number in slot k, so it can be a call argument (JS_Call takes
    JSValues, and an argument has to stay visible to GC while the callee runs). */
 JS_EXTERN int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
@@ -420,7 +423,7 @@ JS_EXTERN int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
    arg_base..arg_base+argc-1. The result is parked in ret_slot, or dropped when
    ret_slot is negative. 0 means deopt (the call threw). Callee and arguments are
    borrowed from their slots, which is what keeps them alive across the call. */
-int JS_WhaleCallValue(JSContext *ctx, int func_slot, int argc, int arg_base,
+JS_EXTERN int JS_WhaleCallValue(JSContext *ctx, int func_slot, int argc, int arg_base,
                       int ret_slot);
 /* Speculative inline support: resolve closure slot `idx` to the bytecode
    function it currently holds (filling `out` the way whale_on_call does, and
@@ -431,98 +434,98 @@ int JS_WhaleCallValue(JSContext *ctx, int func_slot, int argc, int arg_base,
 int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
                            void **fn_out, JSWhaleFuncInfo *out);
 int JS_WhaleVrExpectAdd(void *fn);
-int JS_WhaleVarRefIsFn(JSContext *ctx, void *var_refs, int idx, int expect_slot);
+JS_EXTERN int JS_WhaleVarRefIsFn(JSContext *ctx, void *var_refs, int idx, int expect_slot);
 /* The storage cell of closure slot `idx`: get_var_ref/put_var_ref become
    tag-checked loads and stores through it (zero helper calls per access). */
-JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx);
+JS_EXTERN JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx);
 /* OP_call_method: the callee is a property of a receiver. Receiver and method
    travel in their own slots, the receiver becoming `this`; everything else is
    JS_WhaleCallValue. 0 means the call threw - the exception is pending and the
    callee must not run again. */
-int JS_WhaleCallMethodValue(JSContext *ctx, int func_slot, int this_slot,
+JS_EXTERN int JS_WhaleCallMethodValue(JSContext *ctx, int func_slot, int this_slot,
                             int argc, int arg_base, int ret_slot);
 /* `new F(...)`: the same slot arrangement as JS_WhaleCallValue, but through the
    constructor path, so the result is a new object and the callee is its own
    new.target. One call out is the whole cost - `new` does the prototype dance. */
-int JS_WhaleConstructValue(JSContext *ctx, int func_slot, int argc, int arg_base,
+JS_EXTERN int JS_WhaleConstructValue(JSContext *ctx, int func_slot, int argc, int arg_base,
                            int ret_slot);
 /* The same call, to this function itself, for arguments the double domain cannot
    carry: the self-recursion path packs its arguments into a double array, so a
    self-call that passes a parked object has to come through here instead. The
    function itself comes from the running frame - see the definition. */
-int JS_WhaleCallSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot);
+JS_EXTERN int JS_WhaleCallSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot);
 /* Duplicate slot src into slot dst (moving an already-parked value into the
    contiguous scratch area a call needs). */
-int JS_WhaleObjSlotCopy(JSContext *ctx, int src, int dst);
+JS_EXTERN int JS_WhaleObjSlotCopy(JSContext *ctx, int src, int dst);
 /* Park argument `v` in slot k when it is an object, so a parameter used as the
    receiver of a property access can travel as the JSValue it is. 0 means "not an
    object" and deopts. */
-int JS_WhaleArgGetObj(JSContext *ctx, JSValue v, int slot);
+JS_EXTERN int JS_WhaleArgGetObj(JSContext *ctx, JSValue v, int slot);
 /* Park argument `v` in slot k whatever its tag. A parameter that is stored into
    an object field as its value (`{ props: props }`) may be an object, a string
    or null, so no tag assumption is legal there. */
-int JS_WhaleArgGetVal(JSContext *ctx, JSValue v, int slot);
+JS_EXTERN int JS_WhaleArgGetVal(JSContext *ctx, JSValue v, int slot);
 /* The pending exception as a value the generated code can return. */
-JSValue JS_WhaleExceptionValue(JSContext *ctx);
+JS_EXTERN JSValue JS_WhaleExceptionValue(JSContext *ctx);
 
 /* Typed-array support. The generated code has no JSValue domain, so an array
    travels as an object slot number - a compile-time constant - and these do the
    object work. Each returns 0 to mean "deopt", and none may raise. */
-int JS_WhaleGetGlobalObj(JSContext *ctx, int atom, int slot);
-int JS_WhaleNewU8Array(JSContext *ctx, int ctor_slot, double n, int out_slot);
-int JS_WhaleTAU8Get(JSContext *ctx, int slot, double idx, double *out);
-int JS_WhaleTAU8Set(JSContext *ctx, int slot, double idx, double v);
+JS_EXTERN int JS_WhaleGetGlobalObj(JSContext *ctx, int atom, int slot);
+JS_EXTERN int JS_WhaleNewU8Array(JSContext *ctx, int ctor_slot, double n, int out_slot);
+JS_EXTERN int JS_WhaleTAU8Get(JSContext *ctx, int slot, double idx, double *out);
+JS_EXTERN int JS_WhaleTAU8Set(JSContext *ctx, int slot, double idx, double v);
 
 /* Buffer base + element count for a Uint8Array in `slot`, so generated code can
    fetch both once and then index directly instead of calling an accessor per
    element. NULL means deopt. */
-uint8_t *JS_WhaleTAU8Ptr(JSContext *ctx, int slot, double *len_out);
+JS_EXTERN uint8_t *JS_WhaleTAU8Ptr(JSContext *ctx, int slot, double *len_out);
 
 /* Nonzero-byte count over [lo, hi] (inclusive) of the Uint8Array in `slot`,
    for whole-loop `if (arr[g]) acc++` reduction. Negative means deopt. */
-double JS_WhaleTAU8CountNZ(JSContext *ctx, int slot, double lo, double hi);
+JS_EXTERN double JS_WhaleTAU8CountNZ(JSContext *ctx, int slot, double lo, double hi);
 
 /* Plain-object fields, for the JIT's object-literal path. `JS_WhaleObjShape`
    gives an opaque key the generated code caches; `JS_WhaleObjFieldPtr` resolves
    a property against it and returns the address of its value, or NULL to deopt
    (wrong shape, missing property, or an accessor). */
-int JS_WhaleObjNew(JSContext *ctx, int slot);
-void *JS_WhaleObjShape(JSContext *ctx, int slot);
-JSValue *JS_WhaleObjFieldPtr(JSContext *ctx, int slot, int atom, void **shape_io);
+JS_EXTERN int JS_WhaleObjNew(JSContext *ctx, int slot);
+JS_EXTERN void *JS_WhaleObjShape(JSContext *ctx, int slot);
+JS_EXTERN JSValue *JS_WhaleObjFieldPtr(JSContext *ctx, int slot, int atom, void **shape_io);
 /* Define a numeric property, for an object literal's initialisers. */
-int JS_WhaleObjDefineNum(JSContext *ctx, int slot, int atom, double v);
+JS_EXTERN int JS_WhaleObjDefineNum(JSContext *ctx, int slot, int atom, double v);
 /* Define a property from a parked value instead of a double. */
 JS_EXTERN int JS_WhaleObjDefineValue(JSContext *ctx, int slot, int atom, int val_slot);
 
 /* The cold branch of an inlined property read: sets *deopt and returns 0 when
    the value is neither an int32 nor a float64. */
-double JS_WhaleObjValueNum(JSContext *ctx, JSValue *v, int *deopt);
+JS_EXTERN double JS_WhaleObjValueNum(JSContext *ctx, JSValue *v, int *deopt);
 /* Packed-array access: the backing store plus element count (NULL to deopt), a
    fresh empty array, and a numeric element store that appends. */
-JSValue *JS_WhaleArrPtr(JSContext *ctx, int slot, double *len_out);
-int JS_WhaleArrNew(JSContext *ctx, int slot);
-int JS_WhaleArrSetNum(JSContext *ctx, int slot, double idx, double v);
+JS_EXTERN JSValue *JS_WhaleArrPtr(JSContext *ctx, int slot, double *len_out);
+JS_EXTERN int JS_WhaleArrNew(JSContext *ctx, int slot);
+JS_EXTERN int JS_WhaleArrSetNum(JSContext *ctx, int slot, double idx, double v);
 /* The same store, with the value parked in another slot - `out[i] = t` where t
    is an object or any opaque value. */
-int JS_WhaleArrSetVal(JSContext *ctx, int slot, double idx, int val_slot);
+JS_EXTERN int JS_WhaleArrSetVal(JSContext *ctx, int slot, double idx, int val_slot);
 /* Park argument `idx` in object slot `slot` as a packed array; 0 to deopt. Lets
    a function that takes an array stay in the JIT - the generated code assumes
    the parameter is one (a wrong guess only bails) and this checks it. */
-int JS_WhaleArrBind(JSContext *ctx, int slot, JSValue *args, int idx);
+JS_EXTERN int JS_WhaleArrBind(JSContext *ctx, int slot, JSValue *args, int idx);
 /* `arr[idx]` with the container left on the stack (`get_array_el2`). The element
    is parked in `out_slot` as an opaque value - it may be an object, a string or
    a hole, none of which fit a double. 0 to deopt. */
-int JS_WhaleArrGetVal(JSContext *ctx, int slot, double idx, int out_slot);
+JS_EXTERN int JS_WhaleArrGetVal(JSContext *ctx, int slot, double idx, int out_slot);
 
 /* Numeric property access with a shape cache held in the caller: *shape_cache
    and *ptr_cache are two opaque words the generated code declares. Sets *deopt
    and returns 0 when the shape changed under it, the property is missing, or
    the value is neither an int32 nor a float64. */
-double JS_WhaleObjFieldNum(JSContext *ctx, int slot, int atom,
+JS_EXTERN double JS_WhaleObjFieldNum(JSContext *ctx, int slot, int atom,
                            void **shape_cache, void **ptr_cache, int *deopt);
 JS_EXTERN int JS_WhaleObjStoreValue(JSContext *ctx, int slot, int atom, int val_slot,
                                     void **shape_cache, void **ptr_cache);
-int JS_WhaleObjStoreNum(JSContext *ctx, int slot, int atom, double v,
+JS_EXTERN int JS_WhaleObjStoreNum(JSContext *ctx, int slot, int atom, double v,
                         void **shape_cache, void **ptr_cache);
 
 /* The native form of an object - a second view of the same thing, which travels with
@@ -532,20 +535,20 @@ int JS_WhaleObjStoreNum(JSContext *ctx, int slot, int atom, double v,
    The ...Slot forms take an object slot, which is how generated code holds an object.
    Field/Put are what the field paths use when a native form is present; they refuse
    (deopt) when it is absent or the shape has moved on, and the caller falls back. */
-int JS_WhaleNativeEnsureSlot(JSContext *ctx, int slot, const int *atoms, int n);
-double JS_WhaleNativeSlotFieldNum(JSContext *ctx, int slot, int col, int *deopt);
-int JS_WhaleNativeSlotPutNum(JSContext *ctx, int slot, int col, int atom, double v);
+JS_EXTERN int JS_WhaleNativeEnsureSlot(JSContext *ctx, int slot, const int *atoms, int n);
+JS_EXTERN double JS_WhaleNativeSlotFieldNum(JSContext *ctx, int slot, int col, int *deopt);
+JS_EXTERN int JS_WhaleNativeSlotPutNum(JSContext *ctx, int slot, int col, int atom, double v);
 
 /* The C-struct object: a new kind of object whose property values live in flat columns
    reached by a compile-time offset. The generated code calls these by slot, the way it
    holds any object. New builds one and fills `slot`; the other two read and write one
    column. See notes/whale-struct-object.md. */
-int JS_WhaleStructNew(JSContext *ctx, const int *atoms, int nslots, int slot);
-int JS_WhaleStructFieldNum(JSContext *ctx, int slot, JSAtom atom, double *out);
-int JS_WhaleStructSetNum(JSContext *ctx, int slot, JSAtom atom, double v);
+JS_EXTERN int JS_WhaleStructNew(JSContext *ctx, const int *atoms, int nslots, int slot);
+JS_EXTERN int JS_WhaleStructFieldNum(JSContext *ctx, int slot, JSAtom atom, double *out);
+JS_EXTERN int JS_WhaleStructSetNum(JSContext *ctx, int slot, JSAtom atom, double v);
 /* The struct's flat column array (see JS_WhaleStructNew). Valid for the
    struct's lifetime; a factory writes its columns through it directly. */
-JSValue *JS_WhaleStructDataPtr(JSContext *ctx, int slot, double *len_out);
+JS_EXTERN JSValue *JS_WhaleStructDataPtr(JSContext *ctx, int slot, double *len_out);
 
 /* Compile-time only - never called by generated code. Does global `atom` name
    the Uint8Array constructor? Asking while emitting is what keeps each stack
@@ -555,12 +558,12 @@ int JS_WhaleGlobalIsU8Ctor(JSContext *ctx, int atom);
 /* Test hook: force a GC, then report the .length of whatever is in slot k, or -1
    if the slot does not hold an object. It exists to prove the slots survive a
    collection, which is otherwise unobservable from JS. */
-int JS_WhaleObjProbe(JSContext *ctx, int k);
+JS_EXTERN int JS_WhaleObjProbe(JSContext *ctx, int k);
 
 /* Park a copy of v in slot 0, collect, then report its .length (-1 if v is not an
    object). Combined into one call so generated code never has to reference
    js_dup, which is static to the engine. */
-int JS_WhaleObjProbeFrom(JSContext *ctx, JSValue v);
+JS_EXTERN int JS_WhaleObjProbeFrom(JSContext *ctx, JSValue v);
 
 /* Keyword ids for the token emitters. The generator names a keyword; the
    TinyCC-side file maps it to its own TOK_*. ORDER MUST MATCH kwtok[] in
@@ -605,5 +608,31 @@ int JS_WhaleTokCInt(void);
 int JS_WhaleTokCDouble(void);
 /* the token id for an identifier (token-table lookup, same id for same name). */
 int JS_WhaleTokIdent(const char *name);
+
+/* ---- host symbols the generated code calls but nothing else declares ----
+
+   These four are named by emitted tokens and registered in whale_host_syms,
+   yet they had no declaration here - so on a DLL build they were not in the
+   export table and TinyCC could not resolve them. The static build hid it:
+   whalejs.exe links them directly and never consults an export table, which
+   is why only the DLL shape would have failed, at runtime, mid-compile.
+   tools/check_exports.py compares whale_host_syms against the DLL and is what
+   found them. */
+JS_EXTERN int JS_WhaleToInt32(double d);
+JS_EXTERN int JS_WhaleGetGlobalNum(JSContext *ctx, int atom, double *out);
+JS_EXTERN JSValue JS_WhaleUndefined(JSContext *ctx);
+/* The boxing helpers the generated wrapper calls: unbox an argument, box a
+   result. Defined in whale_jit.c itself, which is why they were easy to miss -
+   nothing outside that file had to name them, and the static build links them
+   without an export table. */
+JS_EXTERN JSValue whale_jit_box_num(JSContext *ctx, double d);
+JS_EXTERN int whale_jit_unbox_num(JSContext *ctx, JSValue v, double *out);
+JS_EXTERN JSValue JS_WhaleNewFloat64(JSContext *ctx, double d);
+JS_EXTERN JSValue JS_WhaleNewBool(JSContext *ctx, int b);
+/* The direct emitter's call gate: generated code reaches a wwx64 core through
+   this instead of a tcc_add_symbol'd pointer, so the name has to be exported
+   exactly like the rest. */
+JS_EXTERN double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
+                                  int *deopt, JSValue *ret_obj, void *var_refs);
 
 #endif /* WHALE_JIT_H */

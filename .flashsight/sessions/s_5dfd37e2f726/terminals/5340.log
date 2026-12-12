@@ -1,0 +1,6 @@
+  [gcc] 400x fibg(30) again = 1 ms (compiled code only)
+whale api test: ok
+whale jit: 7 compilation(s) failed and fell back to the interpreter: whale_jit_core_1, whale_jit_core_4, ...
+=== 
+  raised: InternalError: interrupted
+whale wasm test: ok

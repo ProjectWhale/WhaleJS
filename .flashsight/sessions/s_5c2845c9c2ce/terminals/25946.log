@@ -1,0 +1,5 @@
+[0m[32;1m[ 25%]:[0m [36;1m<whalejs_static>[0m cache compiling.release src\whale_emit_x64.c[0m
+[0m[32;1m[ 25%]:[0m [36;1m<whalejs_static>[0m cache compiling.release src\libunicode.c[0m
+[0m[32;1m[ 75%]:[0m [36;1m<whalejs_static>[0m [36;1marchiving.release libwhalejs.a[0m
+[0m[32;1m[ 80%]:[0m [36;1m<whalejs_cli>[0m [36;1mlinking.release whalejs.exe[0m
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 62.656s[0m

@@ -1,0 +1,14 @@
+63:extern int whale_trunc_sat32_s(double);
+64:extern int whale_trunc_sat32_u(double);
+65:extern unsigned long long whale_trunc_sat64_s(double);
+66:extern unsigned long long whale_trunc_sat64_u(double);
+1130:        case 0x05: {    /* else */
+1496:           The saturating truncations live behind the 0xfc prefix.
+2025:    { "int",                 "whale_trunc_sat32_s", "d" },
+2026:    { "int",                 "whale_trunc_sat32_u", "d" },
+2027:    { "unsigned long long",  "whale_trunc_sat64_s", "d" },
+2028:    { "unsigned long long",  "whale_trunc_sat64_u", "d" },
+2484:            { "whale_trunc_sat32_s", (void *)whale_trunc_sat32_s },
+2485:            { "whale_trunc_sat32_u", (void *)whale_trunc_sat32_u },
+2486:            { "whale_trunc_sat64_s", (void *)whale_trunc_sat64_s },
+2487:            { "whale_trunc_sat64_u", (void *)whale_trunc_sat64_u },

@@ -1,0 +1,28 @@
+engine 'qjs' not found on PATH - skipped
+case              node        whalejs     entries   
+----------------------------------------------------
+arith             63 ms       97 ms       1         
+arr_methods       3 ms        25 ms       47        
+array             18 ms       41 ms       40        
+bitops            15 ms       134 ms      2         
+branch            27 ms       54 ms       2         
+closure           3 ms        14 ms       20000     
+fib               32 ms       89 ms       31        
+floatlit          64 ms       94 ms       1         
+ident             7 ms        14 ms       2         
+immutable_update  13 ms       29 ms       920       
+list_reconcile    10 ms       31 ms       6001      
+locals            26 ms       95 ms       2         
+loop_sum          17 ms       57 ms       2         
+minmax            66 ms       59 ms       2         
+mixed             56 ms       175 ms      1         
+nested            17 ms       18 ms       2         
+nested2d          2 ms        15 ms       9         
+object            25 ms       37 ms       20        
+objfields         20 ms       37 ms       20        
+objshape          49 ms       140 ms      48        
+props_diff        3 ms        34 ms       39801     
+sieve             42 ms       132 ms      20        
+string            6 ms        20 ms       8         
+stringcat         1 ms        4 ms        1         
+vnode_build       2 ms        2 ms        901       

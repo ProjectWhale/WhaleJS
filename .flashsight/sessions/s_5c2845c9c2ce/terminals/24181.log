@@ -1,0 +1,14 @@
+  [tok] token-stream compile: compiled
+        result = 6.50 (expected 6.50)
+  [x64] direct emit: committed
+        result = 6.50 (expected 6.50)
+  [tcc] 400x fibi(30) = 1 ms
+  [void] compiled 4 function(s)
+  [fuse] compiled 1 function(s)
+  [const] compiled 1 function(s)
+  [let] compiled 1 function(s)
+  [try] compiled 1 function(s)
+  [gcc] 400x fibg(30) = 218 ms (incl. one gcc compile)
+  [gcc] 400x fibg(30) again = 1 ms (compiled code only)
+whale api test: ok
+whale jit: 7 compilation(s) failed and fell back to the interpreter: whale_jit_core_1, whale_jit_core_4, ...

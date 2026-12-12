@@ -1,0 +1,41 @@
+=== run with dbg ===
+[inst] tag=obj cid=20 want=68
+[inst-mod] obj exc=0
+[wasm-c] funcs=5 imported=0
+[wasm-c] whale_wasm_1_0 translated
+[wasm-c] whale_wasm_1_1 translated
+[wasm-c] whale_wasm_1_2 translated
+[wasm-c] whale_wasm_1_3 translated
+[wasm-c] whale_wasm_1_4 translated
+[wasm-c] resolve whale_wasm_1_0=0000021dba5a1a48 whale_wasm_1_0__w=0000021dba5a1a78
+[wasm-c] resolve whale_wasm_1_1=0000021dba5a1ab4 whale_wasm_1_1__w=0000021dba5a1e14
+[wasm-c] resolve whale_wasm_1_2=0000021dba5a1e77 whale_wasm_1_2__w=0000021dba5a21ab
+[wasm-c] resolve whale_wasm_1_3=0000021dba5a21ff whale_wasm_1_3__w=0000021dba5a2261
+[wasm-c] resolve whale_wasm_1_4=0000021dba5a22b5 whale_wasm_1_4__w=0000021dba5a231c
+[export] kind=2 idx=0 name=memory
+[export] kind=0 idx=0 name=__wasm_call_ctors
+[wasm] __wasm_call_ctors -> native (np=0 nr=0 r0=-1)
+[export] kind=3 idx=0 name=__stack_pointer
+[export] kind=0 idx=1 name=fill
+[wasm] fill -> native (np=2 nr=1 r0=1)
+[export] kind=0 idx=2 name=sum
+[wasm] sum -> native (np=1 nr=1 r0=1)
+[export] kind=0 idx=3 name=mix
+[wasm] mix -> native (np=1 nr=1 r0=1)
+[export] kind=0 idx=4 name=mix64
+[wasm] mix64 -> native (np=1 nr=1 r0=2)
+[export] kind=3 idx=4 name=__dso_handle
+[export] kind=3 idx=5 name=__data_end
+[export] kind=3 idx=6 name=__rodata_start
+[export] kind=3 idx=7 name=__rodata_end
+[export] kind=3 idx=8 name=__stack_low
+[export] kind=3 idx=9 name=__stack_high
+[export] kind=3 idx=10 name=__global_base
+[export] kind=3 idx=11 name=__heap_base
+[export] kind=3 idx=12 name=__heap_end
+[export] kind=3 idx=1 name=__memory_base
+[export] kind=3 idx=2 name=__table_base
+[export] kind=3 idx=13 name=__wasm_first_page_end
+[export] kind=3 idx=3 name=__tls_base
+[inst-mod] setopaque=0 class=69
+[wasm-call] np=2 p0=1 nr=1 r0=1

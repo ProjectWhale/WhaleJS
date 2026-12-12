@@ -1,0 +1,4 @@
+ReferenceError: require is not defined
+    at <anonymous> (temp/mix.js:1:10)
+
+RC=0

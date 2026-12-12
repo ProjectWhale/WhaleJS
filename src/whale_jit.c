@@ -3241,14 +3241,25 @@ static void fold_begin(void)
         go_num = (double *)malloc((size_t)WHALE_TOK_INIT * sizeof(double));
         go_cap = (go_tok && go_num) ? WHALE_TOK_INIT : 0;
     }
+    /* A previous compile that bailed inside a loop left the output aimed at
+       that loop's buffer: loop_begin() switches whale_out_* to it, and the
+       `goto out` on a bail skips loop_end(), which is the only place that
+       switches back. fold_begin() used to reset only go_len, so the next
+       function's tokens were appended to the dead loop body - and when that
+       body was finally handed on it carried the previous function's code
+       (`run` bailed, `c` compiled, and c's unit held run's loop: `'L1'
+       undeclared`, 2377 tokens for a 6-byte function). Resetting the depth
+       here also stops every later loop from seeing a phantom enclosing loop.
+       The loop buffers themselves are kept: loop_begin() reuses them. */
+    whale_loop_depth = 0;
     whale_out_tok = go_tok;
     whale_out_num = go_num;
     whale_out_len = &go_len;
     whale_out_cap = &go_cap;
     whale_out_owner = 0;
+    go_len = 0;
     JS_WhaleTokSinkSetGrow(whale_gw_grow);
     JS_WhaleTokSink(gw_tok, gw_num, gw_cap);
-    go_len = 0;
     /* fresh name space for this function's materialised slots */
     whale_vserial = 0;
     whale_vpin_next = 0;
@@ -4151,7 +4162,6 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
             for (j = body_start; j < body_end; j++) {
                 int t = l->tok[j];
                 double v = l->num[j];
-
                 if (t == lgid) {
                     /* induction increment `Lg = ...;` dies (g is the literal
                        k in this copy); any other store to Lg would have
@@ -4159,6 +4169,19 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
                     if (j + 1 < body_end && l->tok[j + 1] == '=') {
                         while (j < body_end && l->tok[j] != ';')
                             j++;
+                        /* The increment may be comma-fused with the statement
+                           before it (`acc = acc + j, j = j + 1;`), and the
+                           comma is already in the output by now. Dropping
+                           only `j = j + 1;` leaves it dangling, and the next
+                           thing emitted - typically the loop's exit label -
+                           lands behind it: `L0 = (L0+0), L23 : ...`, which
+                           TinyCC reports as `'L23' undeclared`. Replace the
+                           separator with the `;` the fused statement no
+                           longer has, so the previous store stays a
+                           statement. */
+                        if (*whale_out_len > 0 &&
+                            whale_out_tok[*whale_out_len - 1] == ',')
+                            whale_out_tok[(*whale_out_len) - 1] = ';';
                         continue;
                     }
                     /* a read of the induction variable: the trip literal */
@@ -8469,6 +8492,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_INT); wt_id("val_slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhalePushThis"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCheckCtor"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCmpValNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
         wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
@@ -9314,10 +9339,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            straight-line segment the presence-flag dedup reasons about: a flag
            proven on one incoming edge is not proven on the other. */
         if (targets[pos]) {
+            /* A label cannot sit inside a comma sequence: `a = 1, b = 2, L:
+               c = 3;` is not C, and TinyCC reports it as `'L23' undeclared`
+               because the label is parsed as an expression operand. The close
+               has to come BEFORE local_flush_all: that call materialises
+               pending locals through whale_comma_continue(), which writes the
+               `,` into the output - closing afterwards leaves the comma
+               already there and the label lands behind it (measured: cf_while
+               emitted `L0=(L0+0), L0=(L0+1), L23: L1=(L1+1);`). */
+            whale_comma_close();
             local_flush_all(var_count);
             whale_sp_reset();
         }
-
         /* The fresh-struct window closes at any boundary a jump can reach or
            any call: past either, the object in the slot may not be the one
            JS_WhaleStructDataPtr resolved. */
@@ -9441,13 +9474,22 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 *whale_out_len = whale_selfjump_before;   /* the jump was the last emission */
                 whale_selfjump_tgt = -1;
             }
+            /* Two closes, for two different producers. local_flush_all() (at
+               the top of this block) and fold_materialize_live() both
+               materialise through the comma machinery, and each re-opens the
+               sequence after closing it - so the label has to be preceded by
+               a close that nothing can undo. */
+            whale_comma_close();
             fold_materialize_live(sp, cur, var_count);
+            whale_comma_close();
             {
                 int fm = fold_mark();
 
                 if (whale_dbg_env("WHALE_OP_DBG"))
-                    fprintf(stderr, "[label] pos=%d depth=%d outlen=%d\n",
-                            pos, whale_loop_depth, *whale_out_len);
+                    fprintf(stderr, "[label] pos=%d depth=%d outlen=%d comma=%d base=%d len=%d tail=%d\n",
+                            pos, whale_loop_depth, *whale_out_len, whale_comma_open,
+                            whale_comma_base, whale_comma_len,
+                            (*whale_out_len > 0) ? whale_out_tok[*whale_out_len - 1] : -1);
                 wt_slot("L", pos); wt(':');
                 fold_commit(fm);
             }
@@ -9532,6 +9574,25 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 } else if (p4 < len && pc[p4] == OP_put_loc) {
                     dst = (int)whale_get_u16(pc + p4 + 1);
                     l4 = 3;
+                }
+                /* The whole span below is about to be replaced by one emitted
+                   statement, and `pos` jumps to p4 + l4 - so every bytecode
+                   offset in [pos, p4 + l4) stops being a position the loop
+                   visits. A jump INTO that span therefore loses its landing
+                   site: the label is never emitted and the unit fails to
+                   compile with `label 'L<n>' used but not defined`.
+
+                   The ternary is the shape that hits it: `c ? a : b` compiles
+                   to `<a>; goto L; L2: <b>; L: put_loc`, so the join label L
+                   names the put_loc - exactly the instruction this peephole
+                   wants to swallow. cf_ternary, cf_while and nest1..3 all
+                   fell back to the interpreter on this one rule.
+
+                   Refusing the fusion here is always safe: the plain path
+                   emits the same three instructions one at a time. */
+                if (l4 > 0 && !whale_fuse_span_clear(targets, pos, p4 + l4)) {
+                    dst = -1;
+                    l4 = 0;
                 }
 
                 /* Algebraic identities that remove the operation entirely, and
@@ -10790,6 +10851,27 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 cur[var_count + sp] = WHALE_VAL_T(os);
                 sp++;
+            }
+
+        /* `check_ctor`: the prologue of a class constructor, emitted before
+           anything else, and it pops and pushes nothing - it only raises a
+           TypeError when the function was called without `new`. That answer is
+           one flag on the frame (sf->is_constructor, set by JS_CallInternal
+           from the call flags), so it costs one helper call and no slot.
+
+           Without this arm every class constructor - and every `new` that
+           reaches one - fell back to the interpreter at position 0, which is
+           the same shape that made OP_special_object the largest refusal in
+           the census. */
+        case OP_check_ctor:
+            {
+                int fm = fold_mark();
+
+                wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleCheckCtor");
+                wt('('); wt_id("ctx"); wt(')'); wt(')'); wt('{');
+                wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                fold_commit(fm);
             }
             break;
 
@@ -15208,7 +15290,37 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            `get_var_ref` prologue reads the cell to prove the call target),
            and passing it costs one register - the entry itself still does no
            frame setup, no unboxing and no boxing, which is the whole point. */
-        wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(')'); wt('{');
+        wk(JS_WK_VOID); wt('*'); wt_id("var_refs"); wt(',');
+        /* The callee's own JSValue, for the identity check below. The wrapper
+           has always taken it; this entry did not, and that was the bug: a
+           function compiled under the "the closure slot is me" reading calls
+           its own core for what is really a captured helper, and only the
+           identity check can tell the two apart. Without it here, the nat
+           path ran that core unguarded and recursed into itself forever.
+           Measured: `a -> b -> c` (b inlines a) died with a stack overflow
+           after ~100 outer-loop iterations while every two-level chain was
+           fine. */
+        wt_id("JSValue"); wt_id("whale_self"); wt(')'); wt('{');
+        if (whale_gen_self_ref) {
+            /* Same check, same deopt code as the wrapper's prologue. Returning
+               *deopt = 3 is what makes the caller fall back to the wrapper,
+               which switches to the other reading - the one that calls the
+               captured helper for real. */
+            int k;
+
+            for (k = 0; k < WHALE_VR_MAX; k++) {
+                if (!var_ref_used[k])
+                    continue;
+                wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefIsSelf"); wt('(');
+                wt_id("ctx"); wt(','); wt_id("var_refs"); wt(','); wt_int(k); wt(',');
+                wt_id("whale_self"); wt(')'); wt(')'); wt('{');
+                wt('*'); wt_id("deopt"); wt('='); wt_int(3); wt(';');
+                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+            }
+            if (whale_dbg_env("WHALE_JIT_DUMP"))
+                fprintf(stderr, "[nat] self-guard emitted (%u slots)\n",
+                        (unsigned)whale_gen_self_ref);
+        }
         if (getenv("WHALE_CORE_RET")) {
             wk(JS_WK_DOUBLE); wt_id("_wcr"); wt(';');
             wt_id("_wcr"); wt('=');
@@ -15499,6 +15611,7 @@ static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleTypeofKind),
     WHALE_HOST_SYM(JS_WhaleSpecialObject),
     WHALE_HOST_SYM(JS_WhaleSpecialObjectNewTarget),
+    WHALE_HOST_SYM(JS_WhaleCheckCtor),
     WHALE_HOST_SYM(JS_WhalePushThis),
     WHALE_HOST_SYM(JS_WhaleArgSetNum),
     WHALE_HOST_SYM(JS_WhaleArgSetVal),

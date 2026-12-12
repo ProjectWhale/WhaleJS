@@ -1,0 +1,15 @@
+[0m[32;1m[ 74%]:[0m [36;1m<whale_test>[0m [36;1mlinking.release whale_test.exe[0m
+[0m[32;1m[ 74%]:[0m [36;1m<whale_wasm_demo>[0m [36;1mlinking.release whale_wasm_demo.exe[0m
+[0m[32;1m[ 74%]:[0m [36;1m<whale_wasm_test>[0m [36;1mlinking.release whale_wasm_test.exe[0m
+[0m[32;1m[ 74%]:[0m [36;1m<whalejs_cli>[0m [36;1mlinking.release whalejs.exe[0m
+[0m[32;1m[100%]:[0m [32;1mbuild ok, spent 21.906s[0m
+cf_ternary         0
+cf_while           1
+nest1              1
+nest2              1
+nest3              1
+stmts512           1
+closure_counter    1
+closure_two        1
+locals64           1
+locals128          1

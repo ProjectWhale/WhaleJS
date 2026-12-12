@@ -1,0 +1,129 @@
+{
+  "configVersion": 5,
+  "continuousFailures": 0,
+  "meta": {
+    "createdAt": 1796632934907,
+    "cwd": "C:\\aaa\\WhaleJS",
+    "pid": "p_efa5ae23",
+    "sid": "s_5c2845c9c2ce",
+    "title": "修复编译失败并优化性能",
+    "titleSummarized": true
+  },
+  "sessionSettings": {
+    "autoMode": true,
+    "enterSend": "enter",
+    "filePerm": "full",
+    "model": "deepseek-v4.1-flash-1017",
+    "provider": "pr_ce57357b",
+    "thinking": "max"
+  },
+  "snapshots": [],
+  "systemOps": [
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash-1017"
+      },
+      "op": "setModel",
+      "t": 1796632943850
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1796632943852
+    },
+    {
+      "detail": {
+        "configVersion": 1
+      },
+      "op": "refreshConfig",
+      "t": 1796632943901
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "op": "setModel",
+      "t": 1796743886097
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1796743886120
+    },
+    {
+      "detail": {
+        "configVersion": 2
+      },
+      "op": "refreshConfig",
+      "t": 1796743886183
+    },
+    {
+      "detail": {
+        "model": "virtual/deepseek-4-flash-all"
+      },
+      "op": "setModel",
+      "t": 1796828987347
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1796828987429
+    },
+    {
+      "detail": {
+        "configVersion": 3
+      },
+      "op": "refreshConfig",
+      "t": 1796828987531
+    },
+    {
+      "detail": {
+        "model": "virtual/deepseek-4-flash-all"
+      },
+      "op": "setModel",
+      "t": 1796918868979
+    },
+    {
+      "detail": {
+        "provider": "pr_427842a4"
+      },
+      "op": "setProvider",
+      "t": 1796918869077
+    },
+    {
+      "detail": {
+        "configVersion": 4
+      },
+      "op": "refreshConfig",
+      "t": 1796918869261
+    },
+    {
+      "detail": {
+        "model": "deepseek-v4.1-flash-1017"
+      },
+      "op": "setModel",
+      "t": 1796966264682
+    },
+    {
+      "detail": {
+        "provider": "pr_ce57357b"
+      },
+      "op": "setProvider",
+      "t": 1796966264822
+    },
+    {
+      "detail": {
+        "configVersion": 5
+      },
+      "op": "refreshConfig",
+      "t": 1796966265014
+    }
+  ],
+  "turnCount": 233
+}

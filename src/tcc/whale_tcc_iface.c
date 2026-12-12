@@ -1030,8 +1030,19 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
     if (!whale_gen_ok) {
         /* The generator bailed on an opcode it cannot lower, so what it pushed is
            a truncated function. Parsing that would only produce a bogus syntax
-           error, so skip the parse and unwind as if the unit had ended. */
+           error, so skip the parse and unwind as if the unit had ended.
+
+           The workspace has to be dropped too, not just the parser stream.
+           JS_WhaleTokReset() only clears whale_tok_*, and the generator's
+           tokens went into the sink (whale_ws_*); the next compile's fold_begin
+           resets that, but it resets it by *re-installing* the buffer, so
+           anything still counted there belongs to the failed unit. Leaving it
+           in place is what put one function's body inside the next one's core:
+           `run` bailed here, `c` compiled next, and its unit carried run's
+           loop - `'L1' undeclared`, because run's locals were never declared
+           in c's prologue. */
         whale_tok_active = 0;
+        JS_WhaleTokSinkTruncate(0);
         free_defines(whale_define_start);
         sym_pop(&global_stack, NULL, 0);
         sym_pop(&local_stack, NULL, 0);
