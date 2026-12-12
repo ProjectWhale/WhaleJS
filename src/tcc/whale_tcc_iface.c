@@ -380,8 +380,11 @@ int whale_gen_objs = 0;
    bytecode is identical, so the engine compiles both and lets the entry check
    decide which one is running. */
 int whale_assume_self = 1;
-static int whale_tok_buf[16384];
-static double whale_tok_num[16384];
+/* The parser's stream, grown on demand (see JS_WhaleTokCommit). */
+#define WHALE_TOK_INIT 32768
+static int *whale_tok_buf;
+static double *whale_tok_num;
+static int whale_tok_cap;
 static int whale_tok_len;
 static int whale_tok_pos;
 
@@ -396,7 +399,15 @@ static double *whale_ws_num;
 static int whale_ws_cap;
 static int whale_ws_overflowed;
 static int whale_ws_len;
+/* Set by the generator: grow the workspace to hold `need` tokens and return 1,
+   or 0 when it cannot. It owns the buffers, so only it can realloc them. */
+static int (*whale_ws_grow)(int need);
 
+/* The workspace grows on demand. It used to be a fixed 32768-token array and
+   JS_WhaleTokPush() dropped whatever did not fit - a truncated stream is a
+   stream with tokens missing from the middle of an expression, so the C that
+   came out did not mean what the generator said ("label 'L35' used but not
+   defined"). A large function is not an error: it just needs more room. */
 void JS_WhaleTokSink(int *tok, double *num, int cap)
 {
     whale_ws_tok = tok;
@@ -406,6 +417,21 @@ void JS_WhaleTokSink(int *tok, double *num, int cap)
     /* Per-stream, not per-process: a function that overflowed must not make
        every later function report the same thing. */
     whale_ws_overflowed = 0;
+}
+
+/* The generator installs the callback that grows its workspace. */
+void JS_WhaleTokSinkSetGrow(int (*grow)(int need))
+{
+    whale_ws_grow = grow;
+}
+
+/* Called by the generator when its workspace pointer has to move (it
+   reallocs). Keeps the encoder writing into the same logical stream. */
+void JS_WhaleTokSinkMove(int *tok, double *num, int cap)
+{
+    whale_ws_tok = tok;
+    whale_ws_num = num;
+    whale_ws_cap = cap;
 }
 
 int JS_WhaleTokSinkOverflowed(void)
@@ -418,6 +444,27 @@ int JS_WhaleTokSinkLen(void)
     return whale_ws_len;
 }
 
+static int whale_tok_grow(int need)
+{
+    int ncap = whale_tok_cap > 0 ? whale_tok_cap : WHALE_TOK_INIT;
+    int *t;
+    double *d;
+
+    while (ncap < need)
+        ncap *= 2;
+    /* tcc_realloc, not realloc: inside this translation unit realloc is
+       #defined to TinyCC's own allocator (libtcc.c:407). */
+    t = (int *)tcc_realloc(whale_tok_buf, (size_t)ncap * sizeof(int));
+    if (!t)
+        return 0;
+    whale_tok_buf = t;
+    d = (double *)tcc_realloc(whale_tok_num, (size_t)ncap * sizeof(double));
+    if (!d)
+        return 0;
+    whale_tok_num = d;
+    whale_tok_cap = ncap;
+    return 1;
+}
 /* Drop everything appended since position n, leaving the workspace exactly as it
    was at that point. An inline attempt can fail after having emitted tokens - the
    callee turns out to have locals, or holds an instruction the inliner does not
@@ -429,13 +476,17 @@ void JS_WhaleTokSinkTruncate(int n)
         whale_ws_len = n;
 }
 
-/* Publish the first n workspace tokens as the stream the parser reads. */
+/* Publish the first n workspace tokens as the stream the parser reads.
+
+   This used to clamp to the fixed parser buffer, which silently dropped the
+   tail of any function past 16384 tokens - the same class of bug as the
+   workspace overflow, one layer down. The parser buffer grows instead. */
 void JS_WhaleTokCommit(int *tok, double *num, int n)
 {
-    int i, cap = (int)(sizeof(whale_tok_buf) / sizeof(whale_tok_buf[0]));
+    int i;
 
-    if (n > cap)
-        n = cap;
+    if (n > whale_tok_cap && !whale_tok_grow(n))
+        return;
     for (i = 0; i < n; i++) {
         whale_tok_num[i] = num[i];
         whale_tok_buf[i] = tok[i];
@@ -448,11 +499,11 @@ static int whale_tok_ident(const char *name)
 {
     return tok_alloc(name, strlen(name))->tok;
 }
-
 static void whale_tok_push(int t)
 {
-    if (whale_tok_len < (int)(sizeof(whale_tok_buf) / sizeof(whale_tok_buf[0])))
-        whale_tok_buf[whale_tok_len++] = t;
+    if (whale_tok_len >= whale_tok_cap && !whale_tok_grow(whale_tok_len + 1))
+        return;
+    whale_tok_buf[whale_tok_len++] = t;
 }
 
 /* ---- interface for the JIT generator: it pushes tokens directly ---- */
@@ -471,28 +522,28 @@ void JS_WhaleTokPush(int t, double val)
            the whole function before the parser ever runs, so the encoders append
            to its workspace and JS_WhaleTokCommit() publishes the result. */
         if (whale_ws_len >= whale_ws_cap) {
-            /* This used to return silently, and a truncated stream is a stream
-               with tokens missing from the middle of an expression - the C that
-               comes out then does not mean what the generator said. Nothing has
-               hit the limit yet (the cap is 32768 and a function uses a few
-               thousand), so this is a tripwire rather than a fix. */
-            if (!whale_ws_overflowed) {
-                whale_ws_overflowed = 1;
-                fprintf(stderr, "whale jit: token workspace full (%d) - stream "
-                                "truncated\n", whale_ws_cap);
+            /* Ask the owner to make room. It cannot grow the buffer behind our
+               back - the pointer is ours to use - so it reallocs and calls
+               JS_WhaleTokSinkMove. If it cannot, the stream really is
+               truncated and the generator refuses the function. */
+            if (!whale_ws_grow || !whale_ws_grow(whale_ws_len + 1)) {
+                if (!whale_ws_overflowed) {
+                    whale_ws_overflowed = 1;
+                    fprintf(stderr, "whale jit: token workspace full (%d) - "
+                                    "stream truncated\n", whale_ws_cap);
+                }
+                return;
             }
-            return;
         }
         whale_ws_num[whale_ws_len] = val;
         whale_ws_tok[whale_ws_len++] = t;
         return;
     }
-    if (whale_tok_len >= (int)(sizeof(whale_tok_buf) / sizeof(whale_tok_buf[0])))
+    if (whale_tok_len >= whale_tok_cap && !whale_tok_grow(whale_tok_len + 1))
         return;
     whale_tok_num[whale_tok_len] = val;
     whale_tok_buf[whale_tok_len++] = t;
 }
-
 int JS_WhaleTokIdent(const char *name)
 {
     return whale_tok_ident(name);

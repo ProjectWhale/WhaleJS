@@ -29,7 +29,12 @@ void JS_WhaleTokPush(int t, double val);
 /* the generator folds expressions in a workspace it owns and then hands the
    linearised token stream to the parser through Commit() */
 void JS_WhaleTokSink(int *tok, double *num, int cap);
+/* The sink owns no buffers: it appends through the pointers above. When it runs
+   out it asks the generator to grow them, which reallocs and then calls Move. */
+void JS_WhaleTokSinkSetGrow(int (*grow)(int need));
+void JS_WhaleTokSinkMove(int *tok, double *num, int cap);
 int  JS_WhaleTokSinkLen(void);
+int  JS_WhaleTokSinkOverflowed(void);
 void JS_WhaleTokSinkTruncate(int n);
 void JS_WhaleTokCommit(int *tok, double *num, int n);
 /* 1 when the workspace ran out while this stream was being built. A truncated
@@ -384,27 +389,40 @@ static void wt_arr(const char *field, int n)
    out pin slots (never address-taken: field helpers take &v[nm] of their own
    fresh names, never of a fold slot), and only inside loops (a materialised
    value there is recomputed per trip and re-read, so the register pays). */
-#define WHALE_VPIN_BASE 100
+/* The fresh-name space: every `v[]` index fold_materialize hands out. Its size
+   is a property of the program (one name per materialisation), not of the
+   engine, so it has to cover a large function - 4096 names is 32KB of `_wsv`
+   tail and covers anything realistic. Past it the generator refuses rather
+   than emitting a name the prologue never declared. */
+#define WHALE_VSER_MAX 4096
+/* Pin slots sit above the fresh-name space, so the two can never collide. */
+#define WHALE_VPIN_BASE (WHALE_VSER_MAX + 1)
 #define WHALE_VPIN_MAX 8
+/* Canonical slot names: one `v` index per operand-stack slot, used only where
+   two control-flow edges have to agree on where a live value lives (a branch
+   edge and its join). They live above the pin slots, and wt_vname maps them
+   back into the spare tail of _wsv. */
+#define WHALE_CANON_BASE (WHALE_VPIN_BASE + WHALE_VPIN_MAX)
+/* How many canonical per-slot names the tail reserves. It is the operand-stack
+   depth, not the local count: a canonical name exists per live stack slot. */
+#define WHALE_CANON_MAX 32
 /* Extra generator-side operand slots above the caller's stack_size, for the
    inlined callee's own pushes (see state_len in whale_jit_gen). */
 #define WHALE_INLINE_EXTRA 8
-/* Canonical slot names: one `v` index per operand-stack slot, used only where
-   two control-flow edges have to agree on where a live value lives (a branch
-   edge and its join). They live above WHALE_VSER_MAX so they can never collide
-   with a name fold_materialize hands out, and wt_vname maps them back into the
-   spare tail of _wsv. */
-#define WHALE_CANON_BASE 200
-#define WHALE_VSER_MAX 64
 /* A variable name that means "the `_r` local of the self-call block". A
    self-recursive call's result is already a C local in the block it was
    computed in, so copying it into the value pool only adds a store and a
    load per level. This name makes later uses read `_r` directly. */
 static int whale_vpin_next;   /* pin slots handed out, reset per compile */
+/* Where the canonical per-slot names land in `v[]`: right after the fresh-name
+   region the prologue actually declared for this function. Set once per
+   compilation (see the prologue), because the fresh region is now sized from
+   the function's bytecode length rather than a constant. */
+static int whale_canon_base;
 static void wt_vname(int nm)
 {
     if (nm >= WHALE_CANON_BASE)
-        wt_arr("v", WHALE_VSER_MAX + (nm - WHALE_CANON_BASE));
+        wt_arr("v", whale_canon_base + (nm - WHALE_CANON_BASE));
     else if (nm >= WHALE_VPIN_BASE)
         wt_slot("_wv", nm - WHALE_VPIN_BASE);
     else
@@ -1405,20 +1423,48 @@ static const char *whale_op_name(int op)
  * A statement's tokens are contiguous in gw_* (its inline copies are appended
  * as it is emitted), so committing is one copy of [mark, now).
  * ===================================================================== */
-#define WHALE_TOK_MAX 32768
+/* Both buffers grow on demand. They used to be fixed at 32768 and a function
+   with more than that many tokens was refused - which is a real function (a
+   1200-statement body is ordinary generated code) losing its JIT entirely.
+   gw_* holds every token of the function so far, because a folded expression is
+   written here first and committed from here; it is never reclaimed, so its
+   size is the whole function's token count, not one statement's. */
+#define WHALE_TOK_INIT 32768
+/* How large a loop body may be before the unrollers decline to expand it. This
+   is a size-of-the-transformation limit, not a buffer limit: the buffers grow,
+   but expanding an N-token body 8 times is 8N tokens and past a point the
+   expansion costs more than the loop. */
+#define WHALE_UNROLL_MAX 32768
+/* How many `_wsv[]` slots the prologue declares beyond stack_size: one per name
+   fold_materialize can hand out, plus the canonical per-slot names an inlined
+   body uses.
 
-static int    gw_tok[WHALE_TOK_MAX];
-static double gw_num[WHALE_TOK_MAX];
-static int    go_tok[WHALE_TOK_MAX];
-static double go_num[WHALE_TOK_MAX];
+   This is a *stack* array, and Windows requires a stack probe (`__chkstk`) for
+   a frame over one page while TinyCC emits none - a function whose tail pushed
+   the frame past 4KB could not be compiled at all. So the tail is capped at a
+   size that stays inside one page, and a function needing more keeps the
+   interpreter. That cap is what the old constant was really expressing; it
+   just was not stated. */
+#define WHALE_VTAIL_STACK_MAX 320
+#define WHALE_VTAIL(len) \
+    ((len) > WHALE_VTAIL_STACK_MAX ? WHALE_VTAIL_STACK_MAX : (len))
+
+static int    *gw_tok;
+static double *gw_num;
+static int    gw_cap;
+static int    *go_tok;
+static double *go_num;
 static int    go_len;
+static int    go_cap;
 
 /* Where committed statements land. Normally the finished stream; while a loop
    body is being buffered it points at that loop's own buffer instead, so the
    whole body can be worked on before it is handed on. */
-static int    *whale_out_tok = go_tok;
-static double *whale_out_num = go_num;
-static int    *whale_out_len = &go_len;
+static int    *whale_out_tok;
+static double *whale_out_num;
+static int    *whale_out_len;
+/* Capacity of whichever buffer whale_out_* names, so a commit can grow it. */
+static int    *whale_out_cap;
 /* A conditional jump whose target label is the next thing emitted is no jump:
    `if (c) goto L; L:` runs L either way, and `c` here is a pure expression (a
    slot read, a comparison), so both can go. QuickJS produces this shape around
@@ -1447,17 +1493,14 @@ static int *whale_selfjump_buf;
  * not been handed on already. Nesting uses a small stack.
  */
 #define WHALE_LOOP_MAX 4
-/* The body buffer has to be as large as the output it stands in for. It was 4096,
-   and the append itself was bounded by WHALE_TOK_MAX (32768), so a body of more
-   than 4096 tokens ran off the end of l->tok - which is why this was switched off.
-   Same bound as go_tok is the only value that is safe by construction: while a body
-   is being built, whale_out_tok points here and every writer still checks against
-   WHALE_TOK_MAX. */
-#define WHALE_LOOP_BUF WHALE_TOK_MAX
+/* The body buffer has to be as large as the output it stands in for, and that
+   is now unbounded: a loop body is a slice of a function's token stream, so it
+   grows on demand like go_* does (see whale_out_reserve). */
 
 typedef struct WhaleLoop {
-    int     tok[WHALE_LOOP_BUF];
-    double  num[WHALE_LOOP_BUF];
+    int    *tok;
+    double *num;
+    int     cap;
     int     len;
     int     head_pos;       /* bytecode offset of the loop head */
     int     back_pos;       /* ...of the backward jump that closes the body */
@@ -3152,23 +3195,59 @@ static int whale_gen_too_many_names;
    stack_size + WHALE_VSER_MAX `v[]` slots, and fold_materialize() cannot see
    the local it comes from. */
 static int whale_gen_stack_size;
+/* The bytecode length of the function being compiled: the upper bound on how
+   many names fold_materialize can hand out (see WHALE_VTAIL). */
+static int whale_gen_len;
+
+/* Grow the folding workspace. Installed into the token sink, which owns no
+   buffers of its own: it appends through the pointers this file gives it, so
+   the realloc has to happen here. A function with more tokens than the initial
+   size is ordinary generated code, not an error. */
+static int whale_gw_grow(int need)
+{
+    int ncap = gw_cap > 0 ? gw_cap : WHALE_TOK_INIT;
+    int *t;
+    double *d;
+
+    while (ncap < need)
+        ncap *= 2;
+    t = (int *)realloc(gw_tok, (size_t)ncap * sizeof(int));
+    if (!t)
+        return 0;
+    gw_tok = t;
+    d = (double *)realloc(gw_num, (size_t)ncap * sizeof(double));
+    if (!d)
+        return 0;
+    gw_num = d;
+    gw_cap = ncap;
+    JS_WhaleTokSinkMove(gw_tok, gw_num, gw_cap);
+    return 1;
+}
 
 /* Everything encoded from now on goes into the workspace. */
 static void fold_begin(void)
 {
-    JS_WhaleTokSink(gw_tok, gw_num, WHALE_TOK_MAX);
-    go_len = 0;
-    /* start a compile with no loop open and the output going to the stream */
-    whale_loop_depth = 0;
+    if (gw_cap == 0) {
+        gw_tok = (int *)malloc((size_t)WHALE_TOK_INIT * sizeof(int));
+        gw_num = (double *)malloc((size_t)WHALE_TOK_INIT * sizeof(double));
+        gw_cap = (gw_tok && gw_num) ? WHALE_TOK_INIT : 0;
+    }
+    if (go_cap == 0) {
+        go_tok = (int *)malloc((size_t)WHALE_TOK_INIT * sizeof(int));
+        go_num = (double *)malloc((size_t)WHALE_TOK_INIT * sizeof(double));
+        go_cap = (go_tok && go_num) ? WHALE_TOK_INIT : 0;
+    }
     whale_out_tok = go_tok;
     whale_out_num = go_num;
     whale_out_len = &go_len;
-    /* fresh name space for this function's materialised slots */
+    whale_out_cap = &go_cap;
+    JS_WhaleTokSinkSetGrow(whale_gw_grow);
+    JS_WhaleTokSink(gw_tok, gw_num, gw_cap);
+    go_len = 0;
     /* fresh name space for this function's materialised slots */
     whale_vserial = 0;
     whale_vpin_next = 0;
     whale_gen_too_many_names = 0;
-    whale_empty_ranges = 0;
     whale_empty_ranges = 0;
     /* no comma sequence carries across compilations (stale base/len would
        alias the fresh output). */
@@ -3698,12 +3777,54 @@ static void fold_mod(int ka, int kb)
     wt(')');
 }
 
+/* Make room for `need` more tokens in the buffer whale_out_* names.
+
+   Every writer used to check against a fixed 32768 and give up silently, which
+   turned "this function is large" into "this function is refused" (and, before
+   the overflow flag existed, into a corrupt stream). Growing instead is the
+   only answer that keeps a large function compiling: the buffers hold one
+   function's tokens, and how many that is depends on the program, not on the
+   engine. */
+static int whale_out_reserve(int need)
+{
+    int want = *whale_out_len + need;
+    int cap = whale_out_cap ? *whale_out_cap : 0;
+    int ncap;
+    int *t;
+    double *d;
+
+    if (want <= cap)
+        return 1;
+    ncap = cap > 0 ? cap : WHALE_TOK_INIT;
+    while (ncap < want)
+        ncap *= 2;
+    t = (int *)realloc(whale_out_tok, (size_t)ncap * sizeof(int));
+    if (!t)
+        return 0;
+    whale_out_tok = t;
+    d = (double *)realloc(whale_out_num, (size_t)ncap * sizeof(double));
+    if (!d)
+        return 0;
+    whale_out_num = d;
+    /* The caller's pointer to the capacity has to follow the realloc: for go_*
+       it is &go_cap, for a loop buffer it is &l->cap. */
+    if (whale_out_cap)
+        *whale_out_cap = ncap;
+    return 1;
+}
+
 /* Copy the token range [mark, now) to the current output. */
 static void fold_commit(int mark)
 {
     int i, n = JS_WhaleTokSinkLen();
 
-    for (i = mark; i < n && *whale_out_len < WHALE_TOK_MAX; i++) {
+    if (n <= mark)
+        return;
+    if (!whale_out_reserve(n - mark)) {
+        whale_gen_too_many_names = 1;   /* out of memory: refuse, do not truncate */
+        return;
+    }
+    for (i = mark; i < n; i++) {
         whale_out_num[*whale_out_len] = gw_num[i];
         whale_out_tok[(*whale_out_len)++] = gw_tok[i];
     }
@@ -3762,10 +3883,10 @@ static int whale_comma_continue(void)
  * this is where the native `for`/`while` gets built, from the loop table the
  * compiler produced (JSWhaleFuncInfo.loops) rather than from the goto structure.
  *
- * Two things had to be fixed before it could be switched back on: WHALE_LOOP_BUF
- * was 4096 while every writer bounds itself by WHALE_TOK_MAX, so a longer body ran
- * past the end of l->tok; the buffer is now WHALE_TOK_MAX, which is safe by
- * construction. The returned 0 path is kept for a real overflow - too deep, or the
+ * Two things had to be fixed before it could be switched back on: the body buffer
+ * was 4096 while every writer bounds itself by the output capacity, so a longer
+ * body ran past the end of l->tok; the buffer now grows like the output does
+ * (see whale_out_reserve).
  * buffer is somehow full - and then the body is emitted straight into go_tok, which
  * is the bound the whole function is held to anyway. */
 static int loop_begin(int head_pos, int back_pos)
@@ -3777,6 +3898,17 @@ static int loop_begin(int head_pos, int back_pos)
     if (whale_loop_depth >= WHALE_LOOP_MAX)
         return 0;                       /* too deep: emit straight through */
     l = &whale_loops[whale_loop_depth];
+    /* Allocated once and kept across compilations: the body buffer holds one
+       loop body's tokens and grows with whale_out_reserve like the output
+       does. A loop body is a slice of the function, so how big it is depends
+       on the program. */
+    if (!l->tok) {
+        l->tok = (int *)malloc((size_t)WHALE_TOK_INIT * sizeof(int));
+        l->num = (double *)malloc((size_t)WHALE_TOK_INIT * sizeof(double));
+        if (!l->tok || !l->num)
+            return 0;
+        l->cap = WHALE_TOK_INIT;
+    }
     l->len = 0;
     l->head_pos = head_pos;
     l->back_pos = back_pos;
@@ -3784,6 +3916,7 @@ static int loop_begin(int head_pos, int back_pos)
     whale_out_tok = l->tok;
     whale_out_num = l->num;
     whale_out_len = &l->len;
+    whale_out_cap = &l->cap;
     return 1;
 }
 
@@ -3811,11 +3944,13 @@ static void loop_end(void)
         whale_out_tok = go_tok;
         whale_out_num = go_num;
         whale_out_len = &go_len;
+        whale_out_cap = &go_cap;
     } else {
         p = &whale_loops[whale_loop_depth - 1];
         whale_out_tok = p->tok;
         whale_out_num = p->num;
         whale_out_len = &p->len;
+        whale_out_cap = &p->cap;
     }
     /* Small-trip-count unrolling: the body is complete in l->tok, so a proven
        `for (g = 0; g < K; g++)` (K <= 8) is expanded inline here instead of
@@ -3844,9 +3979,9 @@ static void loop_end(void)
         whale_loop_unroll4(l, &whale_loop_intreg[l->head_pos]))
         return;
     n = l->len;
-    if (n > WHALE_LOOP_BUF)
-        n = WHALE_LOOP_BUF;
-    for (i = 0; i < n && *whale_out_len < WHALE_TOK_MAX; i++) {
+    if (n > 0 && !whale_out_reserve(n))
+        return;
+    for (i = 0; i < n; i++) {
         whale_out_num[*whale_out_len] = l->num[i];
         whale_out_tok[(*whale_out_len)++] = l->tok[i];
     }
@@ -3877,7 +4012,7 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
     if (head < 0)
         return 0;
     n = l->len;
-    if (n <= 0 || n > WHALE_LOOP_BUF)
+    if (n <= 0 || n > WHALE_UNROLL_MAX)
         return 0;
     snprintf(lgname, sizeof(lgname), "L%d", head);
     headid = JS_WhaleTokIdent(lgname);
@@ -3976,7 +4111,7 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
                     break;
             if (if_start >= body_start)
                 return 0;
-            for (j = 2; j < if_start && *whale_out_len < WHALE_TOK_MAX; j++) {
+            for (j = 2; j < if_start && *whale_out_len < *whale_out_cap; j++) {
                 whale_out_num[*whale_out_len] = l->num[j];
                 whale_out_tok[(*whale_out_len)++] = l->tok[j];
             }
@@ -4005,7 +4140,7 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
                         continue;
                     }
                     /* a read of the induction variable: the trip literal */
-                    if (*whale_out_len < WHALE_TOK_MAX) {
+                    if (*whale_out_len < *whale_out_cap) {
                         whale_out_num[*whale_out_len] = (double)k;
                         whale_out_tok[(*whale_out_len)++] =
                             JS_WhaleTokCInt();
@@ -4022,7 +4157,7 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
                             break;
                         }
                     if (found >= 0) {
-                        if (*whale_out_len < WHALE_TOK_MAX) {
+                        if (*whale_out_len < *whale_out_cap) {
                             whale_out_num[*whale_out_len] = v;
                             whale_out_tok[(*whale_out_len)++] =
                                 lab_new[found];
@@ -4030,7 +4165,7 @@ static int whale_loop_unroll(WhaleLoop *l, int trip, int g, int exitp)
                         continue;
                     }
                 }
-                if (*whale_out_len < WHALE_TOK_MAX) {
+                if (*whale_out_len < *whale_out_cap) {
                     whale_out_num[*whale_out_len] = v;
                     whale_out_tok[(*whale_out_len)++] = t;
                 }
@@ -4108,7 +4243,7 @@ static int whale_loop_unroll4(WhaleLoop *l, const WhaleIntLoop *ir)
     if (head < 0)
         return 0;
     n = l->len;
-    if (n <= 0 || n > WHALE_LOOP_BUF)
+    if (n <= 0 || n > WHALE_UNROLL_MAX)
         return 0;
     snprintf(nm, sizeof(nm), "L%d", head);
     headid = JS_WhaleTokIdent(nm);
@@ -4159,7 +4294,7 @@ static int whale_loop_unroll4(WhaleLoop *l, const WhaleIntLoop *ir)
        loop behind (loop_end would then append the original body as well). */
     if (body_len > 900)
         return 0;
-    if (body_len * 5 + (if_start - 2) + 160 > WHALE_TOK_MAX - *whale_out_len)
+    if (body_len * 5 + (if_start - 2) + 160 > *whale_out_cap - *whale_out_len)
         return 0;
 
     /* The body must be label-free and goto-free, so the four copies need no
@@ -4200,7 +4335,7 @@ static int whale_loop_unroll4(WhaleLoop *l, const WhaleIntLoop *ir)
     }
     /* head flush stores: pre-loop values, emitted once (as the constant-trip
        unroller does) */
-    for (j = 2; j < if_start && *whale_out_len < WHALE_TOK_MAX; j++) {
+    for (j = 2; j < if_start && *whale_out_len < *whale_out_cap; j++) {
         whale_out_num[*whale_out_len] = l->num[j];
         whale_out_tok[(*whale_out_len)++] = l->tok[j];
     }
@@ -4252,7 +4387,7 @@ static int whale_loop_unroll4(WhaleLoop *l, const WhaleIntLoop *ir)
         wt_id(tailname); wt(':');
         unroll_emit(hm);
     }
-    for (j = if_start; j < cond_end && *whale_out_len < WHALE_TOK_MAX; j++) {
+    for (j = if_start; j < cond_end && *whale_out_len < *whale_out_cap; j++) {
         whale_out_num[*whale_out_len] = l->num[j];
         whale_out_tok[(*whale_out_len)++] = l->tok[j];
     }
@@ -4311,7 +4446,7 @@ static int whale_loop_memset_emit(WhaleLoop *l, const WhaleMemsetLoop *ms)
     if (head < 0)
         return 0;
     n = l->len;
-    if (n <= 0 || n > WHALE_LOOP_BUF)
+    if (n <= 0 || n > WHALE_UNROLL_MAX)
         return 0;
     tauptr_id = JS_WhaleTokIdent("JS_WhaleTAU8Ptr");
     ws_id = JS_WhaleTokIdent("_wsc");
@@ -4487,7 +4622,7 @@ static int whale_loop_count_emit(WhaleLoop *l, const WhaleCountLoop *cs)
     if (head < 0)
         return 0;
     n = l->len;
-    if (n <= 0 || n > WHALE_LOOP_BUF)
+    if (n <= 0 || n > WHALE_UNROLL_MAX)
         return 0;
     tauptr_id = JS_WhaleTokIdent("JS_WhaleTAU8Ptr");
     ws_id = JS_WhaleTokIdent("_wsc");
@@ -4655,7 +4790,8 @@ static void fold_materialize(int k)
        nested loop's outer remainder would name an undeclared _wv after an
        inner loop_end() dropped the depth back to 1). */
     if (!whale_loop_has_call && whale_loop_depth == 1 &&
-        whale_emit_loop_count == 1 && whale_vpin_next < WHALE_VPIN_MAX) {
+        whale_emit_loop_count == 1 && whale_vpin_next < WHALE_VPIN_MAX &&
+        whale_vserial < WHALE_VSER_MAX) {
         whale_vname[k] = WHALE_VPIN_BASE + whale_vpin_next++;
     } else {
         whale_vname[k] = whale_vserial++;
@@ -4669,7 +4805,8 @@ static void fold_materialize(int k)
            (The pin branch above needs no check: _wv0..7 are declared whenever
            the gate that hands them out is open, and whale_vpin_next is capped
            by WHALE_VPIN_MAX.) */
-        if (whale_vname[k] >= whale_gen_stack_size + WHALE_VSER_MAX) {
+        if (whale_vname[k] >= whale_gen_stack_size + WHALE_INLINE_EXTRA +
+                              WHALE_VTAIL(whale_gen_len)) {
             whale_vname[k] = 0;
             whale_gen_too_many_names = 1;
             return;
@@ -4738,6 +4875,7 @@ static void fold_materialize(int k)
             whale_out_tok = go_tok;
             whale_out_num = go_num;
             whale_out_len = &go_len;
+            whale_out_cap = &go_cap;
         } else {
             WhaleLoop *outer = &whale_loops[whale_loop_depth - 2];
 
@@ -4745,7 +4883,7 @@ static void fold_materialize(int k)
             whale_out_num = outer->num;
             whale_out_len = &outer->len;
         }
-        for (i = 0; i < hlen && *whale_out_len < WHALE_TOK_MAX; i++) {
+        for (i = 0; i < hlen && *whale_out_len < *whale_out_cap; i++) {
             whale_out_num[*whale_out_len] = save_num[whale_comma_base + i];
             whale_out_tok[(*whale_out_len)++] = save_tok[whale_comma_base + i];
         }
@@ -5055,8 +5193,8 @@ static int whale_inline_argmap[4];   /* inlined callee's arg k -> caller stack s
    writes into this buffer, appended to the real output only on success. A
    refused body is discarded by dropping the buffer, which is also what makes
    the call site's fallback sound: nothing the body emitted can survive it. */
-static int whale_inline_tok[WHALE_TOK_MAX];
-static double whale_inline_num[WHALE_TOK_MAX];
+static int whale_inline_tok[WHALE_UNROLL_MAX];
+static double whale_inline_num[WHALE_UNROLL_MAX];
 static int whale_inline_len;
 
 /* Speculative var_ref inlining with a body-size gate (see whale_inline_body):
@@ -5896,7 +6034,7 @@ static void whale_inline_out_append(void)
 {
     int i;
 
-    for (i = 0; i < whale_inline_len && *whale_out_len < WHALE_TOK_MAX; i++) {
+    for (i = 0; i < whale_inline_len && *whale_out_len < *whale_out_cap; i++) {
         whale_out_num[*whale_out_len] = whale_inline_num[i];
         whale_out_tok[(*whale_out_len)++] = whale_inline_tok[i];
     }
@@ -6724,7 +6862,8 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
        materialisation, one per result. The canonical tail (WHALE_VSER_MAX + k)
        is only ever written by fold_materialize_live, which runs outside this
        emitter, so the bound here is the fresh-name region alone. */
-    if (whale_vserial + n_pop + n_push >= stack_size + WHALE_INLINE_EXTRA + WHALE_VSER_MAX) {
+    if (whale_vserial + n_pop + n_push >=
+        stack_size + WHALE_INLINE_EXTRA + WHALE_VTAIL(whale_gen_len)) {
         if (dbg)
             fprintf(stderr, "[emit] pos=%d op=%d REFUSE vserial %d\n", pos, op,
                     whale_vserial);
@@ -7057,6 +7196,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     }
     const uint8_t *pc = info->byte_code;
     int len = info->byte_code_len;
+
+    whale_gen_len = len;
     int var_count = info->var_count;
     int stack_size = info->stack_size;
     /* fold_materialize() checks the `v[]` bound against this; it cannot see the
@@ -8847,14 +8988,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        see whale_vname) and the per-slot caches. Declaring these as individual
        variables cost one statement each, and TinyCC spills at every statement -
        a short function spent nearly all of its time in its own prologue. */
-    /* Value temporaries: a bare array, deliberately NOT zero-initialised
-       (every slot is assigned before it is read - see wt_arr). The size covers
-       three naming schemes: the fresh names fold_materialize hands out (up to
-       WHALE_VSER_MAX), the canonical per-slot names a branch edge uses
-       (WHALE_CANON_BASE + k, mapped back to WHALE_VSER_MAX + k), and the extra
-       slots an inlined body may push above the caller's stack_size. */
+    /* The tail has to cover every name fold_materialize can hand out. That
+       count is bounded by how many statements the function has, which is
+       bounded by its bytecode length: one materialisation needs at least one
+       opcode, so `len` is a safe upper bound and a large function gets a large
+       tail instead of being refused. WHALE_VSER_MAX stays as the floor so the
+       canonical per-slot names (WHALE_CANON_BASE + k, mapped back to
+       WHALE_VSER_MAX + k) always fit. */
     wk(JS_WK_DOUBLE); wt_id("_wsv"); wt('[');
-    wt_int(stack_size + WHALE_INLINE_EXTRA + WHALE_VSER_MAX); wt(']'); wt(';');
+    whale_canon_base = WHALE_INLINE_EXTRA + WHALE_VTAIL(len);
+    wt_int(stack_size + whale_canon_base + WHALE_CANON_MAX);
+    wt(']'); wt(';');
     /* Staging for a fused literal build: the numeric field values, in field
        order. Bare and uninitialised like _wsv - every entry is written before
        JS_WhaleObjBuild reads it. */
@@ -11395,7 +11539,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (WHALE_IS_STRUCT(ta)) {
                     int col = whale_slot_col(WHALE_STRUCT_SLOT(ta), atom);
 
-                    if (col < 0 || whale_vserial >= stack_size + WHALE_INLINE_EXTRA + WHALE_VSER_MAX)
+                    if (col < 0 || whale_vserial >=
+                        stack_size + WHALE_INLINE_EXTRA + WHALE_VTAIL(len))
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
                     nm = whale_vserial++;
                     {
@@ -14987,6 +15132,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         whale_out_tok = go_tok;
         whale_out_num = go_num;
         whale_out_len = &go_len;
+        whale_out_cap = &go_cap;
         whale_vserial = 0;
         whale_vpin_next = 0;
         memset(whale_vname, 0, sizeof(whale_vname));
@@ -15157,8 +15303,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        Refuse the function instead - the interpreter runs it correctly. */
     if (JS_WhaleTokSinkOverflowed()) {
         if (whale_dbg_env("WHALE_JIT_DUMP"))
-            fprintf(stderr, "whale jit: %s needs more than %d tokens, refusing\n",
-                    whale_core_name, WHALE_TOK_MAX);
+            fprintf(stderr, "whale jit: %s ran out of token workspace, refusing\n",
+                    whale_core_name);
         { whale_out_line = __LINE__; goto out; }
     }
     /* hand the linearised stream to the parser */
