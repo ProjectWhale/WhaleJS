@@ -1465,6 +1465,10 @@ static double *whale_out_num;
 static int    *whale_out_len;
 /* Capacity of whichever buffer whale_out_* names, so a commit can grow it. */
 static int    *whale_out_cap;
+/* Which buffer whale_out_* names, so a growth can update its owner as well as
+   the working pointer: 0 = go_*, n > 0 = whale_loops[n - 1]. Without this the
+   realloc left go_tok / l->tok aimed at the freed block. */
+static int     whale_out_owner;
 /* A conditional jump whose target label is the next thing emitted is no jump:
    `if (c) goto L; L:` runs L either way, and `c` here is a pure expression (a
    slot read, a comparison), so both can go. QuickJS produces this shape around
@@ -3241,6 +3245,7 @@ static void fold_begin(void)
     whale_out_num = go_num;
     whale_out_len = &go_len;
     whale_out_cap = &go_cap;
+    whale_out_owner = 0;
     JS_WhaleTokSinkSetGrow(whale_gw_grow);
     JS_WhaleTokSink(gw_tok, gw_num, gw_cap);
     go_len = 0;
@@ -3806,8 +3811,22 @@ static int whale_out_reserve(int need)
     if (!d)
         return 0;
     whale_out_num = d;
-    /* The caller's pointer to the capacity has to follow the realloc: for go_*
-       it is &go_cap, for a loop buffer it is &l->cap. */
+    /* The buffer's OWNER has to follow the realloc too. whale_out_tok is only
+       the working pointer; go_tok (and each loop's l->tok) is what the next
+       switch back to that buffer restores from, and leaving it aimed at the
+       freed block is a use-after-free that reads as a corrupt token stream -
+       "identifier expected", "duplicate label 'L11'". */
+    if (whale_out_owner == 0) {
+        go_tok = whale_out_tok;
+        go_num = whale_out_num;
+        go_cap = ncap;
+    } else if (whale_out_owner > 0) {
+        WhaleLoop *lo = &whale_loops[whale_out_owner - 1];
+
+        lo->tok = whale_out_tok;
+        lo->num = whale_out_num;
+        lo->cap = ncap;
+    }
     if (whale_out_cap)
         *whale_out_cap = ncap;
     return 1;
@@ -3917,6 +3936,7 @@ static int loop_begin(int head_pos, int back_pos)
     whale_out_num = l->num;
     whale_out_len = &l->len;
     whale_out_cap = &l->cap;
+    whale_out_owner = whale_loop_depth;   /* already incremented: 1-based */
     return 1;
 }
 
@@ -3945,12 +3965,14 @@ static void loop_end(void)
         whale_out_num = go_num;
         whale_out_len = &go_len;
         whale_out_cap = &go_cap;
+    whale_out_owner = 0;
     } else {
         p = &whale_loops[whale_loop_depth - 1];
         whale_out_tok = p->tok;
         whale_out_num = p->num;
         whale_out_len = &p->len;
         whale_out_cap = &p->cap;
+        whale_out_owner = whale_loop_depth;
     }
     /* Small-trip-count unrolling: the body is complete in l->tok, so a proven
        `for (g = 0; g < K; g++)` (K <= 8) is expanded inline here instead of
@@ -4804,9 +4826,20 @@ static void fold_materialize(int k)
 
            (The pin branch above needs no check: _wv0..7 are declared whenever
            the gate that hands them out is open, and whale_vpin_next is capped
-           by WHALE_VPIN_MAX.) */
-        if (whale_vname[k] >= whale_gen_stack_size + WHALE_INLINE_EXTRA +
+           by WHALE_VPIN_MAX.)
+
+           The direct emitter's takeover skips this: its core is machine code
+           with no `_wsv` behind it, so a name past the C tail costs nothing.
+           That is the whole point of routing a large function there. */
+        if (!whale_core_is_native &&
+            whale_vname[k] >= whale_gen_stack_size + WHALE_INLINE_EXTRA +
                               WHALE_VTAIL(whale_gen_len)) {
+            if (whale_dbg_env("WHALE_JIT_DUMP"))
+                fprintf(stderr, "[names] k=%d name=%d limit=%d (stack=%d vtail=%d)\n",
+                        k, whale_vname[k],
+                        whale_gen_stack_size + WHALE_INLINE_EXTRA +
+                            WHALE_VTAIL(whale_gen_len),
+                        whale_gen_stack_size, WHALE_VTAIL(whale_gen_len));
             whale_vname[k] = 0;
             whale_gen_too_many_names = 1;
             return;
@@ -4876,6 +4909,7 @@ static void fold_materialize(int k)
             whale_out_num = go_num;
             whale_out_len = &go_len;
             whale_out_cap = &go_cap;
+    whale_out_owner = 0;
         } else {
             WhaleLoop *outer = &whale_loops[whale_loop_depth - 2];
 
@@ -8994,11 +9028,19 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        opcode, so `len` is a safe upper bound and a large function gets a large
        tail instead of being refused. WHALE_VSER_MAX stays as the floor so the
        canonical per-slot names (WHALE_CANON_BASE + k, mapped back to
-       WHALE_VSER_MAX + k) always fit. */
-    wk(JS_WK_DOUBLE); wt_id("_wsv"); wt('[');
+       WHALE_VSER_MAX + k) always fit.
+
+       When the direct emitter took the core over, the core is machine code and
+       nothing in the wrapper names a value slot - so `_wsv` is not emitted at
+       all. That is what lets a function larger than the stack-probe limit
+       compile: the limit exists only because `_wsv` is a stack array, and it is
+       only needed when the core is C. */
     whale_canon_base = WHALE_INLINE_EXTRA + WHALE_VTAIL(len);
-    wt_int(stack_size + whale_canon_base + WHALE_CANON_MAX);
-    wt(']'); wt(';');
+    if (!whale_core_is_native) {
+        wk(JS_WK_DOUBLE); wt_id("_wsv"); wt('[');
+        wt_int(stack_size + whale_canon_base + WHALE_CANON_MAX);
+        wt(']'); wt(';');
+    }
     /* Staging for a fused literal build: the numeric field values, in field
        order. Bare and uninitialised like _wsv - every entry is written before
        JS_WhaleObjBuild reads it. */
@@ -15133,6 +15175,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         whale_out_num = go_num;
         whale_out_len = &go_len;
         whale_out_cap = &go_cap;
+    whale_out_owner = 0;
         whale_vserial = 0;
         whale_vpin_next = 0;
         memset(whale_vname, 0, sizeof(whale_vname));

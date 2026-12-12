@@ -4630,6 +4630,13 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
         wwx64_isa_detect();
     if (wwx64_disabled || !info || !core_out)
         return 0;
+    if (wwx64_dbg_env("WHALE_WWX64_DBG") &&
+        (!info->is_normal || info->stack_size > WW_MAX_STACK ||
+         info->var_count > 512 || info->arg_count > 12 ||
+         info->byte_code_len <= 0 || info->byte_code_len > 32768))
+        fprintf(stderr, "[wwx64] entry gate: normal=%d stack=%d/%d var=%d arg=%d len=%d\n",
+                info->is_normal, info->stack_size, WW_MAX_STACK,
+                info->var_count, info->arg_count, info->byte_code_len);
     if (!info->is_normal
         || info->stack_size > WW_MAX_STACK
         || info->var_count > 512

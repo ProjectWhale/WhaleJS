@@ -415,7 +415,7 @@ JS_EXTERN int JS_WhaleObjToBool(JSContext *ctx, int slot);
 JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it back */
 /* Park a plain number in slot k, so it can be a call argument (JS_Call takes
    JSValues, and an argument has to stay visible to GC while the callee runs). */
-int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
+JS_EXTERN int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
 /* Call the value in func_slot with the arguments parked in
    arg_base..arg_base+argc-1. The result is parked in ret_slot, or dropped when
    ret_slot is negative. 0 means deopt (the call threw). Callee and arguments are
