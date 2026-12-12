@@ -3166,3 +3166,29 @@ canonical 名字原来映射到 `WHALE_VSER_MAX + k`，那是**假设** tail 恰
 
 - **300 条语句**（`temp/big1.js`）：编译成功，`check=7184` 与 node 一致，无回退。
 - **1200 条语句**（`temp/huge.js`）：仍走解释器。tail 是栈数组，Windows 一页以上要栈探测，TinyCC 不生成——这是 **ABI 限制，不是策略**。`WHALE_VTAIL_STACK_MAX` 现在把这个限制写出来了，而不是藏在常量里。
+
+<259>(SOLVED): **WhaleNode 报的三条错误：一处 realloc 漏更所有者、一处漏导出、一处栈限制**。
+
+### 1. `realloc` 后所有者仍指向已释放的块（`identifier expected` / `duplicate label 'L11'`）
+
+上一轮把 `go_*` 改成按需增长，`whale_out_reserve` 里 `realloc` 了 `whale_out_tok`，但**只更新了工作指针**。`go_tok`（和每个循环的 `l->tok`）才是"切回那个缓冲时恢复用的"指针，它们仍指向已释放的块。
+
+use-after-free 读出来的就是损坏的 token 流——TinyCC 报 `identifier expected`、`duplicate label 'L11'`。5000 token 的函数正好触发。
+
+修法：`whale_out_owner` 记录当前是哪个缓冲（0 = `go_*`，n = `whale_loops[n-1]`），增长时按它更新所有者。
+
+### 2. `JS_WhaleObjSlotNum` 仍缺 `JS_EXTERN`
+
+上一轮给 `JS_WhaleObjSlotAtom/Null/EmptyString/Undef` 加了，漏了 `Num`。DLL 里有定义但没有导入表项 → `undefined symbol 'IAT.JS_WhaleObjSlotNum'`。
+
+### 3. `_wsv` 的栈限制——大函数无法编译
+
+`_wsv` 是栈数组，Windows 对超过一页的帧要求栈探测（`__chkstk`），而 TinyCC 生成调用但不提供符号。所以需要超过 ~320 个值槽的函数**根本无法编译**。
+
+试过补 `__chkstk`：空实现跳过 guard page 崩，asm 实现绕过尾声崩，读 rax + C 触页也崩。这条路是 TinyCC 自己的 ABI 缺口，不该在这里补。
+
+**正解**：wwx64 接管后 core 是机器码，wrapper 里**没有任何 `_wsv` 引用**（实测 wrapper 的 `_wsv` 计数为 0）。所以 `whale_core_is_native` 为真时**不声明 `_wsv`**，名字空间检查也跳过。300 条语句的函数在 TCC 和 wwx64 两个后端下都能编译了。
+
+### 剩下的边界
+
+1200 条语句的函数仍回退，但**不是缓冲问题**：wwx64 的寄存器分配把单个局部变量的定义数上限设为 31（可达集是 `uint64_t`），而那个函数把同一个 `acc` 定义了 1200 次。这是分配器的设计限制，记下来而不是掩盖。
