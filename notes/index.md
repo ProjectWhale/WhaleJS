@@ -3131,3 +3131,38 @@ JIT 生成的是"double acc + 物化临时"那一档，但慢了一倍。**瓶�
 ### 顺带
 
 `temp/big1.js`（300 条 `acc = (acc + i*k) & 0xffff`）暴露了 `_wv8`；`temp/huge.js`（1200 条）验证了拒绝路径。两者都留在 temp/ 作回归样本。
+
+<258>(SOLVED): **大函数不再编译失败——三处固定缓冲改成按需增长，名字空间从 64 扩到 4096**。
+
+### 症状与真正的根因
+
+WhaleNode 报的三条错误里，`token workspace full (32768)` 和 `label 'L35' used but not defined` 是**同一个 bug 的两个症状**：`JS_WhaleTokPush` 在 workspace 满时静默 `return`，而 workspace 是**折叠表达式的暂存区**——一条语句的 token 先写进去，`fold_commit` 再拷到 `go_*`。所以溢出丢的是**表达式中间**的 token，拼出来的 C 不是生成器想说的那段：标签定义被丢了、跳转还在。
+
+上一轮我把"静默截断"改成"拒绝编译"——那只是把崩溃换成功能缺失，用户指出这不算修好。
+
+### 三处缓冲
+
+| 缓冲 | 原来 | 现在 |
+|---|---|---|
+| `gw_*` 折叠工作区 | 固定 32768 | `whale_gw_grow` 按需翻倍 |
+| `go_*` / 循环体缓冲 | 固定 32768 | `whale_out_reserve` 按需翻倍 |
+| 解析器流 | 固定 16384，静默钳位 | `whale_tok_grow` 按需翻倍 |
+
+sink 自己不持有缓冲（它通过本文件给的指针追加），所以增长必须回调：`JS_WhaleTokSinkSetGrow` 装回调，`JS_WhaleTokSinkMove` 在 realloc 后重新指向。
+
+### 名字空间
+
+`WHALE_VSER_MAX` 是 64，所以物化超过 64 次的函数被拒。现在 4096，且 `WHALE_VPIN_BASE` / `WHALE_CANON_BASE` 都由它派生——原来它们是三个独立常量（100 / 200），改一个就会撞。
+
+canonical 名字原来映射到 `WHALE_VSER_MAX + k`，那是**假设** tail 恰好等于 `WHALE_VSER_MAX`。现在 tail 由 `WHALE_VTAIL(len)` 算，所以映射基准改成 `whale_canon_base`（prologue 里设的实际值）。不改这里会生成 `_wsv[4096]` 而数组只有 109——`props_diff` 就是这么 SEGV 的。
+
+### 试过并回退的两条路
+
+**名字复用**（物化后归还旧名给空闲表）。理论上"旧 token 已提交、未来没人引用"，但 `whale_vname[]` 会被 **swap**（10232 行），且跨边沿的 pending 表达式仍可能内联那段 range。实测 `array`/`list_reconcile`/`nested2d`/`vnode_build` 四例算错——复用不安全。
+
+**自己实现 `__chkstk`**。tail 超过一页时 TinyCC 生成的 `call __chkstk` 没有定义。空实现崩（跳过了 guard page），内联汇编实现也崩（`ret` 绕过尾声）。这条路需要正确的栈探测，代价大于收益。
+
+### 现在的边界
+
+- **300 条语句**（`temp/big1.js`）：编译成功，`check=7184` 与 node 一致，无回退。
+- **1200 条语句**（`temp/huge.js`）：仍走解释器。tail 是栈数组，Windows 一页以上要栈探测，TinyCC 不生成——这是 **ABI 限制，不是策略**。`WHALE_VTAIL_STACK_MAX` 现在把这个限制写出来了，而不是藏在常量里。
