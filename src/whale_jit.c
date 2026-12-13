@@ -1247,6 +1247,35 @@ static int whale_int_k_arg;
    loop the exit edge has boxed the mirror back, so a plain L read is right. */
 static int whale_loop_depth;
 
+/* May local idx be read as the variable `L<idx>` by a peephole?
+
+   Two cases say no, and both are about the value living somewhere else right
+   now:
+
+   - the local holds a pending expression (whale_lmem[idx].live): `L<idx>` is
+     the stale value, and the switch path's local_inline() emits the right one;
+   - the local runs on an int-region mirror inside the loop: the loop reads and
+     steps `I<idx>`, so naming `L<idx>` reads a variable the loop never writes.
+     Measured on `a = (a + i) & 0xffff`: the fused two-local peephole emitted
+     `L0 + L1` while the loop ran on I1, so the sum used i == 0 on every trip
+     and the third call answered 1 instead of 781.
+
+   A constant local is exempt: it reads as its literal either way, so there is
+   nothing stale or mirrored to protect. */
+static int whale_loc_read_refused(int idx, int var_count, const uint8_t *loc_c)
+{
+    if (idx < 0 || idx >= var_count)
+        return 0;
+    if (loc_c && loc_c[idx])
+        return 0;
+    if (whale_lmem && whale_lmem[idx].live)
+        return 1;
+    if (whale_int_ok && idx < WHALE_JIT_MAX_SLOTS && whale_int_mirror[idx] &&
+        whale_loop_depth > 0)
+        return 1;
+    return 0;
+}
+
 /* Decide what this load means. Returns 0 if it is not a simple load. */
 static int whale_load_analyze(const JSWhaleFuncInfo *info, const uint8_t *pc, int pos, const uint8_t *cur,
                               int var_count, const uint8_t *loc_c, const double *loc_cv,
@@ -1297,20 +1326,10 @@ static int whale_load_analyze(const JSWhaleFuncInfo *info, const uint8_t *pc, in
                 return 0;
             /* A local whose value is still a pending expression must not be
                read as `L<idx>` here - that would be the stale value. Refuse, so
-               the switch path goes through local_inline() instead. Exception:
-               a constant local reads as its literal either way, so there is
-               nothing stale to protect. */
-            if (idx >= 0 && idx < var_count && whale_lmem && whale_lmem[idx].live &&
-                !(idx >= 0 && idx < var_count && loc_c && loc_c[idx]))
-                return 0;
-            /* An int-region mirror must not be read as `L<idx>` inside the
-               loop - the loop runs on I<idx> (the head test reads the mirror
-               while the back edge steps it; mixing the two is an infinite
-               loop). Refuse, so the switch path emits the mirror read. A
-               constant local is still a literal either way. */
-            if (idx >= 0 && idx < WHALE_JIT_MAX_SLOTS && whale_int_ok &&
-                whale_int_mirror[idx] && whale_loop_depth > 0 &&
-                !(idx >= 0 && idx < var_count && loc_c && loc_c[idx]))
+               the switch path goes through local_inline() instead. Same for an
+               int-region mirror inside the loop, which runs on I<idx>.
+               See whale_loc_read_refused. */
+            if (whale_loc_read_refused(idx, var_count, loc_c))
                 return 0;
             *type_out = tt;
             /* constant propagation: a local written exactly once with a
@@ -9312,6 +9331,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
             fold_commit(fm);
         }
+        /* Int-region mirrors enter the loop with whatever the local holds -
+           `var a = 1; for (...) a = (a + i) & 0xffff;` starts the mirror from
+           1, not from the zero it was declared with. The induction local is
+           the exception: recognition proved `g = 0` right before the head, and
+           I<g> is declared 0, so it already agrees.
+
+           Without this the mirror ran from 0 and the loop answered a value
+           that depended on the initialiser: measured `a = 1` gave 780 where
+           the answer is 781, and every call after the JIT entry was wrong.
+           The copy is one statement per mirrored local, emitted once before
+           the head label - never in the loop. */
+        if (whale_int_ok && pos == whale_int_head) {
+            int dd;
+
+            for (dd = 0; dd < var_count && dd < WHALE_JIT_MAX_SLOTS; dd++) {
+                int fm;
+
+                if (!whale_int_mirror[dd] || dd == whale_int_g)
+                    continue;
+                fm = fold_mark();
+                wt_slot("I", dd); wt('='); wt('('); wk(JS_WK_INT); wt(')');
+                wt_slot("L", dd); wt(';');
+                fold_commit(fm);
+            }
+        }
 
         /* A loop head opens a buffer for its body; the back edge closes it.
            The head label goes inside the buffer, because that is where the back
@@ -9542,7 +9586,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             if (p2 < len)
                 ok2 = whale_load_analyze(info, pc, p2, cur, var_count, whale_lo_c, whale_lo_cv, &l2, &t2, &k2, &i2, &cv2);
         } else if (op == OP_get_loc0_loc1 && var_count >= 2 &&
-                   cur[0] != WHALE_T_UNKNOWN && cur[1] != WHALE_T_UNKNOWN) {
+                   cur[0] != WHALE_T_UNKNOWN && cur[1] != WHALE_T_UNKNOWN &&
+                   !whale_loc_read_refused(0, var_count, whale_lo_c) &&
+                   !whale_loc_read_refused(1, var_count, whale_lo_c)) {
             k1 = WLD_SLOT; i1 = 0;
             k2 = WLD_SLOT; i2 = 1;
             t1 = cur[0];
@@ -9799,6 +9845,20 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             } else if (pb < len && pc[pb] == OP_put_loc) {
                 d2 = (int)whale_get_u16(pc + pb + 1);
                 l5 = 3;
+            }
+            /* The store this fold swallows must not be a jump target. `c ? a : b`
+               compiles to `<a>; goto L; L2: <b>; L: put_loc`, so the join label
+               L names the store - exactly the instruction this peephole steps
+               over. Without the check the label was never emitted and the unit
+               failed to parse with `label 'L22' used but not defined`, which is
+               how a ten-line function with one ternary stayed interpreted.
+               Only the skipped span is checked: the load at `pos` still gets its
+               own label from the main loop, and the fused statement has the same
+               net stack effect, so a jump to the load is unaffected. */
+            if (d2 >= 0 && d2 < var_count &&
+                !whale_fuse_span_clear(targets, pb, pb + l5)) {
+                d2 = -1;
+                l5 = 0;
             }
             if (d2 >= 0 && d2 < var_count) {
                 /* `L = L` is a leftover worth dropping, not emitting: the
