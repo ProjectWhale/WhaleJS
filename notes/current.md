@@ -9309,3 +9309,48 @@ t3 = if (i & 1) acc = v; else acc = acc  → wwx64 答 7，正确
 **`wrong=0` 只说明用例没覆盖到。** 这一轮三个 bug 全是静默算错（不是崩溃、不是回退），压测 61 例全绿，但一个十行的三元函数就能让答案差 40。归因验证（把修复单独关掉看是否复现）是唯一能证明"这个修复真的必要"的办法——否则很容易把一堆改动混在一起，然后以为都有效。
 
 第二个教训：**JIT 用例必须预热**。`run(n)` 调一次时，函数在第 51 次迭代才编译，而它可能总共只跑 40 次——编译后的代码从未执行。用例测的是解释器，而解释器永远是对的。
+
+# <263> wwx64 三元汇合：栈状态合并
+
+`<262>` 留的 wwx64 缺陷修掉了。`cf_ternary_join` 现在答 7，`t1` 答 5，压测 `wrong=0` 且 `run.py` 里的 `KNOWN WWX64 DEFECT` 豁免段已删除——两个后端都不再有"算错但不算错"的灰色地带。
+
+## 根因不是"sp 没恢复"
+
+`<262>` 的判断（"label 处不重置 `w->sp`"）只对了一半，所以 `pos_sp[]` 单变量方案被证伪。真正的问题有两层：
+
+1. **深度**：`c ? v : acc` 里 then 臂走完 `dead=1`，`sp` 停在 1；else 臂再压一层变 2；汇合处 `put_loc` 弹出的是 else 的节点。
+2. **内容**：就算把深度恢复成 1，槽里放的还是 `WN_LOC(v)` 或 `WN_LOC(acc)`——两个臂放的是**不同的 node**。汇合点之后的代码必须看到"同一个东西"，否则恢复深度只是把错误换了个形式。
+
+## 做法
+
+`wwx64_spill_stack` 换成 `wwx64_merge_at`：
+
+- 分支（`goto`/`if_*`）先把**整个栈**写进槽 temp（slot i → `off_stack + i*8`），再把深度记到 `pos_sp[tgt]`。
+- label 处取回 `pos_sp[pos]` 作为 `w->sp`，并把每个槽读回成 `WN_TEMP(i)`。
+- 深度不一致 → 直接 bail，不猜。
+
+关键决定：**home-backed 节点（`WN_LOC`/`WN_ARG`/`WN_CONST`/`WN_CREF`）也要 spill**。旧的 `spill_stack` 跳过它们，理由是"它们自己就能跨控制流存活"——但它们存活的是**自己**，而三元两个臂在同一槽里放的是不同的局部。只有槽 temp 才是两条路径上同一个东西。
+
+`mat_map`（node → temp 的去重映射）随之删掉：它把共享同一棵树的多个槽映射到同一个 temp，而 `WN_TEMP(i)` 的语义是"槽 i 的值"。去重会让槽 0 和槽 1 指向同一个 temp，label 读 `WN_TEMP(1)` 就拿到槽 0 的旧值。`OP_dup` 已经在 dup 点把带调用的树物化了，这里不需要再去重。
+
+## 一个自己制造又自己抓到的 bug
+
+改 `if_false8`/`if_true8` 分支时，我把 `t` 的计算整段删掉了（本意是合并 `if_true` 和 `if_false` 的重复），留下 `int t;` 未初始化就参与 `t < 0 || t >= len`。构建通过、压测全绿、10 个三元形状全对——因为栈上的垃圾值恰好落在合法范围。
+
+是提交前读 `git diff` 抓到的。**验证通过不等于代码正确**：未初始化变量在 release 构建里可以安静地"工作"，直到某天栈布局变了。
+
+## 验证
+
+| 项目 | 结果 |
+|---|---|
+| 压测 63 例 | `cases=63 ok=58 wrong=0 fallback=5`，无豁免段 |
+| `temp/stress/tern.js`（10 个三元/switch/break/continue 形状） | 与 node 逐行一致 |
+| perftest 26 例 | 0 mismatch，exit 0 |
+| `whale_test` | `whale api test: ok` |
+| `whale_wasm_test` | `whale wasm test: ok` |
+| `xmake check_exports` | 99 个 host symbol 全部导出 |
+| 性能 | `cf_ternary_join` 5-6ms（node 1ms），`cf_ternary` 2ms；perftest 各项无退步 |
+
+## 教训
+
+**豁免段是技术债的利息。** `KNOWN WWX64 DEFECT` 让 `wrong=0` 变成一句半真话——套件绿了，但绿的理由是"这个不算"。修掉之后第一件事就是把豁免删掉，让回归重新有牙齿。

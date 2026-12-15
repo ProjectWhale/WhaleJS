@@ -1037,6 +1037,7 @@ typedef struct {
     /* bytecode walk state */
     uint8_t *is_target;    /* per bytecode position: a branch lands here */
     int *pos2stmt;         /* per bytecode position: first statement index */
+    int *pos_sp;           /* per branch target: the stack depth both paths agree on */
     int len;
     int16_t stk[WW_MAX_STACK];
     int sp;
@@ -1045,7 +1046,6 @@ typedef struct {
     int n_selfcall;
     int fail;
     int expr_max;
-    int *mat_map;           /* spill_stack: node -> replacement temp node */
     int bail_line;          /* WHALE_WWX64_DBG: where the walk gave up */
     int ns_body;            /* statements before the synthetic epilogue */
 } WWT;
@@ -1058,18 +1058,6 @@ static int wn_grow(WWT *w)
     w->nodes = (WNode *)realloc(w->nodes, w->nodes_cap * sizeof(WNode));
     if (!w->nodes)
         return 0;
-    /* mat_map is indexed by node id: it grew past its allocation, and the
-       stale tail must read as "not materialised" */
-    {
-        int *nm = (int *)realloc(w->mat_map, w->nodes_cap * sizeof(int));
-        int i;
-
-        if (!nm)
-            return 0;
-        for (i = w->nodes_cap / 2; i < w->nodes_cap; i++)
-            nm[i] = -1;
-        w->mat_map = nm;
-    }
     return 1;
 }
 
@@ -1331,50 +1319,66 @@ static int wwx64_push(WWT *w, int node)
     return 1;
 }
 
-/* Materialise every tree currently on the stack (below `from`) into its
-   stack-slot home. Values that are already home-backed (temps, locals, args,
-   cells, constants) survive control flow as they are. */
-static int wwx64_spill_stack(WWT *w, int from)
+/* Bind the virtual stack to a merge point.
+
+   A one-pass walk over a stack machine has one hard problem: at a branch the
+   stack depth and contents of the two paths have to agree, and nothing in the
+   linear scan enforces that by itself. Without it `c ? v : acc` lowered as
+   "push v, jump to join" then "push acc" on top of the still-present v, and
+   the `put_loc` after the join consumed the else arm's node - the then arm's
+   value was never stored at all.
+
+   The rule: every branch first spills the WHOLE stack into its slot temps
+   (slot i -> off_stack + i*8) and records the depth at the target; every
+   label adopts that depth and reads the slots back as WN_TEMP(i). Two paths
+   that disagree on the depth are refused rather than guessed at.
+
+   Home-backed nodes (WN_LOC, WN_ARG, WN_CONST, WN_CREF) are spilled too, even
+   though they survive control flow on their own. They survive *as themselves*,
+   and the two arms of a ternary put different ones in the same slot - v in
+   one, acc in the other. Only a slot temp is the same thing on both paths. */
+static int wwx64_slot_temp(WWT *w, int slot)
+{
+    WNode t;
+
+    memset(&t, 0, sizeof(t)); t.a = -1; t.b = -1;
+    t.op = WN_TEMP;
+    t.aux = (int32_t)slot;
+    /* WS_MAT stores through ww_movsd_rsp: a slot temp always holds a double */
+    t.size = 1;
+    return wn_new(w, &t);
+}
+
+static int wwx64_merge_at(WWT *w, int t, int arriving_dead)
 {
     int i;
 
-    /* a tree shared by several stack slots (dup) must be emitted once, or a
-       self-call inside it would run twice; the map sends later slots to the
-       first slot's temp */
-    for (i = 0; i < w->nn; i++)
-        w->mat_map[i] = -1;
-    for (i = from; i < w->sp; i++) {
+    if (arriving_dead) {
+        /* every predecessor already spilled into the slot temps, so adopt the
+           depth they agreed on and read the slots back */
+        if (w->pos_sp[t] < 0)
+            return 0;           /* a label no reachable branch jumps to */
+        w->sp = w->pos_sp[t];
+        for (i = 0; i < w->sp; i++)
+            w->stk[i] = (int16_t)wwx64_slot_temp(w, i);
+        return 1;
+    }
+    if (w->pos_sp[t] < 0)
+        w->pos_sp[t] = w->sp;
+    else if (w->pos_sp[t] != w->sp)
+        return 0;               /* the paths disagree: not a mergeable shape */
+    for (i = 0; i < w->sp; i++) {
         int nd = w->stk[i];
 
-        switch (w->nodes[nd].op) {
-        case WN_CONST: case WN_ICONST: case WN_ARG: case WN_LOC:
-        case WN_TEMP: case WN_CREF:
-            continue;
-        default:
-            break;
-        }
-        if (w->mat_map[nd] >= 0) {
-            w->stk[i] = (int16_t)w->mat_map[nd];
-            continue;
-        }
+        if (w->nodes[nd].op == WN_TEMP && w->nodes[nd].aux == i)
+            continue;           /* already home */
+        /* One store per slot, never deduped across slots: slot i has to hold
+           slot i's value, or the label's WN_TEMP(i) reads a stale slot. A
+           call-bearing tree shared by two slots is already a temp by the time
+           it gets here - OP_dup materialises it at the dup site. */
         if (ws_add(w, WS_MAT, 0, 0, nd, i) < 0)
             return 0;
-        {
-            WNode t;
-
-            memset(&t, 0, sizeof(t)); t.a = -1; t.b = -1;
-            t.op = WN_TEMP;
-            t.aux = (int32_t)i;
-            /* the slot is written as a double by WS_MAT - see the note in
-               wn_bin's materialise path */
-            t.size = 1;
-            t.size = 1;
-            nd = wn_new(w, &t);
-            if (nd < 0)
-                return 0;
-        }
-        w->mat_map[w->stk[i]] = nd;
-        w->stk[i] = (int16_t)nd;
+        w->stk[i] = (int16_t)wwx64_slot_temp(w, i);
     }
     return 1;
 }
@@ -1405,9 +1409,11 @@ static int wwx64_walk(WWT *w)
     w->len = len;
     w->is_target = (uint8_t *)calloc((size_t)len + 1, 1);
     w->pos2stmt = (int *)malloc(((size_t)len + 1) * sizeof(int));
-    if (!w->is_target || !w->pos2stmt)
+    w->pos_sp = (int *)malloc(((size_t)len + 1) * sizeof(int));
+    if (!w->is_target || !w->pos2stmt || !w->pos_sp)
         return 0;
     memset(w->pos2stmt, -1, ((size_t)len + 1) * sizeof(int));
+    memset(w->pos_sp, -1, ((size_t)len + 1) * sizeof(int));
 
     /* pre-scan: branch targets and their shapes. The loop table from the
        compiler (info->loops) already knows the back edges; the emitter just
@@ -1459,13 +1465,24 @@ static int wwx64_walk(WWT *w)
 
         if (sz <= 0 || pos + sz > len)
             return 0;
-        if (w->is_target[pos] && w->pos2stmt[pos] < 0) {
-            int lb = ws_add(w, WS_LABEL, 0, 0, 0, 0);
+        /* Bind the virtual stack at a branch target. The spill statements must
+           go BEFORE the label: the falling-through path runs them, the jumping
+           path lands after them and must not re-run the other arm's stores. */
+        if (w->is_target[pos]) {
+            int arriving_dead = dead;
+            int have_label = (pos == 0) || w->pos2stmt[pos] >= 0;
 
-            if (lb < 0)
+            if (!wwx64_merge_at(w, pos, arriving_dead))
                 return 0;
-            w->pos2stmt[pos] = lb;
-            dead = 0;
+            if (arriving_dead && w->pos_sp[pos] >= 0)
+                dead = 0;
+            if (!have_label) {
+                int lb = ws_add(w, WS_LABEL, 0, 0, 0, 0);
+
+                if (lb < 0)
+                    return 0;
+                w->pos2stmt[pos] = lb;
+            }
         }
         if (dead) {
             pos += sz;
@@ -1760,7 +1777,7 @@ static int wwx64_walk(WWT *w)
             }
             if (t < 0 || t >= len)
                 return 0;
-            if (!wwx64_spill_stack(w, 0))
+            if (!wwx64_merge_at(w, t, 0))
                 return 0;
             if (ws_add(w, WS_BR, 0, 0, 0, t) < 0)
                 return 0;
@@ -1774,24 +1791,16 @@ static int wwx64_walk(WWT *w)
             if (w->sp < 1)
                 return 0;
             nd = w->stk[--w->sp];
-            if (op == OP_if_false8)
+            if (op == OP_if_false8 || op == OP_if_true8)
                 t = pos + 1 + (int8_t)pc[pos + 1];
-            else if (op == OP_if_true8)
-                t = pos + 1 + (int8_t)pc[pos + 1];
-            else if (op == OP_if_true)
+            else
                 t = pos + 1 + (int32_t)((uint32_t)pc[pos + 1]
                     | ((uint32_t)pc[pos + 2] << 8)
                     | ((uint32_t)pc[pos + 3] << 16)
                     | ((uint32_t)pc[pos + 4] << 24));
-            else {
-                t = pos + 1 + (int32_t)((uint32_t)pc[pos + 1]
-                    | ((uint32_t)pc[pos + 2] << 8)
-                    | ((uint32_t)pc[pos + 3] << 16)
-                    | ((uint32_t)pc[pos + 4] << 24));
-            }
             if (t < 0 || t >= len)
                 return 0;
-            if (!wwx64_spill_stack(w, w->sp))
+            if (!wwx64_merge_at(w, t, 0))
                 return 0;
             if (ws_add(w, WS_CONDBR, op == OP_if_true || op == OP_if_true8,
                        0, nd, t) < 0)
@@ -4605,7 +4614,7 @@ static void wwx64_free_cache(WWT *w, WWAn *a, WWC *c)
         free(w->call_args);
         free(w->is_target);
         free(w->pos2stmt);
-        free(w->mat_map);
+        free(w->pos_sp);
     }
     if (a) {
         if (a->loc) {
