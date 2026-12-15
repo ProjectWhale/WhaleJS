@@ -16110,24 +16110,33 @@ static void whale_tcc_error_reset(void)
    spellings are TinyCC's, so that is where the renderer lives. */
 int JS_WhaleRenderStream(const int *tok, const double *num, int n, char **out);
 void JS_WhaleRenderFree(char *p);
+int JS_WhaleRenderStream(const int *tok, const double *num, int n, char **out);
+void JS_WhaleRenderFree(char *p);
 
+/* Defined below, next to the failure accounting that owns it. */
+static int whale_jit_speculative;
 /* Report what the last compilation's sink collected, once. Called on the
    failure path only, so a successful compile costs nothing. */
 static void whale_tcc_error_report(const char *unit)
 {
     if (whale_tcc_error_count <= 0)
         return;
-    if (getenv("WHALE_JIT_VERBOSE")) {
-        fprintf(stderr, "whale jit: %s: %s%s\n", unit, whale_tcc_first_error,
-                whale_tcc_error_count > 1 ? " (and more)" : "");
-    } else {
-        fprintf(stderr, "whale jit: %s failed: %s%s\n", unit,
-                whale_tcc_first_error,
-                whale_tcc_error_count > 1 ? " (and more)" : "");
+    /* A speculative attempt is expected to fail and is withdrawn by
+       JS_WhaleJitFailUndo() when the other reading compiles, so printing here
+       would report a function that is running native as a fallback. The reason
+       is not lost: whale_jit_fail_note() copies it into whale_jit_last_failure. */
+    if (!whale_jit_speculative) {
+        if (getenv("WHALE_JIT_VERBOSE")) {
+            fprintf(stderr, "whale jit: %s: %s%s\n", unit, whale_tcc_first_error,
+                    whale_tcc_error_count > 1 ? " (and more)" : "");
+        } else {
+            fprintf(stderr, "whale jit: %s failed: %s%s\n", unit,
+                    whale_tcc_first_error,
+                    whale_tcc_error_count > 1 ? " (and more)" : "");
+        }
     }
     whale_tcc_error_reset();
 }
-
 /* WHALE_JIT_FAILSRC=<dir>: on a failed compile, write the generated C for that
    unit to <dir>/<unit>.c. The parser's complaint names a label or a token
    position; the source is what says which construct produced it. Debug-only
@@ -16205,7 +16214,6 @@ static char whale_jit_fail_first[3][40];
 static char whale_jit_last_failure[192];
 /* Marks the compiles that are allowed to fail (see whale_jit_fail_note). Set
    by quickjs.c around a speculative attempt; cleared again by the caller. */
-static int whale_jit_speculative;
 
 void JS_WhaleJitSpeculative(int on)
 {
@@ -16258,8 +16266,10 @@ static void whale_jit_fail_note(const char *name)
         registered = 1;
         atexit(whale_jit_fail_report);
     }
-    if (getenv("WHALE_JIT_VERBOSE"))
-        fprintf(stderr, "whale jit: FAILED to compile %s\n", name);
+    /* Nothing is printed here: this note is taken before the caller knows
+       whether the other reading of the same function will compile, and
+       JS_WhaleJitFailUndo() withdraws it when it does. The summary at exit
+       prints only the failures that survived. */
 }
 
 /* What the last failed compile refused, as one line; empty when the last
