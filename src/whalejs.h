@@ -99,10 +99,20 @@ typedef struct JSWhaleContext {
 /* WhaleJS 版本字符串（"0.1.0" 形），由上面的三元组合成。 */
 JS_EXTERN const char *JS_WhaleGetVersion(void);
 
-/* 公开 API */
 JS_EXTERN void      JS_WhaleSetJitMode(JSContext *ctx, JSJitMode mode);
 JS_EXTERN JSJitMode JS_WhaleGetJitMode(JSContext *ctx);
 JS_EXTERN void      JS_WhaleGetJitStats(JSContext *ctx, JSWhaleJitStats *out);
+
+/* Why the last compile fell back to the interpreter, as one line, and how many
+   have fallen back so far in this process.
+
+   A fallback is normal - the generator refuses shapes it cannot lower - so it
+   prints nothing by default; WHALE_JIT_VERBOSE restores the old stderr spam.
+   An embedder that wants to know whether the JIT is actually running asks here
+   instead of parsing stderr. Returns the length written (0 when the last
+   compile succeeded); the buffer is always NUL-terminated. */
+JS_EXTERN int JS_WhaleGetLastJitFailure(char *buf, int len);
+JS_EXTERN int JS_WhaleJitFailureCount(void);
 
 /* 选择 JIT 后端的编译器驱动 —— 这是嵌入方的接口，不是环境变量：本引擎是基础
    支持库，gcc/clang 装在哪里只有嵌入它的人知道。

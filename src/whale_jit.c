@@ -3208,6 +3208,14 @@ static int whale_call_obj_arg;
    stack slot, so it needs the same headroom as whale_vname (an inlined body
    pushes above the caller's declared depth). */
 static int whale_slot_fn[WHALE_STACK_SLOTS];
+/* Set for a stack slot that holds `this` (OP_push_this parks it there).
+
+   `this` is the one object a function cannot lay out: it is a different
+   instance on every call, while a layout reads its columns once and reuses
+   them for the rest of the body. Measured: `get(){ return this.x; }` answered
+   the previous receiver's field for every call after the first compiled one -
+   a, b, c read as 1, 2, 2. */
+static int whale_slot_this[WHALE_STACK_SLOTS];
 static int whale_vserial;                     /* next unused name number */
 /* Set when a materialisation needed a name the prologue never declared (see
    fold_materialize). The walk stops at the next opcode boundary and the
@@ -7290,7 +7298,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     /* Before the pre-scan, which is what fills these in: clearing them later
        (fold_begin runs further down) would wipe what it found. */
     memset(whale_loc_fn, 0xff, sizeof(whale_loc_fn));
+    memset(whale_loc_fn, 0xff, sizeof(whale_loc_fn));
     memset(whale_slot_fn, 0xff, sizeof(whale_slot_fn));
+    memset(whale_slot_this, 0, sizeof(whale_slot_this));
     whale_uses_arguments = 0;
     int pos, i, sp, ret = 0, tail_mark;
     uint8_t *targets = NULL, *seen = NULL, *snap = NULL, *cur = NULL, *args_used = NULL;
@@ -7312,6 +7322,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     uint8_t var_ref_used[WHALE_VR_MAX] = { 0 };
     uint8_t var_ref_val[WHALE_VR_MAX] = { 0 };   /* closure reading: the slot is read as a value */
     uint8_t var_ref_rw[WHALE_VR_MAX] = { 0 };    /* any value read or write: the slot gets a pval */
+    /* A slot the body itself writes (put_var_ref / set_var_ref). Its value can
+       change during the call, so the prologue's one-time park of the cell is
+       stale for every read after the write - the read has to fetch the cell at
+       the point of use. A module body defines `function f(){}` into a closure
+       slot it then calls in a loop; parking at entry read undefined and the
+       compiled loop called undefined ("not a function"). */
+    uint8_t var_ref_written[WHALE_VR_MAX] = { 0 };
     unsigned *assign_cnt = NULL;   /* weighted access count */
     int unreachable = 0;
     int ret_is_bool = -1;
@@ -8077,6 +8094,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
             if (w >= 0 && w < WHALE_VR_MAX)
                 var_ref_rw[w] = 1;
+            if (w >= 0 && w < WHALE_VR_MAX)
+                var_ref_written[w] = 1;
+        } else if (op == OP_set_var_ref || (op >= OP_set_var_ref0 && op <= OP_set_var_ref3)) {
+            int w = (op == OP_set_var_ref) ? (int)whale_get_u16(pc + pos + 1)
+                                           : op - OP_set_var_ref0;
+
+            if (w >= 0 && w < WHALE_VR_MAX) {
+                var_ref_rw[w] = 1;
+                var_ref_written[w] = 1;
+            }
         }
         prev_op = op;
         pos += sz;
@@ -8617,6 +8644,23 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjSetName"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_INT); wt_id("atom"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCpoolValue"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("idx"); wt(',');
+        wk(JS_WK_INT); wt_id("k"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleDefineClass"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("parent_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("bfunc_slot"); wt(','); wk(JS_WK_INT); wt_id("atom"); wt(',');
+        wk(JS_WK_INT); wt_id("class_flags"); wt(','); wk(JS_WK_INT); wt_id("ctor_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("proto_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleDefineMethod"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("obj_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("val_slot"); wt(','); wk(JS_WK_INT); wt_id("atom"); wt(',');
+        wk(JS_WK_INT); wt_id("op_flags"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleSetHomeObject"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("home_slot"); wt(',');
+        wk(JS_WK_INT); wt_id("func_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_VOID); wt_id("JS_WhaleCloseLoc"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("idx"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjToBool"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBinopVal"); wt('(');
@@ -8663,7 +8707,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("arr_slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("idx"); wt(',');
         wk(JS_WK_INT); wt_id("obj_slot"); wt(',');
-        wk(JS_WK_INT); wt('*'); wt_id("atoms"); wt(',');
         wk(JS_WK_INT); wt_id("n"); wt(',');
         wk(JS_WK_DOUBLE); wt('*'); wt_id("nums"); wt(',');
         wk(JS_WK_UNSIGNED); wt_id("num_mask"); wt(')'); wt(';');
@@ -9188,6 +9231,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     for (i = 0; i < WHALE_VR_MAX; i++) {
         if (!var_ref_val[i])
             continue;
+        if (var_ref_written[i]) {
+            /* Written in the body: nothing parked once at entry can stay
+               current - each read fetches the cell at its own point. */
+            continue;
+        }
         if (whale_objs >= WHALE_CALL_BASE) {
             whale_objs = WHALE_CALL_BASE;   /* no room: refuse the function */
             { whale_out_line = __LINE__; goto out; }
@@ -10156,6 +10204,30 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 c = info->cpool[idx];
                 ct = JS_VALUE_GET_TAG(c);
+                if (ct == JS_TAG_FUNCTION_BYTECODE) {
+                    /* A class definition starts `undefined; push_const8 ctor;
+                       define_class`, and the entry is a function bytecode
+                       pointer, not a callable JS object. Park it as an opaque
+                       value and let define_class consume it. */
+                    int os;
+
+                    if (whale_objs >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    os = whale_objs++;
+                    {
+                        int fm2 = fold_mark();
+
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleCpoolValue");
+                        wt('('); wt_id("ctx"); wt(','); wt_int(idx); wt(',');
+                        wt_int(os); wt(')'); wt(')'); wt('{');
+                        wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(fm2);
+                    }
+                    cur[var_count + sp] = WHALE_VAL_T(os);
+                    sp++;
+                    break;
+                }
                 if (ct != JS_TAG_INT && !JS_TAG_IS_FLOAT64(ct))
                     { WHALE_STEP_INSTEAD_OF_BAILING(); } /* strings / bigints / objects: not our shape */
                 fm = fold_mark();
@@ -10885,6 +10957,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     fold_commit(fm);
                 }
                 cur[var_count + sp] = WHALE_VAL_T(os);
+                whale_slot_this[os] = 1;
+                /* The receiver is an implicit argument: a function that reads it
+                   is not a function of its declared arguments, so memoising it
+                   by argc/argv would answer the first receiver's fields for
+                   every later one. Measured: `get(){ return this.x; }` read as
+                   1, 2, 2 for a, b, c once compiled. */
+                whale_gen_pure = 0;
                 sp++;
             }
             break;
@@ -10931,6 +11010,104 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 wt('('); wt_id("ctx"); wt(')'); wt(')'); wt('{');
                 wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                 wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                fold_commit(fm);
+            }
+            break;
+
+        /* `define_class`: [parent, ctor_bfunc] -> [ctor, proto].
+
+           This is the instruction a class statement compiles to, and without it
+           every script containing a class definition fell back at position 0 -
+           which is most real projects (a class is the ordinary way to write a
+           component or a helper). The helper does the whole engine dance
+           (js_op_define_class) and parks the two results. */
+        case OP_define_class:
+            {
+                int atom = (int)whale_get_u32(pc + pos + 1);
+                int class_flags = (int)pc[pos + 5];
+                int ta = cur[var_count + sp - 2];
+                int tb = cur[var_count + sp - 1];
+                int ctor_slot, proto_slot;
+
+                if (!WHALE_IS_SLOT(ta) || !WHALE_IS_SLOT(tb))
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                if (whale_objs >= WHALE_CALL_BASE - 1)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                ctor_slot = whale_objs++;
+                proto_slot = whale_objs++;
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleDefineClass");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ta)); wt(',');
+                    wt_int(WHALE_SLOT(tb)); wt(','); wt_int(atom); wt(',');
+                    wt_int(class_flags); wt(','); wt_int(ctor_slot); wt(',');
+                    wt_int(proto_slot); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                cur[var_count + sp - 2] = WHALE_VAL_T(ctor_slot);
+                cur[var_count + sp - 1] = WHALE_VAL_T(proto_slot);
+            }
+            break;
+
+        /* `define_method`: [obj, value] -> [obj]. */
+        case OP_define_method:
+            {
+                int atom = (int)whale_get_u32(pc + pos + 1);
+                int op_flags = (int)pc[pos + 5];
+                int ta = cur[var_count + sp - 2];
+                int tb = cur[var_count + sp - 1];
+
+                if (!WHALE_IS_SLOT(ta) || !WHALE_IS_SLOT(tb))
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleDefineMethod");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ta)); wt(',');
+                    wt_int(WHALE_SLOT(tb)); wt(','); wt_int(atom); wt(',');
+                    wt_int(op_flags); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+                sp--;   /* value consumed, object stays */
+            }
+            break;
+
+        /* `set_home_object`: [obj, func] -> [obj, func]; sets func's home. */
+        case OP_set_home_object:
+            {
+                int ta = cur[var_count + sp - 2];
+                int tb = cur[var_count + sp - 1];
+
+                if (!WHALE_IS_SLOT(ta) || !WHALE_IS_SLOT(tb))
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                {
+                    int fm = fold_mark();
+
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleSetHomeObject");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ta)); wt(',');
+                    wt_int(WHALE_SLOT(tb)); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                }
+            }
+            break;
+
+        /* `close_loc`: close_lexical_var - nothing on the stack, one helper. */
+        case OP_close_loc:
+            {
+                int idx = (int)whale_get_u16(pc + pos + 1);
+                int fm = fold_mark();
+
+                if (idx < 0 || idx >= var_count)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                wt_id("JS_WhaleCloseLoc"); wt('('); wt_id("ctx"); wt(',');
+                wt_int(idx); wt(')'); wt(';');
                 fold_commit(fm);
             }
             break;
@@ -12627,6 +12804,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             whale_sites_freq(whale_field_sites, whale_field_sites_n));
                 if (!whale_dbg_env("WHALE_NO_UNBOX") && whale_str_n == 0 &&
                     !(WHALE_IS_OBJ(t) && whale_str_fresh == WHALE_OBJ_SLOT(t)) &&
+                    !(WHALE_IS_SLOT(t) && whale_slot_this[WHALE_SLOT(t)]) &&
                     (whale_call_n == 0 || pos > whale_call_pos[whale_call_n - 1]) &&
                     (WHALE_IS_OBJ(t) || WHALE_IS_VAL(t)) && !whale_generic_mode &&
                     whale_sites_freq(whale_field_sites, whale_field_sites_n)) {
@@ -13088,6 +13266,36 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             whale_next_is_field_read(pc, len, pos, sz),
                             whale_feeds_field_store(pc, len, pos, sz),
                             whale_var_ref_feeds_call(pc, len, pos, sz));
+                /* A slot the body writes cannot use a value parked at entry:
+                   the park happened before the write. Fetch the cell at the
+                   point of the read instead (one helper call, correct value). */
+                int vr_written = var_ref_written[idx];
+                if (vr_written && (whale_feeds_array_use(pc, len, pos, sz) ||
+                    whale_feeds_method_call(pc, len, pos + sz) ||
+                    whale_next_is_field_read(pc, len, pos, sz) ||
+                    whale_feeds_field_store(pc, len, pos, sz) ||
+                    (whale_var_ref_feeds_call(pc, len, pos, sz) &&
+                     !whale_assume_self))) {
+                    int fslot;
+
+                    if (whale_objs >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    fslot = whale_objs++;
+                    {
+                        int ffm = fold_mark();
+
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefGetObj");
+                        wt('('); wt_id("ctx"); wt(','); wt_id("var_refs"); wt(',');
+                        wt_int(idx); wt(','); wt_int(fslot); wt(')'); wt(')'); wt('{');
+                        wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(ffm);
+                    }
+                    whale_gen_pure = 0;
+                    cur[var_count + sp] = WHALE_VAL_T(fslot);
+                    sp++;
+                    break;
+                }
                 if (whale_feeds_array_use(pc, len, pos, sz) ||
                     whale_feeds_method_call(pc, len, pos + sz) ||
                     whale_next_is_field_read(pc, len, pos, sz) ||
@@ -13151,8 +13359,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     cur[var_count + sp] = WHALE_T_NUM;
                     sp++;
                     break;
-                }                if (!whale_assume_self) {
+                }
+                if (!whale_assume_self) {
                     /* The other reading of the same bytecode: the slot holds an
+                       enclosing closure's value. It is parked once in the
                        enclosing closure's value. It is parked once in the
                        prologue (see the whale_vr_slot section) - the captured
                        value cannot change during this call, the same fact the
@@ -13168,6 +13378,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     int whale_vr_is_self = 0;
                     void *whale_vr_fn_probe = NULL;
 
+                    if (vr_written)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }   /* handled above */
                     if (slot < 0)
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
                     /* A closure slot holding this very function is the recursive
@@ -15664,6 +15876,41 @@ typedef struct WhaleHostSym {
    gcc, which is how JS_WhaleDeoptNote stayed missing. */
 #define WHALE_HOST_SYM(fn) { #fn, (void *)fn }
 
+/* The Windows stack probe. TCC calls it from any function whose frame reaches a
+   page (x86_64-gen.c emits `mov $size,%eax; call __chkstk` instead of a plain
+   `sub rsp`), and it does not provide the symbol itself - so a compiled function
+   with a large frame failed to link with "undefined symbol '__chkstk'" and fell
+   back to the interpreter. WhaleNode carried a copy in its own executable for
+   exactly that reason; it belongs here, next to the code that needs it.
+
+   The contract is the Windows one: `rax` holds the number of bytes to probe,
+   every page in that range is touched so the guard page is hit before the frame
+   is allocated, and `rax` survives. Naked + inline asm because a C prologue
+   would clobber exactly the register it must preserve. */
+#if defined(_WIN32) && (defined(__x86_64__) || defined(__amd64__))
+__attribute__((naked)) static void whale_jit_chkstk(void)
+{
+    __asm__ __volatile__(
+        "push %rcx\n\t"
+        "push %rax\n\t"
+        "cmp  $0x1000, %rax\n\t"
+        "lea  0x18(%rsp), %rcx\n\t"
+        "jb   2f\n\t"
+        "1:\n\t"
+        "sub  $0x1000, %rcx\n\t"
+        "orl  $0, (%rcx)\n\t"
+        "sub  $0x1000, %rax\n\t"
+        "cmp  $0x1000, %rax\n\t"
+        "ja   1b\n\t"
+        "2:\n\t"
+        "sub  %rax, %rcx\n\t"
+        "orl  $0, (%rcx)\n\t"
+        "pop  %rax\n\t"
+        "pop  %rcx\n\t"
+        "ret\n\t");
+}
+#endif
+
 static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleVarRefIsSelf),
     WHALE_HOST_SYM(JS_WhaleVarRefGetNum),
@@ -15723,6 +15970,11 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleCpoolSlot),
     WHALE_HOST_SYM(JS_WhaleCpoolClosure),
     WHALE_HOST_SYM(JS_WhaleObjSetName),
+    WHALE_HOST_SYM(JS_WhaleCpoolValue),
+    WHALE_HOST_SYM(JS_WhaleDefineClass),
+    WHALE_HOST_SYM(JS_WhaleDefineMethod),
+    WHALE_HOST_SYM(JS_WhaleSetHomeObject),
+    WHALE_HOST_SYM(JS_WhaleCloseLoc),
     WHALE_HOST_SYM(JS_WhaleObjToBool),
     WHALE_HOST_SYM(JS_WhaleObjStoreValue),
     WHALE_HOST_SYM(JS_WhaleShapeFields),
@@ -15802,6 +16054,16 @@ WHALE_HOST_SYM(JS_WhaleCallMethodValue),
     { "__lshrdi3",      (void *)__lshrdi3 },
 #endif
     WHALE_HOST_SYM(JS_WhaleTAU8CountNZ),
+    /* Windows stack probe. TCC emits a call to it from any function whose frame
+       is a page or larger (x86_64-gen.c: `mov $size,%eax; call __chkstk`), and
+       it does not provide the symbol - so a compiled function with a big frame
+       failed to link with "undefined symbol '__chkstk'" and fell back to the
+       interpreter. WhaleNode carried its own copy in the executable for exactly
+       that reason; it belongs here, where the code that needs it is generated. */
+#if defined(_WIN32) && (defined(__x86_64__) || defined(__amd64__))
+    { "__chkstk",     (void *)whale_jit_chkstk },
+    { "___chkstk_ms", (void *)whale_jit_chkstk },
+#endif
 };
 #define WHALE_HOST_SYM_COUNT \
     ((int)(sizeof(whale_host_syms) / sizeof(whale_host_syms[0])))
@@ -15929,11 +16191,18 @@ static int whale_jit_state_ensure(void)
    misread - "the case got slower" was really "the unit stopped compiling and we
    were measuring the interpreter".
 
-   A summary is printed at exit whenever anything failed, in release builds too:
-   one line with the count and the first few names, so a silent fallback cannot
-   pass unnoticed. WHALE_JIT_VERBOSE makes every failure print as it happens. */
+   The answer is not to print, it is to be askable. A fallback is normal: the
+   generator refuses shapes it cannot lower, and a real project refuses dozens of
+   them, so a summary line per process is noise in every embedder's stderr - it
+   buried the errors that mattered in WhaleNode's test runs. So the count and
+   the reason are recorded and readable through JS_WhaleGetLastJitFailure(),
+   and nothing is printed unless WHALE_JIT_VERBOSE asks for it. */
 static int whale_jit_fail_count;
 static char whale_jit_fail_first[3][40];
+/* Why the last compile failed, as one line: the unit name plus either the
+   opcode the generator gave up on or the parser's first complaint. Empty when
+   the last compile succeeded. Read by JS_WhaleGetLastJitFailure(). */
+static char whale_jit_last_failure[192];
 /* Marks the compiles that are allowed to fail (see whale_jit_fail_note). Set
    by quickjs.c around a speculative attempt; cleared again by the caller. */
 static int whale_jit_speculative;
@@ -15946,6 +16215,8 @@ void JS_WhaleJitSpeculative(int on)
 static void whale_jit_fail_report(void)
 {
     if (whale_jit_fail_count <= 0)
+        return;
+    if (!getenv("WHALE_JIT_VERBOSE"))
         return;
     fprintf(stderr, "whale jit: %d compilation(s) failed and fell back to the "
                     "interpreter: %s%s%s%s\n",
@@ -15971,13 +16242,51 @@ static void whale_jit_fail_note(const char *name)
         snprintf(whale_jit_fail_first[whale_jit_fail_count],
                  sizeof(whale_jit_fail_first[0]), "%s", name);
     whale_jit_fail_count++;
+    /* The reason travels with the unit name: the parser's first complaint when
+       the tokens did not parse, otherwise the generator's bail line. */
+    {
+        const char *why = whale_tcc_first_error[0] ? whale_tcc_first_error
+                                                   : "generator gave up";
+        int n = snprintf(whale_jit_last_failure, sizeof(whale_jit_last_failure),
+                         "%s: %s", name, why);
+
+        if (n > 0 && (size_t)n < sizeof(whale_jit_last_failure) && whale_out_line)
+            snprintf(whale_jit_last_failure + n, sizeof(whale_jit_last_failure) - (size_t)n,
+                     " (line %d)", whale_out_line);
+    }
     if (!registered) {
         registered = 1;
         atexit(whale_jit_fail_report);
     }
     if (getenv("WHALE_JIT_VERBOSE"))
-    if (getenv("WHALE_JIT_VERBOSE"))
         fprintf(stderr, "whale jit: FAILED to compile %s\n", name);
+}
+
+/* What the last failed compile refused, as one line; empty when the last
+   compile succeeded. This is the askable form of the WHALE_JIT_DUMP output:
+   an embedder can check it after loading a script instead of parsing stderr,
+   which is the only other way to find out that the JIT is not running. */
+int JS_WhaleGetLastJitFailure(char *buf, int len)
+{
+    int n;
+
+    if (!buf || len <= 0)
+        return 0;
+    buf[0] = '\0';
+    if (!whale_jit_last_failure[0])
+        return 0;
+    n = (int)strlen(whale_jit_last_failure);
+    if (n >= len)
+        n = len - 1;
+    memcpy(buf, whale_jit_last_failure, (size_t)n);
+    buf[n] = '\0';
+    return n;
+}
+
+/* How many compiles have failed so far in this process. */
+int JS_WhaleJitFailureCount(void)
+{
+    return whale_jit_fail_count;
 }
 
 /* Withdraw the most recent failure.

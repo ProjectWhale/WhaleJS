@@ -413,7 +413,21 @@ JS_EXTERN int JS_WhaleCpoolSlot(JSContext *ctx, int idx, int k);
 JS_EXTERN int JS_WhaleCpoolClosure(JSContext *ctx, int idx, int k);
 /* Give the value in slot k the name `atom` (OP_set_name). */
 JS_EXTERN int JS_WhaleObjSetName(JSContext *ctx, int slot, int atom);
-/* Truthiness of the value parked in slot k as 0/1, or -1 on a bad slot. */
+/* Park any constant-pool entry in slot k, whatever its tag. push_const8 with a
+   function bytecode entry is how a class definition starts, and that entry is
+   not a callable JS object - JS_WhaleCpoolSlot refuses it. */
+JS_EXTERN int JS_WhaleCpoolValue(JSContext *ctx, int idx, int k);
+/* OP_define_class: [parent, ctor_bfunc] -> [ctor, proto]. */
+JS_EXTERN int JS_WhaleDefineClass(JSContext *ctx, int parent_slot, int bfunc_slot,
+                                  int atom, int class_flags,
+                                  int ctor_slot, int proto_slot);
+/* OP_define_method: [obj, value] -> [obj]. */
+JS_EXTERN int JS_WhaleDefineMethod(JSContext *ctx, int obj_slot, int val_slot,
+                                   int atom, int op_flags);
+/* OP_set_home_object: the method is func_slot, its home object is home_slot. */
+JS_EXTERN int JS_WhaleSetHomeObject(JSContext *ctx, int home_slot, int func_slot);
+/* OP_close_loc: close_lexical_var(ctx, b, sf, idx). */
+JS_EXTERN void JS_WhaleCloseLoc(JSContext *ctx, int idx);
 JS_EXTERN int JS_WhaleObjToBool(JSContext *ctx, int slot);
 JS_EXTERN JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it back */
 /* Park a plain number in slot k, so it can be a call argument (JS_Call takes

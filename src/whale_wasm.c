@@ -28,6 +28,7 @@
  *   exported call, so the window is one call, not one GC.
  */
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,10 @@ extern int whale_div_trapped(void);
 extern int whale_wasm_interrupted(void);
 extern void whale_wasm_set_interrupt_probe(int (*probe)(void *), void *opaque);
 
+/* Forward: defined next to wasm_bytes_of, used by the call path above it. */
+static JSValue wasm_throw_error(JSContext *ctx, const char *name,
+                                const char *fmt, ...);
+
 /* Diagnostic switch, looked up once. Not a configuration knob: it only turns on
  * the per-call tracing used while working on the translator. */
 static int whale_wasm_dbg(void)
@@ -114,6 +119,7 @@ typedef struct WasmClasses {
     JSClassID instance;
     JSClassID memory;
     JSClassID global;
+    JSClassID table;
 } WasmClasses;
 
 #define WASM_MAX_RUNTIMES 16
@@ -143,9 +149,10 @@ static WasmClasses *wasm_classes_get(JSRuntime *rt)
         if (JS_IsRegisteredClass(rt, c->module) &&
             JS_IsRegisteredClass(rt, c->instance) &&
             JS_IsRegisteredClass(rt, c->memory) &&
-            JS_IsRegisteredClass(rt, c->global))
+            JS_IsRegisteredClass(rt, c->global) &&
+            JS_IsRegisteredClass(rt, c->table))
             return c;
-        c->module = c->instance = c->memory = c->global = 0;
+        c->module = c->instance = c->memory = c->global = c->table = 0;
     }
     if (!c) {
         for (i = 0; i < WASM_MAX_RUNTIMES; i++) {
@@ -162,6 +169,7 @@ static WasmClasses *wasm_classes_get(JSRuntime *rt)
     JS_NewClassID(rt, &c->instance);
     JS_NewClassID(rt, &c->memory);
     JS_NewClassID(rt, &c->global);
+    JS_NewClassID(rt, &c->table);
     return c;
 }
 
@@ -355,7 +363,10 @@ static void js_wasm_memory_finalizer(JSRuntime *rt, JSValueConst val)
     WasmMemory *m = JS_GetAnyOpaque(val, &cid);
 
     if (m) {
-        wasm_core_unref(m->core);
+        /* NULL for a memory the embedder created itself (new WebAssembly.Memory):
+           there is no module behind it to release. */
+        if (m->core)
+            wasm_core_unref(m->core);
         js_free_rt(rt, m);
     }
 }
@@ -586,7 +597,208 @@ typedef struct WasmGlobalObj {
     int index;
     int type;
     int mutable_;
+    /* Set for a global the embedder created itself (`new WebAssembly.Global`).
+       Such an object has no module behind it - core is NULL - so its value
+       lives here instead of in core->globals[index]. */
+    int own;
+    unsigned long long own_value;
 } WasmGlobalObj;
+
+/* `WebAssembly.Table` - the embedder's own function table.
+
+   A module's table is owned by wasm3 and is not exposed as a JS object (the
+   exports path only surfaces functions, memory and globals). This one is the
+   JS-side table a host allocates and passes in as an import, or feature-detects
+   with `typeof WebAssembly.Table === 'function'`. The entries are JSValues
+   (functions or null); the table owns them. */
+typedef struct WasmTableObj {
+    JSRuntime *jrt;
+    JSValue *entries;      /* owned, length `len` */
+    int len;
+    int max;               /* -1 = unbounded */
+    int elem_type;         /* wasm value type byte, 0x70 = funcref */
+} WasmTableObj;
+
+static void js_wasm_table_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSClassID cid;
+    WasmTableObj *t = JS_GetAnyOpaque(val, &cid);
+    int i;
+
+    if (t) {
+        if (t->entries) {
+            for (i = 0; i < t->len; i++)
+                JS_FreeValueRT(rt, t->entries[i]);
+            js_free_rt(rt, t->entries);
+        }
+        js_free_rt(rt, t);
+    }
+}
+
+static JSValue js_wasm_table_get(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSClassID cid;
+    WasmTableObj *t;
+    int64_t idx = 0;
+
+    t = JS_GetAnyOpaque(this_val, &cid);
+    if (!cls || !t || cid != cls->table)
+        return JS_ThrowTypeError(ctx, "not a WebAssembly.Table");
+    if (argc > 0 && JS_ToInt64(ctx, &idx, argv[0]))
+        return JS_EXCEPTION;
+    if (idx < 0 || idx >= t->len)
+        return JS_ThrowRangeError(ctx, "Table.get: index out of range");
+    return JS_DupValue(ctx, t->entries[idx]);
+}
+
+static JSValue js_wasm_table_set(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSClassID cid;
+    WasmTableObj *t;
+    int64_t idx = 0;
+
+    t = JS_GetAnyOpaque(this_val, &cid);
+    if (!cls || !t || cid != cls->table)
+        return JS_ThrowTypeError(ctx, "not a WebAssembly.Table");
+    if (argc > 0 && JS_ToInt64(ctx, &idx, argv[0]))
+        return JS_EXCEPTION;
+    if (idx < 0 || idx >= t->len)
+        return JS_ThrowRangeError(ctx, "Table.set: index out of range");
+    if (argc > 1) {
+        JSValue v = JS_DupValue(ctx, argv[1]);
+
+        /* The spec's only element type is funcref: a value must be a function
+           or null. Anything else is a TypeError, not a silent accept. */
+        if (!JS_IsNull(v) && !JS_IsUndefined(v) && !JS_IsFunction(ctx, v)) {
+            JS_FreeValue(ctx, v);
+            return JS_ThrowTypeError(ctx, "Table.set: expected a function or null");
+        }
+        JS_FreeValue(ctx, t->entries[idx]);
+        t->entries[idx] = v;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_wasm_table_length_getter(JSContext *ctx, JSValueConst this_val)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSClassID cid;
+    WasmTableObj *t;
+
+    t = JS_GetAnyOpaque(this_val, &cid);
+    if (!cls || !t || cid != cls->table)
+        return JS_ThrowTypeError(ctx, "not a WebAssembly.Table");
+    return JS_NewInt32(ctx, t->len);
+}
+
+static JSValue js_wasm_table_grow(JSContext *ctx, JSValueConst this_val,
+                                  int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSClassID cid;
+    WasmTableObj *t;
+    int64_t delta = 0;
+    int old_len, i;
+    JSValue *ne;
+    JSValue fill = JS_NULL;
+
+    t = JS_GetAnyOpaque(this_val, &cid);
+    if (!cls || !t || cid != cls->table)
+        return JS_ThrowTypeError(ctx, "not a WebAssembly.Table");
+    if (argc > 0 && JS_ToInt64(ctx, &delta, argv[0]))
+        return JS_EXCEPTION;
+    if (delta < 0)
+        return JS_ThrowRangeError(ctx, "Table.grow: delta must not be negative");
+    if (argc > 1)
+        fill = argv[1];
+    if (!JS_IsNull(fill) && !JS_IsUndefined(fill) && !JS_IsFunction(ctx, fill))
+        return JS_ThrowTypeError(ctx, "Table.grow: expected a function or null");
+    if (delta > 0x7fffffff || t->len + delta > 0x7fffffff)
+        return JS_ThrowRangeError(ctx, "Table.grow: too large");
+    if (t->max >= 0 && t->len + delta > t->max)
+        return JS_ThrowRangeError(ctx, "Table.grow: beyond maximum");
+    old_len = t->len;
+    ne = js_realloc(ctx, t->entries, sizeof(JSValue) * (size_t)(t->len + delta));
+    if (!ne)
+        return JS_ThrowOutOfMemory(ctx);
+    t->entries = ne;
+    for (i = t->len; i < t->len + (int)delta; i++)
+        t->entries[i] = JS_DupValue(ctx, fill);
+    t->len += (int)delta;
+    return JS_NewInt32(ctx, old_len);
+}
+
+static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target,
+                                  int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSValue obj, desc, initial;
+    WasmTableObj *t;
+    int64_t init = 0, max = -1;
+
+    (void)new_target;
+    if (!cls)
+        return JS_ThrowInternalError(ctx, "wasm: not installed");
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "Table: a descriptor object is required");
+    initial = JS_GetPropertyStr(ctx, argv[0], "initial");
+    if (JS_IsUndefined(initial)) {
+        JS_FreeValue(ctx, initial);
+        return JS_ThrowTypeError(ctx, "Table: 'initial' is required");
+    }
+    if (JS_ToInt64(ctx, &init, initial)) {
+        JS_FreeValue(ctx, initial);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, initial);
+    if (init < 0 || init > 0x7fffffff)
+        return JS_ThrowRangeError(ctx, "Table: initial is out of range");
+    desc = JS_GetPropertyStr(ctx, argv[0], "maximum");
+    if (!JS_IsUndefined(desc)) {
+        if (JS_ToInt64(ctx, &max, desc)) {
+            JS_FreeValue(ctx, desc);
+            return JS_EXCEPTION;
+        }
+        if (max < init)
+            return JS_ThrowRangeError(ctx, "Table: maximum is less than initial");
+    }
+    JS_FreeValue(ctx, desc);
+    obj = JS_NewObjectClass(ctx, cls->table);
+    if (JS_IsException(obj))
+        return obj;
+    t = js_mallocz(ctx, sizeof(*t));
+    if (!t) {
+        JS_FreeValue(ctx, obj);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    t->jrt = rt;
+    t->len = (int)init;
+    t->max = (int)max;
+    t->elem_type = 0x70;   /* funcref */
+    if (t->len > 0) {
+        int i;
+
+        t->entries = js_malloc(ctx, sizeof(JSValue) * (size_t)t->len);
+        if (!t->entries) {
+            js_free(ctx, t);
+            JS_FreeValue(ctx, obj);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        for (i = 0; i < t->len; i++)
+            t->entries[i] = JS_NULL;
+    }
+    JS_SetOpaque(obj, t);
+    return obj;
+}
 
 static void js_wasm_global_finalizer(JSRuntime *rt, JSValueConst val)
 {
@@ -594,7 +806,9 @@ static void js_wasm_global_finalizer(JSRuntime *rt, JSValueConst val)
     WasmGlobalObj *g = JS_GetAnyOpaque(val, &cid);
 
     if (g) {
-        wasm_core_unref(g->core);
+        /* NULL for a global the embedder created itself */
+        if (g->core)
+            wasm_core_unref(g->core);
         js_free_rt(rt, g);
     }
 }
@@ -609,10 +823,13 @@ static JSValue js_wasm_global_value_getter(JSContext *ctx, JSValueConst this_val
     g = JS_GetAnyOpaque(this_val, &cid);
     if (!cls || !g || cid != cls->global)
         return JS_ThrowTypeError(ctx, "not a WebAssembly.Global");
-    if (!g->core->globals || g->index < 0 || g->index >= g->core->nglobals)
+    /* An embedder-created global has no module: its cell is g->own_value. */
+    if (!g->own && (!g->core || !g->core->globals ||
+                    g->index < 0 || g->index >= g->core->nglobals))
         return JS_UNDEFINED;
     {
-        unsigned long long raw = g->core->globals[g->index];
+        unsigned long long raw = g->own ? g->own_value
+                                        : g->core->globals[g->index];
 
         switch (g->type) {
         case 0x7f: return JS_NewInt32(ctx, (int32_t)(uint32_t)raw);
@@ -646,8 +863,14 @@ static JSValue js_wasm_global_value_setter(JSContext *ctx, JSValueConst this_val
     if (!cls || !g || cid != cls->global)
         return JS_ThrowTypeError(ctx, "not a WebAssembly.Global");
     if (!g->mutable_)
-        return JS_ThrowTypeError(ctx, "global is immutable");
-    if (!g->core->globals || g->index < 0 || g->index >= g->core->nglobals)
+        /* An immutable global ignores a write rather than throwing - that is
+           what a property with no setter does in sloppy mode, which is how
+           the exports path used to express it (the setter was undefined).
+           Now that the accessor lives on the prototype, the check has to be
+           here instead. */
+        return JS_UNDEFINED;
+    if (!g->own && (!g->core || !g->core->globals ||
+                    g->index < 0 || g->index >= g->core->nglobals))
         return JS_UNDEFINED;
     switch (g->type) {
     case 0x7f: {
@@ -691,6 +914,10 @@ static JSValue js_wasm_global_value_setter(JSContext *ctx, JSValueConst this_val
     default:
         return JS_UNDEFINED;
     }
+    if (g->own) {
+        g->own_value = raw;
+        return JS_UNDEFINED;
+    }
     g->core->globals[g->index] = raw;
     /* Push it back to wasm3 too: a function that still runs there reads the
        M3Global cell, not this shadow. */
@@ -703,9 +930,8 @@ static JSValue wasm_global_object(JSContext *ctx, WasmCore *core, int index)
 {
     JSRuntime *rt = JS_GetRuntime(ctx);
     WasmClasses *cls = wasm_classes_find(rt);
-    JSValue obj, getter, setter;
+    JSValue obj;
     WasmGlobalObj *g;
-    JSAtom atom;
     int type = 0x7f;
     int is_mut = 0;
 
@@ -739,15 +965,11 @@ static JSValue wasm_global_object(JSContext *ctx, WasmCore *core, int index)
     g->type = type;
     g->mutable_ = is_mut;
     JS_SetOpaque(obj, g);
-    atom = JS_NewAtom(ctx, "value");
-    getter = JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_global_value_getter,
-                              "get value", 0, JS_CFUNC_getter, 0);
-    setter = is_mut
-        ? JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_global_value_setter,
-                           "set value", 1, JS_CFUNC_setter, 0)
-        : JS_UNDEFINED;
-    JS_DefinePropertyGetSet(ctx, obj, atom, getter, setter, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom);
+    /* `.value` comes from the class prototype (see JS_WhaleInstallWasm). It used
+       to be defined per object, which left `new WebAssembly.Global(...).value`
+       undefined - and duplicated the accessor on every exported global. The
+       setter is always installed now; the immutability check lives in it, where
+       it can answer the spec's TypeError instead of the property being absent. */
     return obj;
 }
 
@@ -818,6 +1040,12 @@ static JSValue js_wasm_memory_buffer_getter(JSContext *ctx, JSValueConst this_va
     m = JS_GetAnyOpaque(this_val, &cid);
     if (!cls || !m || cid != cls->memory)
         return JS_ThrowTypeError(ctx, "not a WebAssembly.Memory");
+    /* A memory the embedder created has no module behind it, so there is no
+       linear block to hand out yet. An empty buffer is the honest answer: it is
+       what a zero-page memory looks like, and it keeps feature detection
+       (`mem.buffer instanceof ArrayBuffer`) answering true. */
+    if (!m->core)
+        return JS_NewArrayBufferCopy(ctx, NULL, 0);
     return wasm_core_memory_buffer(ctx, m->core);
 }
 
@@ -848,7 +1076,9 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (delta < 0)
         return JS_ThrowRangeError(ctx, "grow: delta must not be negative");
-    if (!core->mod || core->mod->numMemories < 1)
+    /* An embedder-created memory has no block to grow: the module that consumes
+       it as an import owns the real one. -1 is the spec's "cannot grow". */
+    if (!core || !core->mod || core->mod->numMemories < 1)
         return JS_NewInt32(ctx, -1);
     mem = core->mod->memories[0];
     if (!mem)
@@ -1172,7 +1402,7 @@ static JSValue js_wasm_call(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;        /* the import's exception is already set */
     }
     if (r)
-        return JS_ThrowTypeError(ctx, "wasm trap: %s", r);
+        return wasm_throw_error(ctx, "RuntimeError", "wasm trap: %s", r);
 
     if (nrets == 0)
         return JS_UNDEFINED;
@@ -1284,6 +1514,93 @@ static uint32_t wasm_uleb(WasmReader *r)
 /* ------------------------------------------------------------------ */
 /* module construction                                                 */
 /* ------------------------------------------------------------------ */
+/* The bytes of a module argument, as a pointer and a length.
+
+   This used to be `JS_GetArrayBuffer(); if (!data) JS_GetUint8Array();` at every
+   call site, and that leaves a pending exception behind: the first call on a
+   Uint8Array throws "ArrayBuffer object expected" and the second one succeeds,
+   so the reader works but the context still has an exception armed. It fires at
+   the next native boundary, which is somewhere unrelated - WhaleNode saw it as
+   `WebAssembly.Module(R())` reporting "ArrayBuffer object expected" with a
+   stack pointing at an earlier `WebAssembly.validate`. So: test the type first,
+   and clear anything a failed read raised.
+
+   `throw_on_error` is 0 for validate(), which answers false instead of throwing. */
+static uint8_t *wasm_bytes_of(JSContext *ctx, size_t *len, JSValueConst v,
+                              int throw_on_error)
+{
+    uint8_t *data;
+
+    *len = 0;
+    /* A view first: JS_GetUint8Array is the narrower test, so asking it first
+       means the common `new Uint8Array([...])` argument never touches the
+       ArrayBuffer path at all. */
+    if (JS_IsObject(v)) {
+        data = JS_GetUint8Array(ctx, len, v);
+        if (data)
+            return data;
+        /* not a Uint8Array: drop the exception that read just raised */
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        data = JS_GetArrayBuffer(ctx, len, v);
+        if (data)
+            return data;
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    } else if (JS_IsArrayBuffer(v)) {
+        data = JS_GetArrayBuffer(ctx, len, v);
+        if (data)
+            return data;
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    *len = 0;
+    if (throw_on_error)
+        JS_ThrowTypeError(ctx, "WebAssembly: expected an ArrayBuffer or Uint8Array");
+    return NULL;
+}
+
+/* Throw `WebAssembly.<name>` with a formatted message and return JS_EXCEPTION.
+
+   The wasm error classes are looked up on the global WebAssembly object rather
+   than kept in a table: they are ordinary JS constructors created by
+   JS_WhaleInstallWasm, so the object is the one source of truth, and a context
+   that has no WebAssembly falls back to a plain Error rather than losing the
+   message. */
+static JSValue wasm_throw_error(JSContext *ctx, const char *name,
+                                const char *fmt, ...)
+{
+    char msg[256];
+    va_list ap;
+    JSValue global, wasm, ctor, obj, msgv;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    global = JS_GetGlobalObject(ctx);
+    wasm = JS_GetPropertyStr(ctx, global, "WebAssembly");
+    JS_FreeValue(ctx, global);
+    ctor = JS_GetPropertyStr(ctx, wasm, name);
+    JS_FreeValue(ctx, wasm);
+    if (JS_IsFunction(ctx, ctor)) {
+        JSValue args[1];
+
+        msgv = JS_NewString(ctx, msg);
+        args[0] = msgv;
+        /* The error classes are constructors, so `new` is what builds them:
+           JS_Call would pass new_target = undefined and js_wasm_error_ctor
+           would refuse it. */
+        obj = JS_CallConstructor(ctx, ctor, 1, args);
+        JS_FreeValue(ctx, msgv);
+        JS_FreeValue(ctx, ctor);
+        if (!JS_IsException(obj)) {
+            JS_Throw(ctx, obj);
+            return JS_EXCEPTION;
+        }
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, ctor);
+    return JS_ThrowInternalError(ctx, "%s: %s", name, msg);
+}
+
 /* Validate the bytes and wrap a copy in a Module object. */
 static JSValue wasm_module_new(JSContext *ctx, JSValueConst bytes)
 {
@@ -1300,14 +1617,12 @@ static JSValue wasm_module_new(JSContext *ctx, JSValueConst bytes)
     if (!cls)
         return JS_ThrowInternalError(ctx, "wasm: no class slot left");
 
-    data = JS_GetArrayBuffer(ctx, &len, bytes);
-    if (!data)
-        data = JS_GetUint8Array(ctx, &len, bytes);
+    data = wasm_bytes_of(ctx, &len, bytes, 1);
     if (!data)
         return JS_ThrowTypeError(ctx,
             "WebAssembly: expected an ArrayBuffer or Uint8Array");
     if (len < 8)
-        return JS_ThrowTypeError(ctx, "WebAssembly: module too short");
+        return wasm_throw_error(ctx, "CompileError", "WebAssembly: module too short");
 
     /* validate once, so compile() reports a bad module immediately */
     env = m3_NewEnvironment();
@@ -1316,7 +1631,10 @@ static JSValue wasm_module_new(JSContext *ctx, JSValueConst bytes)
     r = m3_ParseModule(env, &mod, data, (uint32_t)len);
     if (r) {
         m3_FreeEnvironment(env);
-        return JS_ThrowTypeError(ctx, "WebAssembly: %s", r);
+        /* A malformed module is a CompileError, not a TypeError: the spec's
+           `WebAssembly.compile(bad).catch(e => e instanceof WebAssembly.CompileError)`
+           is how a loader tells a bad module from a broken call. */
+        return wasm_throw_error(ctx, "CompileError", "WebAssembly: %s", r);
     }
     m3_FreeModule(mod);
     m3_FreeEnvironment(env);
@@ -1968,23 +2286,13 @@ static JSValue wasm_build_exports(JSContext *ctx, WasmCore *core)
                     WasmMemory *mem = js_mallocz(ctx, sizeof(*mem));
 
                     if (mem && !JS_IsException(obj)) {
-                        JSAtom atom;
-                        JSValue getter;
-
                         mem->jrt = core->jrt;
                         mem->core = wasm_core_ref(core);
                         JS_SetOpaque(obj, mem);
-                        atom = JS_NewAtom(ctx, "buffer");
-                        getter = JS_NewCFunction2(ctx,
-                            (JSCFunction *)js_wasm_memory_buffer_getter,
-                            "get buffer", 0, JS_CFUNC_getter, 0);
-                        JS_DefinePropertyGetSet(ctx, obj, atom, getter,
-                                                JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-                        JS_FreeAtom(ctx, atom);
-                        /* memory.grow: the spec's method, and the one a loader
-                           that sizes its memory tightly needs at startup. */
-                        JS_SetPropertyStr(ctx, obj, "grow",
-                            JS_NewCFunction(ctx, js_wasm_memory_grow, "grow", 1));
+                        /* `buffer` and `grow` come from the class prototype
+                           (see JS_WhaleInstallWasm): defining them per object
+                           here meant a memory the embedder constructed itself
+                           had neither. */
                         JS_SetPropertyStr(ctx, exports, name, obj);
                         have_memory = 1;
                     } else {
@@ -2057,7 +2365,7 @@ static JSValue wasm_instantiate_module(JSContext *ctx, JSValueConst module_obj,
     if (r) {
         JS_FreeValue(ctx, obj);
         wasm_core_unref(core);
-        return JS_ThrowTypeError(ctx, "WebAssembly.instantiate: %s", r);
+        return wasm_throw_error(ctx, "LinkError", "WebAssembly.instantiate: %s", r);
     }
     core->rt = m3_NewRuntime(core->env, 512 * 1024, NULL);
     if (!core->rt) {
@@ -2069,7 +2377,7 @@ static JSValue wasm_instantiate_module(JSContext *ctx, JSValueConst module_obj,
     if (r) {
         JS_FreeValue(ctx, obj);
         wasm_core_unref(core);
-        return JS_ThrowTypeError(ctx, "WebAssembly.instantiate: %s", r);
+        return wasm_throw_error(ctx, "LinkError", "WebAssembly.instantiate: %s", r);
     }
 
     /* The shadow the translated code indexes. Filled after loading, because
@@ -2325,6 +2633,45 @@ static JSValue wasm_then(JSContext *ctx, JSValueConst value, WasmValueFn fn,
     return out;
 }
 
+/* A settled Promise for `v`: fulfilled when `v` is a value, rejected when it is
+   an exception. The work behind the wasm APIs is synchronous (wasm3 parses and
+   loads in one pass), so the promise is already settled when it is handed back -
+   but the *contract* is the spec's, and that is what a loader's `.then` and
+   `.catch` need. `v` is consumed either way. */
+static JSValue wasm_promise_of(JSContext *ctx, JSValue v)
+{
+    JSValue global, ctor, fn, out, args[1];
+    int is_exc = JS_IsException(v);
+
+    if (is_exc) {
+        /* the exception is pending; move it into the rejection */
+        args[0] = JS_GetException(ctx);
+    } else {
+        args[0] = v;
+    }
+    global = JS_GetGlobalObject(ctx);
+    ctor = JS_GetPropertyStr(ctx, global, "Promise");
+    JS_FreeValue(ctx, global);
+    if (!JS_IsFunction(ctx, ctor)) {
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, args[0]);
+        return JS_ThrowInternalError(ctx, "wasm: no Promise");
+    }
+    fn = JS_GetPropertyStr(ctx, ctor, is_exc ? "reject" : "resolve");
+    if (!JS_IsFunction(ctx, fn)) {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, args[0]);
+        return JS_ThrowInternalError(ctx, "wasm: no Promise.resolve/reject");
+    }
+    /* `this` has to be the constructor: Promise.resolve/reject are generic
+       over their receiver and a plain undefined makes them throw. */
+    out = JS_Call(ctx, fn, ctor, 1, args);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, args[0]);
+    return out;
+}
 /* WebAssembly.instantiateStreaming(source, imports) -> Promise<{module, instance}>
  * and compileStreaming(source) -> Promise<Module>.
  *
@@ -2435,9 +2782,7 @@ static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val,
     M3Result r;
 
     (void)this_val; (void)argc;
-    data = JS_GetArrayBuffer(ctx, &len, argv[0]);
-    if (!data)
-        data = JS_GetUint8Array(ctx, &len, argv[0]);
+    data = wasm_bytes_of(ctx, &len, argv[0], 0);
     if (!data)
         return JS_FALSE;
 
@@ -2454,9 +2799,16 @@ static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val,
     return JS_FALSE;
 }
 
-static JSValue js_wasm_compile(JSContext *ctx, JSValueConst this_val,
-                               int argc, JSValueConst *argv);
-
+/* `WebAssembly.instantiate(module|bytes, imports)` -> Promise.
+ *
+ * The spec returns a Promise in both forms: `Promise<Instance>` for a Module and
+ * `Promise<{module, instance}>` for bytes. Vite chains
+ * `WebAssembly.compile(bytes).then(WebAssembly.instantiate)`, which needs the
+ * second half of the chain to be a promise too - a synchronous Instance made
+ * `.then` on the result throw "not a function".
+ *
+ * A link failure rejects the promise instead of throwing, which is the spec's
+ * shape and what `instantiate(...).catch(...)` expects. */
 static JSValue js_wasm_instantiate(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
@@ -2464,7 +2816,6 @@ static JSValue js_wasm_instantiate(JSContext *ctx, JSValueConst this_val,
     WasmClasses *cls = wasm_classes_find(rt);
     JSClassID cid;
     JSValue imports = argc > 1 ? argv[1] : JS_UNDEFINED;
-    JSValue inst;
 
     (void)this_val;
     if (whale_wasm_dbg())
@@ -2473,33 +2824,34 @@ static JSValue js_wasm_instantiate(JSContext *ctx, JSValueConst this_val,
     if (!cls)
         return JS_ThrowInternalError(ctx, "wasm: not installed");
 
-    /* WebAssembly.instantiate(module, imports) -> Instance */
+    /* WebAssembly.instantiate(module, imports) -> Promise<Instance> */
     if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
         JS_GetAnyOpaque(argv[0], &cid);
         if (whale_wasm_dbg())
             fprintf(stderr, "[inst] tag=obj cid=%u want=%u\n", cid, cls->module);
         if (cid == cls->module)
-            return wasm_instantiate_module(ctx, argv[0], imports);
+            return wasm_promise_of(ctx,
+                wasm_instantiate_module(ctx, argv[0], imports));
     } else if (whale_wasm_dbg()) {
         fprintf(stderr, "[inst] arg0 tag=%d\n", JS_VALUE_GET_TAG(argv[0]));
     }
 
-    /* WebAssembly.instantiate(bytes, imports) -> { module, instance } */
+    /* WebAssembly.instantiate(bytes, imports) -> Promise<{ module, instance }> */
     {
         JSValue mod = wasm_module_new(ctx, argv[0]);
-        JSValue ret;
+        JSValue inst, ret;
 
         if (JS_IsException(mod))
-            return mod;
+            return wasm_promise_of(ctx, mod);
         inst = wasm_instantiate_module(ctx, mod, imports);
         if (JS_IsException(inst)) {
             JS_FreeValue(ctx, mod);
-            return inst;
+            return wasm_promise_of(ctx, inst);
         }
         ret = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, ret, "module", mod);
         JS_SetPropertyStr(ctx, ret, "instance", inst);
-        return ret;
+        return wasm_promise_of(ctx, ret);
     }
 }
 
@@ -2525,21 +2877,28 @@ static JSValue js_wasm_module_ctor(JSContext *ctx, JSValueConst new_target,
     return wasm_module_new(ctx, argv[0]);
 }
 
-/* `WebAssembly.compile(bytes)` -> Module.
+/* `WebAssembly.compile(bytes)` -> Promise<Module>.
  *
- * NOTE: the spec returns a Promise here, and real loaders rely on it - vite
- * does `WebAssembly.compile(bytes).then(WebAssembly.instantiate)`. This binding
- * is synchronous, which is what the embedder-facing tests and WhaleNode's
- * integration were written against, so making it async is a contract change
- * rather than a bug fix. It is the one remaining gap for vite-style wasm
- * loading; see the wasm section of doc-internal/architecture.md. */
+ * The spec returns a Promise and every bundler relies on it: vite does
+ * `WebAssembly.compile(bytes).then(WebAssembly.instantiate)`, so a synchronous
+ * Module made that call throw "not a function" at the `.then`. The work is
+ * still synchronous - wasm3 parses in one pass - so the promise is already
+ * settled when it is returned; what changes is the contract, and a settled
+ * promise is what the caller's `.then` needs.
+ *
+ * A rejected compile rejects the promise rather than throwing, which is also
+ * the spec: `WebAssembly.compile(bad).catch(...)` is the documented way to
+ * report a bad module, and throwing synchronously skipped the catch. */
 static JSValue js_wasm_compile(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
+    JSValue mod;
+
     (void)this_val; (void)argc;
     if (whale_wasm_dbg())
         fprintf(stderr, "[compile] enter\n");
-    return wasm_module_new(ctx, argv[0]);
+    mod = wasm_module_new(ctx, argv[0]);
+    return wasm_promise_of(ctx, mod);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2765,6 +3124,243 @@ static JSValue wasm_module_custom_sections(JSContext *ctx, JSValueConst this_val
 }
 
 /* ------------------------------------------------------------------ */
+/* error classes and the Memory / Global constructors                   */
+/* ------------------------------------------------------------------ */
+static JSValue js_wasm_error_ctor(JSContext *ctx, JSValueConst new_target,
+                                  int argc, JSValueConst *argv);
+
+/* Install `WebAssembly.<name>` as a real Error subclass.
+
+   The class id is allocated per context, not per runtime: these are ordinary
+   JS objects with no opaque pointer, so there is nothing to finalise and no
+   reason to share an id with the wasm value classes. The prototype chain is
+   Error.prototype <- WebAssembly.<name>.prototype, which is what makes both
+   `e instanceof WebAssembly.CompileError` and `e instanceof Error` answer true.
+
+   The constructor builds the object itself rather than calling through to
+   Error: a subclass whose [[Construct]] forwards still needs its own prototype
+   on the result, and doing it here keeps the two steps in one place. */
+static void wasm_install_error_class(JSContext *ctx, JSValueConst wasm,
+                                    const char *name)
+{
+    JSValue ctor, proto, err_proto, global;
+
+    global = JS_GetGlobalObject(ctx);
+    err_proto = JS_GetPropertyStr(ctx, global, "Error");
+    JS_FreeValue(ctx, global);
+    if (JS_IsFunction(ctx, err_proto)) {
+        JSValue ep = JS_GetPropertyStr(ctx, err_proto, "prototype");
+
+        JS_FreeValue(ctx, err_proto);
+        err_proto = ep;
+    }
+    if (!JS_IsObject(err_proto)) {
+        JS_FreeValue(ctx, err_proto);
+        err_proto = JS_NULL;
+    }
+    proto = JS_NewObjectProto(ctx, err_proto);
+    JS_FreeValue(ctx, err_proto);
+    if (JS_IsException(proto))
+        return;
+    ctor = JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_error_ctor, name, 1,
+                            JS_CFUNC_constructor_or_func, 0);
+    JS_SetPropertyStr(ctx, proto, "name", JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, proto, "message", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor));
+    JS_SetPropertyStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto));
+    JS_SetPropertyStr(ctx, wasm, name, ctor);
+    JS_FreeValue(ctx, proto);
+}
+
+/* `new WebAssembly.CompileError(msg)` and friends. The prototype is the one
+   wasm_install_error_class put on the constructor, so `instanceof` works; the
+   message is the only property the spec defines. */
+static JSValue js_wasm_error_ctor(JSContext *ctx, JSValueConst new_target,
+                                  int argc, JSValueConst *argv)
+{
+    JSValue obj, proto;
+
+    if (JS_IsUndefined(new_target) || !JS_IsFunction(ctx, new_target))
+        return JS_ThrowTypeError(ctx, "constructor requires 'new'");
+    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    obj = JS_NewObjectProto(ctx, proto);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj))
+        return obj;
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+        JSValue msg = JS_ToString(ctx, argv[0]);
+
+        if (JS_IsException(msg)) {
+            JS_FreeValue(ctx, obj);
+            return msg;
+        }
+        JS_SetPropertyStr(ctx, obj, "message", msg);
+    }
+    return obj;
+}
+
+/* `new WebAssembly.Memory({initial: n, maximum: m})`.
+
+   The object is the same class the exports use, so `instanceof` agrees, but it
+   has no wasm3 module behind it: core->mod is NULL, and every operation that
+   needs one answers "not available" instead of dereferencing it. That is the
+   honest shape for a memory the embedder allocates and passes in as an import -
+   the module that consumes it owns the actual block. */
+static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target,
+                                   int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSValue obj, desc, initial;
+    WasmMemory *mem;
+    int64_t pages = 0;
+
+    (void)new_target;
+    if (!cls)
+        return JS_ThrowInternalError(ctx, "wasm: not installed");
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "Memory: a descriptor object is required");
+    desc = JS_GetPropertyStr(ctx, argv[0], "initial");
+    if (JS_IsUndefined(desc)) {
+        JS_FreeValue(ctx, desc);
+        return JS_ThrowTypeError(ctx, "Memory: 'initial' is required");
+    }
+    initial = desc;
+    if (JS_ToInt64(ctx, &pages, initial)) {
+        JS_FreeValue(ctx, initial);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, initial);
+    if (pages < 0 || pages > 65536)
+        return JS_ThrowRangeError(ctx, "Memory: initial is out of range");
+    obj = JS_NewObjectClass(ctx, cls->memory);
+    if (JS_IsException(obj))
+        return obj;
+    mem = js_mallocz(ctx, sizeof(*mem));
+    if (!mem) {
+        JS_FreeValue(ctx, obj);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    mem->jrt = rt;
+    mem->core = NULL;   /* no module behind it: see the note above */
+    JS_SetOpaque(obj, mem);
+    return obj;
+}
+
+/* `new WebAssembly.Global({value: 'i32', mutable: true}, init)`.
+
+   Like Memory, this is the embedder's own cell - there is no module global to
+   alias, so it carries its own value. The exports path builds the aliasing kind
+   (wasm_global_object), and both are the same class, so `instanceof` agrees. */
+static JSValue js_wasm_global_ctor(JSContext *ctx, JSValueConst new_target,
+                                   int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    WasmClasses *cls = wasm_classes_find(rt);
+    JSValue obj, desc, vtype, mut;
+    WasmGlobalObj *g;
+    int type = 0x7f;
+
+    (void)new_target;
+    if (!cls)
+        return JS_ThrowInternalError(ctx, "wasm: not installed");
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "Global: a descriptor object is required");
+    vtype = JS_GetPropertyStr(ctx, argv[0], "value");
+    if (JS_IsString(vtype)) {
+        const char *s = JS_ToCString(ctx, vtype);
+
+        if (s) {
+            if (!strcmp(s, "i32")) type = 0x7f;
+            else if (!strcmp(s, "i64")) type = 0x7e;
+            else if (!strcmp(s, "f32")) type = 0x7d;
+            else if (!strcmp(s, "f64")) type = 0x7c;
+            else {
+                JS_FreeCString(ctx, s);
+                JS_FreeValue(ctx, vtype);
+                return JS_ThrowTypeError(ctx, "Global: unknown value type");
+            }
+            JS_FreeCString(ctx, s);
+        }
+    }
+    JS_FreeValue(ctx, vtype);
+    mut = JS_GetPropertyStr(ctx, argv[0], "mutable");
+    obj = JS_NewObjectClass(ctx, cls->global);
+    JS_FreeValue(ctx, mut);
+    if (JS_IsException(obj))
+        return obj;
+    g = js_mallocz(ctx, sizeof(*g));
+    if (!g) {
+        JS_FreeValue(ctx, obj);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    g->jrt = rt;
+    g->core = NULL;   /* the embedder's own cell, not a module global */
+    g->index = -1;
+    g->type = type;
+    g->mutable_ = 1;
+    g->own = 1;
+    if (argc > 1) {
+        /* The initial value goes through the same conversion the setter uses,
+           because the cell holds the wasm type's raw bits - an i32 42 is 42,
+           not the double 42.0. Writing the double bits made `.value` answer 0. */
+        unsigned long long raw = 0;
+        double d = 0;
+        int64_t i64 = 0;
+
+        switch (type) {
+        case 0x7f: {
+            int32_t i32 = 0;
+
+            if (JS_ToInt32(ctx, &i32, argv[1])) {
+                js_free(ctx, g);
+                JS_FreeValue(ctx, obj);
+                return JS_EXCEPTION;
+            }
+            raw = (uint32_t)i32;
+            break;
+        }
+        case 0x7e:
+            if (JS_ToInt64(ctx, &i64, argv[1])) {
+                js_free(ctx, g);
+                JS_FreeValue(ctx, obj);
+                return JS_EXCEPTION;
+            }
+            raw = (unsigned long long)i64;
+            break;
+        case 0x7d: {
+            float f;
+            uint32_t bits;
+
+            if (JS_ToFloat64(ctx, &d, argv[1])) {
+                js_free(ctx, g);
+                JS_FreeValue(ctx, obj);
+                return JS_EXCEPTION;
+            }
+            f = (float)d;
+            memcpy(&bits, &f, sizeof(bits));
+            raw = bits;
+            break;
+        }
+        default:
+            if (JS_ToFloat64(ctx, &d, argv[1])) {
+                js_free(ctx, g);
+                JS_FreeValue(ctx, obj);
+                return JS_EXCEPTION;
+            }
+            memcpy(&raw, &d, sizeof(d));
+            break;
+        }
+        g->own_value = raw;
+    }
+    JS_SetOpaque(obj, g);
+    return obj;
+}
+
+/* ------------------------------------------------------------------ */
+/* install                                                             */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
 /* install                                                             */
 /* ------------------------------------------------------------------ */
 int JS_WhaleInstallWasmRuntime(JSRuntime *rt)
@@ -2782,6 +3378,9 @@ int JS_WhaleInstallWasmRuntime(JSRuntime *rt)
     static const JSClassDef global_def = {
         "WebAssembly.Global", .finalizer = js_wasm_global_finalizer,
     };
+    static const JSClassDef table_def = {
+        "WebAssembly.Table", .finalizer = js_wasm_table_finalizer,
+    };
 
     if (!rt)
         return -1;
@@ -2798,6 +3397,8 @@ int JS_WhaleInstallWasmRuntime(JSRuntime *rt)
         JS_NewClass(rt, cls->memory, &memory_def);
     if (!JS_IsRegisteredClass(rt, cls->global))
         JS_NewClass(rt, cls->global, &global_def);
+    if (!JS_IsRegisteredClass(rt, cls->table))
+        JS_NewClass(rt, cls->table, &table_def);
     return 0;
 }
 
@@ -2858,9 +3459,109 @@ int JS_WhaleInstallWasm(JSContext *ctx)
                       JS_DupValue(ctx, proto));
     JS_FreeValue(ctx, proto);
 
+    /* The three error classes.
+
+       `catch (e) { if (e instanceof WebAssembly.CompileError) ... }` is the
+       documented way to tell a bad module from a link failure from a trap, and
+       with the names undefined that test threw TypeError instead of answering -
+       so the error handling itself became the error. Each is a real subclass of
+       Error: prototype chain Error.prototype <- WebAssembly.XError.prototype,
+       which is what makes both `instanceof WebAssembly.CompileError` and
+       `instanceof Error` true, as the spec requires. */
+    wasm_install_error_class(ctx, wasm, "CompileError");
+    wasm_install_error_class(ctx, wasm, "LinkError");
+    wasm_install_error_class(ctx, wasm, "RuntimeError");
+
+    /* Memory / Table / Global constructors.
+
+       `new WebAssembly.Memory({initial: 1})` is how an embedder allocates the
+       linear memory it then hands to a module through imports, and feature
+       detection does `typeof WebAssembly.Memory === 'function'` before trying.
+       With the names undefined that test said "not supported" for something the
+       binding does support. The constructors build an object of the class the
+       exports already use, so `instanceof WebAssembly.Memory` agrees for both
+       the imported and the exported one. */
+    ctor = JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_memory_ctor,
+                            "Memory", 1, JS_CFUNC_constructor_or_func, 0);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor));
+    JS_SetPropertyStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto));
+    JS_SetPropertyStr(ctx, wasm, "Memory", ctor);
+    /* `buffer` and `grow` live on the prototype, not on each object: that is
+       where the spec puts them, and it is what makes them work for a memory the
+       embedder constructed as well as one an Instance exported. The exports
+       path used to define them per object, which left `new
+       WebAssembly.Memory(...).buffer` undefined. */
+    {
+        JSAtom atom = JS_NewAtom(ctx, "buffer");
+        JSValue getter = JS_NewCFunction2(ctx,
+            (JSCFunction *)js_wasm_memory_buffer_getter, "get buffer", 0,
+            JS_CFUNC_getter, 0);
+
+        JS_DefinePropertyGetSet(ctx, proto, atom, getter, JS_UNDEFINED,
+                                JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_SetPropertyStr(ctx, proto, "grow",
+        JS_NewCFunction(ctx, js_wasm_memory_grow, "grow", 1));
+    JS_SetClassProto(ctx, wasm_classes_get(JS_GetRuntime(ctx))->memory,
+                      JS_DupValue(ctx, proto));
+    JS_FreeValue(ctx, proto);
+
+    ctor = JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_global_ctor,
+                            "Global", 1, JS_CFUNC_constructor_or_func, 0);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor));
+    JS_SetPropertyStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto));
+    JS_SetPropertyStr(ctx, wasm, "Global", ctor);
+    /* `.value` on the prototype for the same reason: one accessor serves every
+       global, whether it aliases a module slot or holds the embedder's own. */
+    {
+        JSAtom atom = JS_NewAtom(ctx, "value");
+        JSValue getter = JS_NewCFunction2(ctx,
+            (JSCFunction *)js_wasm_global_value_getter, "get value", 0,
+            JS_CFUNC_getter, 0);
+        JSValue setter = JS_NewCFunction2(ctx,
+            (JSCFunction *)js_wasm_global_value_setter, "set value", 1,
+            JS_CFUNC_setter, 0);
+
+        JS_DefinePropertyGetSet(ctx, proto, atom, getter, setter,
+                                JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_SetClassProto(ctx, wasm_classes_get(JS_GetRuntime(ctx))->global,
+                      JS_DupValue(ctx, proto));
+    JS_FreeValue(ctx, proto);
+
+    /* `WebAssembly.Table` - the embedder's own function table, with the four
+       members the spec defines: get, set, length and grow. */
+    ctor = JS_NewCFunction2(ctx, (JSCFunction *)js_wasm_table_ctor,
+                            "Table", 1, JS_CFUNC_constructor_or_func, 0);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "constructor", JS_DupValue(ctx, ctor));
+    JS_SetPropertyStr(ctx, ctor, "prototype", JS_DupValue(ctx, proto));
+    JS_SetPropertyStr(ctx, wasm, "Table", ctor);
+    JS_SetPropertyStr(ctx, proto, "get",
+        JS_NewCFunction(ctx, js_wasm_table_get, "get", 1));
+    JS_SetPropertyStr(ctx, proto, "set",
+        JS_NewCFunction(ctx, js_wasm_table_set, "set", 2));
+    JS_SetPropertyStr(ctx, proto, "grow",
+        JS_NewCFunction(ctx, js_wasm_table_grow, "grow", 1));
+    {
+        JSAtom atom = JS_NewAtom(ctx, "length");
+        JSValue getter = JS_NewCFunction2(ctx,
+            (JSCFunction *)js_wasm_table_length_getter, "get length", 0,
+            JS_CFUNC_getter, 0);
+
+        JS_DefinePropertyGetSet(ctx, proto, atom, getter, JS_UNDEFINED,
+                                JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_SetClassProto(ctx, wasm_classes_get(JS_GetRuntime(ctx))->table,
+                      JS_DupValue(ctx, proto));
+    JS_FreeValue(ctx, proto);
+
     JS_SetPropertyStr(ctx, global, "WebAssembly", wasm);
     JS_FreeValue(ctx, global);
     return 0;
 }
-
-

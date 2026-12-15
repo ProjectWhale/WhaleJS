@@ -4010,6 +4010,18 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
                           JSVarRef **cur_var_refs, JSStackFrame *sf);
 static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
                                JSAtom name, int flags);
+/* Class-definition opcodes: defined near the interpreter arms much later, used
+   by the JIT helpers above. */
+static int js_op_define_class(JSContext *ctx, JSValue *sp,
+                              JSAtom class_name, int class_flags,
+                              JSVarRef **cur_var_refs,
+                              JSStackFrame *sf, bool is_computed_name);
+static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
+                              JSStackFrame *sf, int var_idx);
+static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
+                                      JSValue home_obj);
+static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
+                                    JSAtom name, int flags, JSValue home_obj);
 
 /* Park a callable taken from the constant pool in slot k.
 
@@ -4104,6 +4116,129 @@ int JS_WhaleObjSetName(JSContext *ctx, int slot, int atom)
     return JS_DefineObjectName(ctx, slots[slot], atom, JS_PROP_CONFIGURABLE) >= 0;
 }
 
+/* Park any constant-pool entry in slot k, whatever its tag.
+
+   push_const8 with a function bytecode entry is how a class definition starts:
+   `undefined; push_const8 ctor; define_class`. The entry is a
+   JS_TAG_FUNCTION_BYTECODE pointer, not a callable JS object, so
+   JS_WhaleCpoolSlot (which insists on JS_IsFunction) refuses it. */
+int JS_WhaleCpoolValue(JSContext *ctx, int idx, int slot)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSFunctionBytecode *b;
+    JSValue f;
+
+    if (!sf || idx < 0 || slot < 0 || slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    f = sf->cur_func;
+    if (JS_VALUE_GET_TAG(f) != JS_TAG_OBJECT)
+        return 0;
+    b = JS_VALUE_GET_OBJ(f)->u.func.function_bytecode;
+    if (!b || idx >= b->cpool_count)
+        return 0;
+    JS_WhaleObjSlot(ctx, slot, js_dup(b->cpool[idx]));
+    return 1;
+}
+
+/* OP_define_class: [parent, ctor_bfunc] -> [ctor, proto].
+
+   js_op_define_class addresses its operands as sp[-2]/sp[-1] and writes the two
+   results back there, so the staged array is passed as sp + 2. It takes over
+   ownership of both operands: on failure it has already freed them and stored
+   JS_UNDEFINED, so nothing here may free them again. */
+int JS_WhaleDefineClass(JSContext *ctx, int parent_slot, int bfunc_slot,
+                        int atom, int class_flags, int ctor_slot, int proto_slot)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue *slots;
+    JSValue sp[2];
+
+    if (!sf || parent_slot < 0 || parent_slot >= WHALE_OBJ_SLOTS ||
+        bfunc_slot < 0 || bfunc_slot >= WHALE_OBJ_SLOTS ||
+        ctor_slot < 0 || ctor_slot >= WHALE_OBJ_SLOTS ||
+        proto_slot < 0 || proto_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    slots = whale_frame_obj_slots(ctx);
+    sp[0] = js_dup(slots[parent_slot]);
+    sp[1] = js_dup(slots[bfunc_slot]);
+    if (js_op_define_class(ctx, sp + 2, atom, class_flags, sf->var_refs, sf,
+                           false) < 0)
+        return 0;
+    JS_WhaleObjSlot(ctx, ctor_slot, sp[0]);
+    JS_WhaleObjSlot(ctx, proto_slot, sp[1]);
+    return 1;
+}
+
+/* OP_define_method: [obj, value] -> [obj].
+
+   The interpreter arm's work: name the function and set its home object, then
+   define the property with the flags the opcode carries. */
+int JS_WhaleDefineMethod(JSContext *ctx, int obj_slot, int val_slot,
+                         int atom, int op_flags)
+{
+    JSValue *slots;
+    JSValue obj, value, getter = JS_UNDEFINED, setter = JS_UNDEFINED;
+    int flags, kind, ret;
+
+    if (obj_slot < 0 || obj_slot >= WHALE_OBJ_SLOTS ||
+        val_slot < 0 || val_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    slots = whale_frame_obj_slots(ctx);
+    obj = slots[obj_slot];
+    value = slots[val_slot];
+    flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE |
+            JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
+    if (op_flags & 4)   /* OP_DEFINE_METHOD_ENUMERABLE */
+        flags |= JS_PROP_ENUMERABLE;
+    kind = op_flags & 3;
+    if (kind == 0) {
+        flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
+    } else if (kind == 1) {
+        getter = value;
+        flags |= JS_PROP_HAS_GET;
+    } else {
+        setter = value;
+        flags |= JS_PROP_HAS_SET;
+    }
+    ret = js_method_set_properties(ctx, value, atom, flags, obj);
+    if (ret >= 0)
+        ret = JS_DefineProperty(ctx, obj, atom,
+                                kind == 0 ? value : JS_UNDEFINED,
+                                getter, setter, flags);
+    return ret >= 0;
+}
+
+/* OP_set_home_object: js_method_set_home_object(sp[-1], sp[-2]) - the method is
+   sp[-1], the object it becomes a method of is sp[-2]. */
+int JS_WhaleSetHomeObject(JSContext *ctx, int home_slot, int func_slot)
+{
+    JSValue *slots;
+
+    if (home_slot < 0 || home_slot >= WHALE_OBJ_SLOTS ||
+        func_slot < 0 || func_slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    slots = whale_frame_obj_slots(ctx);
+    js_method_set_home_object(ctx, slots[func_slot], slots[home_slot]);
+    return 1;
+}
+
+/* OP_close_loc: close_lexical_var(ctx, b, sf, idx). */
+void JS_WhaleCloseLoc(JSContext *ctx, int idx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSFunctionBytecode *b;
+    JSValue f;
+
+    if (!sf || idx < 0)
+        return;
+    f = sf->cur_func;
+    if (JS_VALUE_GET_TAG(f) != JS_TAG_OBJECT)
+        return;
+    b = JS_VALUE_GET_OBJ(f)->u.func.function_bytecode;
+    if (!b || idx >= b->var_count)
+        return;
+    close_lexical_var(ctx, b, sf, idx);
+}
 /* Park a number in slot k. Generated code needs this for a call argument: the
    argument has to be a JSValue in a slot (not a C double) because JS_Call reads
    JSValues and because the collector has to see it while the callee runs.
@@ -5741,6 +5876,12 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
     info.generic = 0;
     if (!JS_WhaleJitCompileFunction(ctx, &info, &entry, &handle))
         return;
+    /* A specialised version can need object slots where the first compile did
+       not. Frames for later calls are sized from whale_needs_obj, so set it
+       before the entry can ever be picked (this call's frame was sized before
+       the compile and the caller guards on whale_obj_n). */
+    if (whale_gen_objs > 0)
+        b->whale_needs_obj = 1;
     /* Key the new version on the miss key recorded at pick time (the exact
        arg-shape combination that fell through to generic). Zero means no
        keyed miss on record - nothing to specialise for; drop the build
@@ -6005,7 +6146,11 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                 return 0;   /* neither reading compiled: stay interpreted */
             }
             b->whale_tier = 1;   /* tier-2 counting starts from here */
-            b->whale_needs_obj = objs1 > 0;
+            /* Sticky: once any version of this function needs object slots,
+               every later frame must reserve them (var_refs placement depends
+               on it). */
+            if (objs1 > 0)
+                b->whale_needs_obj = 1;
             /* Register the main entry as version-table slot 0 (notes <112>):
                later shapes consult the table first, and a descendant of the
                first-compile shape hits this slot by prefix-compatibility
@@ -23152,6 +23297,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        compile. */
     whale_eager_here = (!b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
+    /* Every compiled entry of this function may park objects in frame slots.
+       whale_needs_obj is sticky (set by any compile, never cleared) and a frame
+       that did not reserve them must not run compiled code: object slots sit
+       right before var_refs, so a frame sized without them would have the JIT
+       overwrite var_refs with JSValues (WhaleNode's SIGSEGV). */
     if (whale_eager_here || b->whale_needs_obj)
         whale_obj_n = WHALE_OBJ_SLOTS;
     else
@@ -23252,13 +23402,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     ctx = b->realm; /* set the current realm */
 
     whale_jit_ready = !whale_on_call(ctx, b, arg_buf, whale_argc);
+    /* A compile (or version re-JIT) on this very call can turn whale_needs_obj
+       on after the frame was sized. The frame above has no object slots then,
+       so this call has to interpret. */
+    if (b->whale_needs_obj && whale_obj_n == 0)
+        whale_jit_ready = 0;
     /* The eager reservation above sized this frame for the code the compile is
        about to produce, so unlike the ordinary first-compile case this call can
        run the native entry. That is the entire point: a module body gets one
        call. */
     if (whale_eager_here && b->whale_jit_entry && !b->whale_needs_obj)
         whale_jit_ready = 1;
-
 
     /* WhaleJS: native entry ready -> run it. The frame stays current while
        the JIT code runs (it may re-enter the engine for self-recursion). On

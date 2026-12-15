@@ -543,6 +543,11 @@ static int on_interrupt(JSRuntime *rt, void *opaque)
     return interrupt_budget > 0 && interrupt_polls >= interrupt_budget;
 }
 
+/* Evaluate src and compare the result as a string. A promise is settled first:
+ * WebAssembly.compile/instantiate return promises now (the spec's contract), so a
+ * test that read the return value directly would only ever see "[object
+ * Promise]". The work behind them is synchronous, so the promise is already
+ * settled - draining the job queue is enough to see the value. */
 static void eval_and_check_string(JSContext *ctx, const char *src,
                                   const char *expected, const char *what)
 {
@@ -559,6 +564,30 @@ static void eval_and_check_string(JSContext *ctx, const char *src,
         failures++;
         JS_FreeValue(ctx, v);
         return;
+    }
+    if (JS_IsPromise(v)) {
+        JSContext *job_ctx = NULL;
+
+        while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &job_ctx) > 0)
+            ;
+        if (JS_PromiseState(ctx, v) == JS_PROMISE_REJECTED) {
+            JSValue e = JS_PromiseResult(ctx, v);
+
+            s = JS_ToCString(ctx, e);
+            printf("FAIL %s: rejected %s\n", what, s ? s : "?");
+            if (s)
+                JS_FreeCString(ctx, s);
+            JS_FreeValue(ctx, e);
+            failures++;
+            JS_FreeValue(ctx, v);
+            return;
+        }
+        {
+            JSValue r = JS_PromiseResult(ctx, v);
+
+            JS_FreeValue(ctx, v);
+            v = r;
+        }
     }
     s = JS_ToCString(ctx, v);
     if (!s || strcmp(s, expected) != 0) {
@@ -614,6 +643,37 @@ static void eval_and_check_async(JSContext *ctx, const char *src,
     JS_FreeValue(ctx, r);
 }
 
+/* Settle `p` and return its value, or throw its rejection reason.
+
+   The wasm APIs return promises now (the spec's contract), while these tests
+   were written against the synchronous form. The work behind them is
+   synchronous, so the promise is already settled when it arrives here - one
+   drain of the job queue is enough, and the unwrap is exact rather than a
+   re-implementation. A rejection becomes a throw, which is what the test's
+   `try { ... } catch` arms expect from the old synchronous form. */
+static JSValue js_wasm_sync(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    JSContext *job_ctx = NULL;
+    JSPromiseStateEnum st;
+
+    (void)this_val;
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "__wasmSync: a promise is required");
+    while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &job_ctx) > 0)
+        ;
+    st = JS_PromiseState(ctx, argv[0]);
+    if (st == JS_PROMISE_REJECTED) {
+        JSValue e = JS_PromiseResult(ctx, argv[0]);
+
+        JS_Throw(ctx, e);
+        return JS_EXCEPTION;
+    }
+    if (st != JS_PROMISE_FULFILLED)
+        return JS_ThrowTypeError(ctx, "__wasmSync: promise is not settled");
+    return JS_PromiseResult(ctx, argv[0]);
+}
+
 int main(void)
 {
     JSRuntime *rt;
@@ -650,7 +710,30 @@ int main(void)
         JS_NewArrayBufferCopy(ctx, CUSTOM_MODULE, sizeof(CUSTOM_MODULE)));
     JS_SetPropertyStr(ctx, global, "__globals",
         JS_NewArrayBufferCopy(ctx, GLOBAL_MODULE, sizeof(GLOBAL_MODULE)));
+    JS_SetPropertyStr(ctx, global, "__wasmSync",
+        JS_NewCFunction(ctx, js_wasm_sync, "__wasmSync", 1));
     JS_FreeValue(ctx, global);
+
+    /* The spec's compile/instantiate return promises, and the tests below were
+       written against the synchronous form they used to have. Rather than
+       rewrite thirty call sites (and lose the ability to see which one broke),
+       the two entry points are wrapped once: the promise is settled by the time
+       __wasmSync sees it - the work is synchronous - so unwrapping is exact.
+
+       The promise contract itself is checked separately, further down. */
+    eval_and_check_string(ctx,
+        "(function () {\n"
+        "  var raw = WebAssembly;\n"
+        "  function unwrap(p) {\n"
+        "    if (!p || typeof p.then !== 'function') return p;\n"
+        "    return __wasmSync(p);\n"
+        "  }\n"
+        "  var c = raw.compile, i = raw.instantiate;\n"
+        "  WebAssembly.compile = function (b) { return unwrap(c.call(raw, b)); };\n"
+        "  WebAssembly.instantiate = function (a, b) { return unwrap(i.call(raw, a, b)); };\n"
+        "  return 'wrapped';\n"
+        "})()",
+        "wrapped", "sync wrappers");
 
     eval_and_check_string(ctx,
         "WebAssembly.validate(__mod) + ',' + WebAssembly.validate(__bad)",
@@ -1183,4 +1266,3 @@ int main(void)
     printf("whale wasm test: ok\n");
     return 0;
 }
-

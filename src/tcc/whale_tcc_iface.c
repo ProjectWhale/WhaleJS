@@ -419,6 +419,23 @@ void JS_WhaleTokSink(int *tok, double *num, int cap)
     whale_ws_overflowed = 0;
 }
 
+/* Drop the generator workspace. A JIT compile installs one and leaves it in
+   place (it is reused for the next JIT compile), but any OTHER consumer of
+   JS_WhaleTokPush - the wasm translator calls JS_WhaleCompileExtern - would
+   then append its tokens into the generator's buffer and leave the parser
+   stream empty. That is the P0 WhaleNode reported: after any JIT compile, a
+   wasm translate produced no tokens and whale_next_token() read whale_tok_num
+   out of range. A unit always starts without a workspace installed. */
+void JS_WhaleTokSinkEnd(void)
+{
+    whale_ws_tok = NULL;
+    whale_ws_num = NULL;
+    whale_ws_cap = 0;
+    whale_ws_len = 0;
+    whale_ws_grow = NULL;
+    whale_ws_overflowed = 0;
+}
+
 /* The generator installs the callback that grows its workspace. */
 void JS_WhaleTokSinkSetGrow(int (*grow)(int need))
 {
@@ -912,6 +929,9 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
        longjmp'ed out of here could have left it on, and preprocess_start() would
        then consume our (empty) token stream */
     whale_tok_active = 0;
+    /* No generator workspace: a unit that is not the JIT generator must push
+       into the parser's own buffer (see JS_WhaleTokSinkEnd). */
+    JS_WhaleTokSinkEnd();
 
     /* Snapshot the macro stack before setjmp: the error path below unwinds with
        it, and it must never still hold a previous unit's value. */
