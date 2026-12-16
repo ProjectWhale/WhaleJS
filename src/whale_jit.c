@@ -9096,10 +9096,24 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             if (pool > WHALE_ATOM_MAX * 2)
                 pool = WHALE_ATOM_MAX * 2;
             whale_col_declared = pool;
+            /* Zeroed only when this function can actually name a column. Both
+               sites that build a layout (the main-loop literal arm and the
+               inlined-factory arm) write `sp[k] = 0` and `C<k> = 0` before
+               anything reads them, so these stores were redundant - and they are
+               not free: TinyCC emits one store per statement and a recursive
+               function pays them on every call. Measured on fib(26)x20 (8M
+               calls, no field site anywhere): the declarations cost nothing,
+               the 33 `= 0` stores cost 165ms -> 113ms. The names stay declared
+               because whale_inline_body can still claim a range for a factory it
+               inlines into a caller that has no layout of its own. */
             for (i = 0; i < WHALE_ATOM_MAX * 2; i++) {
                 whale_str_L[i] = i;
                 if (i < pool) {
-                    wk(JS_WK_DOUBLE); wt_col(i); wt('='); wt_int(0); wt(';');
+                    wk(JS_WK_DOUBLE); wt_col(i);
+                    if (need_cols) {
+                        wt('='); wt_int(0);
+                    }
+                    wt(';');
                 }
             }
         }
