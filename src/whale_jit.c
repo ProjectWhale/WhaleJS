@@ -3194,7 +3194,7 @@ static int whale_out_line;
     do {                                                                   \
         if (whale_step_emit(op, pos, &sp, cur, var_count, stack_size))      \
             goto whale_next_op;                                             \
-        if (whale_dbg_env("WHALE_JIT_DUMP"))                                \
+        if (whale_fail_env("WHALE_JIT_DUMP"))                               \
             fprintf(stderr, "[bail-step] pos=%d op=%d (%s) sp=%d objs=%d line=%d\n", \
                     pos, op, whale_op_name(op), sp, whale_objs, __LINE__);     \
         whale_out_line = __LINE__;                                          \
