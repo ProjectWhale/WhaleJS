@@ -4595,10 +4595,19 @@ static double (*wwx64_entries[WWX64_MAX_ENTRIES])(void *, JSValue *, double *,
 double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
                         int *deopt, JSValue *ret_obj, void *var_refs)
 {
+    static int trace = -1;
     double (*fn)(void *, JSValue *, double *, int *, JSValue *, void *)
         = wwx64_entries[id & (WWX64_MAX_ENTRIES - 1)];
 
-    if (wwx64_dbg_env("WHALE_WWX64_TRACE"))
+    /* Probed once, not per call. This is the dispatcher every compiled core
+       goes through, so it is on the hottest path the emitter has; the CRT's
+       getenv walks the whole environment block on every lookup, and a call
+       that should be a few nanoseconds measured 2.4us with the probe inline.
+       Measured: a 200k-iteration call loop in a top-level script 512ms against
+       29ms with the emitter off - the entire gap was this one getenv. */
+    if (trace < 0)
+        trace = wwx64_dbg_env("WHALE_WWX64_TRACE");
+    if (trace)
         fprintf(stderr, "[wwx64-call] id=%d -> %p (table %p)\n",
                 id, (void *)fn, (void *)wwx64_entries);
     return fn(ctx, args, An, deopt, ret_obj, var_refs);
