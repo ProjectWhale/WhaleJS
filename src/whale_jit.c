@@ -9436,9 +9436,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             pos += sz;
             continue;
         }
+        /* Whether the state in cur[] at this point came from dead code. A
+           target that is already seen has a live snapshot from the edge that
+           jumped here; merging the dead path's state into it invents a
+           conflict out of an edge that can never execute. Measured: the catch
+           handler of `try { ... } catch (e) { ... }` is reached by the throw
+           edge with the exception in a VAL slot, while the linear scan walks
+           in after the try's `return` with a NUM left on the stack. The merge
+           turned the exception slot into UNKNOWN and the handler's put_loc0
+           then refused the whole function. */
+        int dead_edge = unreachable;
         if (targets[pos])
             unreachable = 0;
-
         /* A basic-block boundary: the value of every deferred local has to be in
            its variable again, because the code that reaches this point may not
            be the code that set the pending expression. A join also ends the
@@ -9465,7 +9474,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
         cur[state_len - 1] = (uint8_t)sp;
         if (targets[pos]) {
-            if (seen[pos]) {
+            if (seen[pos] && !dead_edge) {
                 size_t base = (size_t)pos * state_len;
                 int snap_sp = snap[base + state_len - 1];
                 int live = var_count + ((snap_sp < sp) ? snap_sp : sp);
@@ -9574,7 +9583,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 if (differ)
                     { whale_out_line = __LINE__; goto out; }
-            } else {
+            } else if (!seen[pos]) {
                 seen[pos] = 1;
                 memcpy(snap + (size_t)pos * state_len, cur, state_len);
             }
@@ -13599,31 +13608,67 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         /* writing an enclosing closure's variable */
         case OP_put_var_ref0: case OP_put_var_ref1: case OP_put_var_ref2: case OP_put_var_ref3:
         case OP_put_var_ref:
+        case OP_put_var_ref_check:
             {
-                int idx = (op == OP_put_var_ref) ? (int)whale_get_u16(pc + pos + 1)
-                                                 : op - OP_put_var_ref0;
+                int idx = (op == OP_put_var_ref || op == OP_put_var_ref_check)
+                              ? (int)whale_get_u16(pc + pos + 1)
+                              : op - OP_put_var_ref0;
+                int is_check = (op == OP_put_var_ref_check);
+                int tv = cur[var_count + sp - 1];
                 int fm;
 
                 if (idx < 0 || idx >= WHALE_VR_MAX)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
-                if (!whale_type_is_num(cur[var_count + sp - 1]))
+                if (!whale_type_is_num(tv) && !WHALE_IS_SLOT(tv))
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 whale_gen_pure = 0;   /* writes captured state */
-                /* Through the storage cell: the old value is known to be a
-                   number (anything else deopted on the read that produced it,
-                   and the initial undefined deopts the first write too), so
-                   overwriting it needs no JS_FreeValue. One tag-checked
-                   store, no helper call. */
+                /* OP_put_var_ref_check is the same store with a TDZ test in
+                   front: the interpreter throws ReferenceError when the cell
+                   still holds the uninitialised marker. It is the form a
+                   module-level `let` compiles to - `t += i` at top level is a
+                   captured binding - so with no arm here every top-level
+                   script bailed on this one opcode (28 of the 28 remaining
+                   bails in the census). The test goes through the same helper
+                   the checked read uses; deopt = 2 hands the pending exception
+                   back without re-running the frame. */
                 fm = fold_mark();
-                wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
-                wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(8);
-                wt_op(JS_OP_AND); wt_slot("_p", idx);
-                wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0); wt(')'); wt('{');
-                wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
-                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
-                wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT);
-                wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
-                wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');                fold_commit(fm);
+                if (is_check) {
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefCheck");
+                    wt('('); wt_id("ctx"); wt(','); wt_id("var_refs"); wt(',');
+                    wt_int(idx); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(2); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                    fm = fold_mark();
+                }
+                if (whale_type_is_num(tv)) {
+                    /* Through the storage cell: the old value is known to be a
+                       number (anything else deopted on the read that produced
+                       it, and the initial undefined deopts the first write
+                       too), so overwriting it needs no JS_FreeValue. One
+                       tag-checked store, no helper call. */
+                    wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(8);
+                    wt_op(JS_OP_AND); wt_slot("_p", idx);
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT);
+                    wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
+                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                } else {
+                    /* A parked value: the cell takes a JSValue and the read
+                       path tag-checks it, so a boxed number stored this way
+                       still reads back as one. `t += h(20)` is this shape -
+                       the call's result is parked, the add goes through the
+                       value path and the sum is a VAL, not a double. */
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleVarRefSetVal");
+                    wt('('); wt_id("ctx"); wt(','); wt_id("var_refs"); wt(',');
+                    wt_int(idx); wt(','); wt_int(WHALE_SLOT(tv)); wt(')'); wt(')'); wt('{');
+                    wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                }
+                fold_commit(fm);
                 sp--;
             }
             break;
