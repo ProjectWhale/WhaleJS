@@ -9354,3 +9354,89 @@ t3 = if (i & 1) acc = v; else acc = acc  → wwx64 答 7，正确
 ## 教训
 
 **豁免段是技术债的利息。** `KNOWN WWX64 DEFECT` 让 `wrong=0` 变成一句半真话——套件绿了，但绿的理由是"这个不算"。修掉之后第一件事就是把豁免删掉，让回归重新有牙齿。
+
+# <264> 三处性能：getenv 热路径、store 的冗余搬移、int 累加器
+
+用户的问题：「差距怎么扩大到这个地步了？是性能抖动还是为了正确性引入的回归？」以及
+「bitops 正确解法是生成 int 的 C 代码，而不是在编译器里提升」。
+
+## 1. `whale_wwx64_call` 每次调用都 getenv（`fc590c3`）
+
+`whale_wwx64_call()` 是每个机器码 core 的入口，而它用 `wwx64_dbg_env("WHALE_WWX64_TRACE")`
+探测调试开关——每次调用都 `getenv`。Windows CRT 的 getenv 线性扫整个环境块，实测
+**2.4µs/次**。
+
+顶层脚本的 `for (i) s = add(s, 1)`：512ms，关掉 wwx64 是 29ms。整个差距就是这一个探测。
+改成首次使用时缓存，和 `JS_WhaleDeoptNote` 里的 deopt 计数器一样。
+
+这是"差距怎么扩大"的一部分答案：**不是回归，是一个一直被 perftest 掩盖的热路径开销**——
+perftest 的驱动写在顶层，而顶层变量是闭包单元，每次读写都走 helper，正好把这个探测放大。
+
+## 2. store 的操作数是另一个局部时，先搬再算（`a7f9411`）
+
+`em_store_rhs` 只有 base case（链底就是被存的局部，`x = x + y`）。其他形状——
+`a = b + 1`、`t = a + b`，`perftest/locals.js` 全是这种——先把右边算进一个临时寄存器，
+再搬回目标。每次 store 多一条寄存器间搬移，且中间没有别的东西。
+
+两处改动：左操作数是另一个已在寄存器里的局部时，先搬进目标再原地算；右操作数是已在
+寄存器里的局部时，直接用那个寄存器而不是走 `em_dbl`（它会分配临时再搬）。
+
+第二处必须拒绝"右操作数的寄存器就是目标"：`y = x - y` 会把 x 搬到 y 上，然后拿新的 y
+减自己。**实测这条漏了会算错**——`perftest/cases/mixed.js` 给出 node=NaN / whalejs=5。
+
+locals 78 → 50ms（node 26）。
+
+## 3. int 累加器拿到 C `int`（`126b5ec`）
+
+用户点明方向："js to c 的时候就已经应该是 int 了，像 for 循环的中间变量这种，很容易做
+类型检测"。对——TCC 路径本来就有 int mirror（`I<d>`），只是 `acc` 从来不合格：它由
+`set_loc` 写（在黑名单上），且其中一次 store 由 `-` 产生（不是 int 生产者）。
+
+结果：`double L0`，每个位运算的每个操作数一次 `cvttsd2si` + INT64_MIN canary 检查，
+每个结果一次 `cvtsi2sd`。bitops 130 → **71ms**（node 15）。
+
+分析现在接受的形状，以及每一条需要的证明：
+
+- `whale_int_consumer_at` 走右操作数自己的子表达式，不再只看一个 opcode。
+  `acc | (v >> 1)` 是 `get_loc acc; get_loc v; push_1; sar; or`。
+- `whale_int_selfassign_at`：`v = v - X` 是 int-clean，因为值从没离开这个局部。
+- 三道额外证明，每道都有一个"没有它就答错"的复现用例：
+  - store 必须是 `v = v ± X` 的尾巴；
+  - 循环入口前最后一次写 v 必须是 int32 字面量；
+  - 本轮内 v 的上一次写必须是 `x & M` / `x % M`（M ≤ 2^30），右操作数范围 < 2^20。
+  实测：`var acc = 0.5; acc = acc + (i & 1)` 答 100000（应 100000.5）；
+  `var acc = 2147483000; acc = acc + 1` 回绕；`acc = acc + x`（x 是 double）被当成 int。
+- emitter 的 `set_loc` 加了 mirror 臂：store 用 `(int)` 包表达式，后续读取用 `I<idx>`。
+  缺它生成的 C 是语法碎片，TCC 报 `invalid operands for binary operation`。
+
+## 没做的
+
+- **wwx64 不吃这个 mirror**：它把累加器留在 xmm，bitops 在那条路径仍是 123ms。
+  试过让 wwx64 拒绝位运算回落 TCC：整函数拒绝会让 arith/fib/locals/minmax/mixed
+  一起回退（fib 34→96、mixed 124→174），因为它们的字节码里也有位运算。
+  只拒绝"位运算结果进 set_loc"也没成——`minmax`/`mixed` 被误伤（它们没有位运算），
+  根因是 `set_loc` 处 `w->stk` 取到的节点不是 add 的结果（`nd=0, op=WN_LOC`），
+  栈同步有问题。这条留作下一步。
+- `>>>`、`*`、`/` 仍一律拒绝。
+
+## 验证
+
+| 项目 | 结果 |
+|---|---|
+| perftest 26 例 | 0 mismatch（check 逐个与 node 比） |
+| `whale_test` / `whale_wasm_test` | ok |
+| 压测 63 例 | `wrong=0 fallback=0` |
+| `tests/whale/*.js` 10 个 | 全过 |
+| bitops | W0 130→71ms，W1 123ms（未变） |
+| locals | 78→50ms |
+| mixed | 124ms（check=NaN 与 node 一致） |
+
+## 教训
+
+**"性能抖动还是回归"要用同条件对比回答。** 这轮一开始我以为 realistic/props_diff 的
+10-20 倍差距是 JIT 代码质量问题，实测发现是**测试形状**问题：perftest 的驱动写在顶层，
+顶层变量是闭包单元，每次读写走 helper。函数内的同样循环 whalejs 比 node 还快
+（ob3: 3ms vs 5ms）。
+
+**用户的方向比我的猜测准。** 我花了两轮想在 wwx64 里做 int 提升，实测 207ms vs 125ms
+（更慢）；用户一句"生成 int 的 C 代码"直接指到 TCC 路径的 mirror，130→71ms。
