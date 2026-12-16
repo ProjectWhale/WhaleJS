@@ -2012,49 +2012,282 @@ static int whale_loop_trip_of(const uint8_t *pc, int len, int head, int back,
     }
 }
 
-/* A `get_loc v` at q whose value feeds a bitwise consumer directly: either a
-   single-operand int op right after (`get_loc v; not`), or a binary int op
-   with the other operand loaded in between (`get_loc v; push K; and`). Only
-   the int-bitwise family plus mod qualifies - `+ - * /` and comparisons take
-   doubles, and `>>>` (shr) can exceed int32. Returns 1 with the consumer
-   opcode in *cop when the triple matches. */
+/* A `get_loc v` at q whose value feeds a bitwise consumer: a single-operand
+   int op on the read itself (`get_loc v; not`), or a binary int op whose right
+   operand is built in between (`get_loc v; push K; and`, or the nested
+   `get_loc v; get_loc w; push K; shl; xor`, or bitops' `get_loc v; ...;
+   add; push K; and`). The walk tracks the operands pushed after the read and
+   whether each is int-clean (a literal or a bitwise result); an op reached
+   with at most one operand on top consumes the read. `+`/`-` are transparent
+   only when the other operand is int-clean: `trunc(x + k) == trunc(x) + k`
+   for an integer k, so the fractional part (if any) survives to the bitwise
+   consumer and is truncated there exactly like JS. `+ x` with a double x, and
+   `*` `/` comparisons, refuse. `>>>` (shr) refuses: it exceeds int32.
+   Returns 1 with the consumer opcode in *cop. */
 static int whale_int_consumer_at(const uint8_t *pc, int len, int q, int *cop)
 {
-    int n1 = (q + 1 < len) ? pc[q + 1] : -1;
-    int n2 = (q + 2 < len) ? pc[q + 2] : -1;
-    int n3 = (q + 3 < len) ? pc[q + 3] : -1;
+    uint8_t st[8];
+    int depth = 0;
+    int k = q + 1;
+    int step;
 
-    /* single-operand: `get_loc v; not` (lnot is `!`, excluded: boolean) */
-    if (n1 == OP_not) {
-        *cop = n1;
-        return 1;
-    }
-    /* binary: `get_loc v; <right-operand load>; <binop>`. The right operand
-       is any load (push/get/const); the consumer must be int-bitwise or mod.
-       `get_loc v; get_loc w; not` (sub's left read followed by another load)
-       fails here because not is single-operand, not a binary consumer. */
-    if (n1 == OP_push_minus1 ||
-        (n1 >= OP_push_0 && n1 <= OP_push_7) || n1 == OP_push_i8 ||
-        n1 == OP_push_i16 || n1 == OP_push_i32 || n1 == OP_push_const ||
-        n1 == OP_push_const8 || n1 == OP_push_true || n1 == OP_push_false ||
-        (n1 >= OP_get_loc0 && n1 <= OP_get_loc3) || n1 == OP_get_loc8 ||
-        n1 == OP_get_loc || n1 == OP_get_arg0 || n1 == OP_get_arg1 ||
-        n1 == OP_get_arg2 || n1 == OP_get_arg3 || n1 == OP_get_arg) {
-        int nl = whale_op_size_of(n1);
+    for (step = 0; step < 8 && k < len; step++) {
+        int o = (int)pc[k];
+        int s = whale_op_size_of(o);
 
-        if (nl > 0) {
-            int bop = (q + 1 + nl < len) ? pc[q + 1 + nl] : -1;
-
-            if (bop == OP_and || bop == OP_or || bop == OP_xor ||
-                bop == OP_shl || bop == OP_sar || bop == OP_mod) {
-                *cop = bop;
+        if (s <= 0 || k + s > len)
+            return 0;
+        if (o == OP_and || o == OP_or || o == OP_xor || o == OP_shl ||
+            o == OP_sar || o == OP_mod) {
+            if (depth <= 1) {
+                *cop = o;
                 return 1;
             }
+            depth--;
+            st[depth - 1] = 1;
+        } else if (o == OP_not) {
+            if (depth == 0) {
+                *cop = o;
+                return 1;
+            }
+            st[depth - 1] = 1;
+        } else if (o == OP_add || o == OP_sub) {
+            if (depth == 0 || !st[depth - 1])
+                return 0;
+            if (depth == 1) {
+                depth = 0;      /* the read is now an int sum */
+            } else {
+                int both = st[depth - 2];
+
+                depth--;
+                st[depth - 1] = (uint8_t)both;
+            }
+        } else if (whale_fn_arg_push(o)) {
+            if (depth >= 8)
+                return 0;
+            st[depth++] = (o >= OP_push_0 && o <= OP_push_7) ||
+                          o == OP_push_minus1 || o == OP_push_i8 ||
+                          o == OP_push_i16 || o == OP_push_i32 ||
+                          o == OP_push_true || o == OP_push_false;
+        } else {
+            return 0;
         }
+        k += s;
     }
-    (void)n2;
-    (void)n3;
     return 0;
+}
+
+/* `get_loc v` at q opening a self-assignment `v = v <op> X` with `+` or `-`,
+   where X is int-clean and bounded by WHALE_INT_DRIFT (a literal, `x & m`,
+   `x % k`) and the store right after the arithmetic writes v back. Such a read
+   never leaves the local as a double: every other read is a bitwise consumer
+   (ToInt32) or another self-assignment, and `trunc(x + k) == trunc(x) + k` for
+   an integer k, so the double and the int32 mirror agree on the 32 bits every
+   consumer sees. The drift bound is what keeps the value inside int32 between
+   two bitwise stores - the exit edge boxes the mirror as a plain `(double)`.
+   *storep, when given, receives the store's position. */
+#define WHALE_INT_DRIFT (1 << 20)
+static int whale_int_selfassign_at(const uint8_t *pc, int len, int q, int v,
+                                   int *storep)
+{
+    int64_t lo[8], hi[8];
+    int depth = 0;
+    int k = q + 1;
+    int step;
+
+    for (step = 0; step < 8 && k < len; step++) {
+        int o = (int)pc[k];
+        int s = whale_op_size_of(o);
+
+        if (s <= 0 || k + s > len)
+            return 0;
+        if (o == OP_add || o == OP_sub) {
+            int sp = k + s;
+
+            if (depth != 1 || sp >= len ||
+                whale_store_local(pc, len, sp, 0) != v)
+                return 0;
+            if (lo[0] < -WHALE_INT_DRIFT || hi[0] > WHALE_INT_DRIFT)
+                return 0;
+            if (storep)
+                *storep = sp;
+            return 1;
+        }
+        if (o == OP_and) {
+            if (depth < 2)
+                return 0;
+            depth--;
+            lo[depth - 1] = 0;
+            hi[depth - 1] = (hi[depth] >= 0) ? hi[depth] : 2147483647LL;
+        } else if (o == OP_mod) {
+            if (depth < 2)
+                return 0;
+            depth--;
+            lo[depth - 1] = (hi[depth] > 0) ? -(hi[depth] - 1) : -2147483648LL;
+            hi[depth - 1] = (hi[depth] > 0) ? hi[depth] - 1 : 2147483647LL;
+        } else if (o == OP_not || o == OP_or || o == OP_xor ||
+                   o == OP_shl || o == OP_sar) {
+            if (o == OP_not) {
+                if (depth < 1)
+                    return 0;
+            } else {
+                if (depth < 2)
+                    return 0;
+                depth--;
+            }
+            lo[depth - 1] = -2147483648LL;
+            hi[depth - 1] = 2147483647LL;
+        } else if (whale_fn_arg_push(o)) {
+            double lv = 0;
+            int ll = 0;
+
+            if (depth >= 8)
+                return 0;
+            if (whale_push_lit(pc, len, k, &lv, &ll) &&
+                lv >= -2147483648.0 && lv <= 2147483647.0) {
+                lo[depth] = hi[depth] = (int64_t)lv;
+            } else {
+                lo[depth] = -2147483648LL;
+                hi[depth] = 2147483647LL;
+            }
+            depth++;
+        } else {
+            return 0;
+        }
+        k += s;
+    }
+    return 0;
+}
+
+/* Is the store at q the tail of `v = v <op> X`? A `+`/`-` producer on a
+   store is only int-safe with that evidence: `v = a + b` on two doubles
+   stores a fractional value, which the mirror would truncate. The read of v
+   is found by scanning forward from the body start, so only real instruction
+   starts are considered, and the chain has to end exactly at q. */
+static int whale_int_selfassign_store(const uint8_t *pc, int len, int head,
+                                      int q, int v)
+{
+    int p;
+
+    for (p = head; p < q; ) {
+        int o = (int)pc[p];
+        int s = whale_op_size_of(o);
+        int r = -1, st = -1;
+
+        if (s <= 0 || p + s > len)
+            return 0;
+        if (o >= OP_get_loc0 && o <= OP_get_loc3)
+            r = o - OP_get_loc0;
+        else if (o == OP_get_loc8 && p + 1 < len)
+            r = (int)pc[p + 1];
+        else if (o == OP_get_loc && p + 2 < len)
+            r = (int)whale_get_u16(pc + p + 1);
+        if (r == v && whale_int_selfassign_at(pc, len, p, v, &st) && st == q)
+            return 1;
+        p += s;
+    }
+    return 0;
+}
+
+/* Does local v enter the loop holding an integer? The mirror starts as
+   `I<v> = (int)L<v>`, so a fractional initialiser (`var acc = 0.5`) would run
+   the loop from 0 while the double path keeps the fraction - and with a
+   `+`/`-` self-assignment nothing ever truncates it back. The last store to v
+   before the head has to be a put of an int32 literal; anything else (a
+   constant-pool double, an argument, a call result) refuses the mirror. */
+static int whale_int_entry_int(const uint8_t *pc, int len, int head, int v)
+{
+    int p = 0, prev = -1, found = 0;
+
+    while (p < head) {
+        int o = (int)pc[p];
+        int s = whale_op_size_of(o);
+
+        if (s <= 0 || p + s > head)
+            return 0;
+        if (whale_store_local(pc, len, p, s) == v) {
+            found = 1;
+            if (prev < 0)
+                return 0;
+            {
+                double lv = 0;
+                int ll = 0;
+
+                if (!whale_push_lit(pc, len, prev, &lv, &ll))
+                    return 0;
+                if (lv < -2147483648.0 || lv > 2147483647.0 ||
+                    lv != (double)(int)lv)
+                    return 0;
+            }
+        }
+        prev = p;
+        p += s;
+    }
+    return found;
+}
+
+/* The int literal instruction ending exactly at `end`, value in *out.
+   Instruction starts are found by walking from `from`, so a byte inside a
+   literal cannot be mistaken for the start of one. push_i32 is included here
+   (whale_push_lit deliberately is not): `x & 0xffff` and `x % 7` both push
+   their mask through it. */
+static int whale_int_lit_ending_at(const uint8_t *pc, int len, int from, int end,
+                                   double *out)
+{
+    int p;
+
+    for (p = from; p < end; ) {
+        int o = (int)pc[p];
+        int s = whale_op_size_of(o);
+        int ln = 0;
+
+        if (s <= 0 || p + s > len)
+            return 0;
+        if (p + s == end) {
+            if (o == OP_push_i32 && p + 4 < len) {
+                *out = (double)(int32_t)whale_get_u32(pc + p + 1);
+                return 1;
+            }
+            return whale_push_lit(pc, len, p, out, &ln);
+        }
+        p += s;
+    }
+    return 0;
+}
+
+/* Was the value local v holds just before q already bounded well inside int32?
+   A `+`/`-` self-assignment drifts it by at most WHALE_INT_DRIFT, so the mirror
+   stays in int32 as long as the last store to v in this iteration was
+   `x & M` or `x % M` with 0 < M <= 2^30. Without that, `acc = acc + 1` from
+   2^31-1 would wrap in the mirror while the double keeps growing, and the exit
+   edge's `(double)I<v>` would box the wrong number. Any other store to v in
+   between (a multi-byte put, a bitwise result - which can sit at 2^31-1 -
+   add_loc, another self-assignment) clears the proof. */
+static int whale_int_bounded_before(const uint8_t *pc, int len, int head,
+                                    int q, int v)
+{
+    int p, bounded = 0;
+    double mv = 0;
+
+    for (p = head; p < q; ) {
+        int o = (int)pc[p];
+        int s = whale_op_size_of(o);
+
+        if (s <= 0 || p + s > len)
+            return 0;
+        if (whale_store_local(pc, len, p, s) == v) {
+            int po = (s == 1 && p > head) ? (int)pc[p - 1] : -1;
+
+            if ((po == OP_and || po == OP_mod) &&
+                whale_int_lit_ending_at(pc, len, head, p - 1, &mv) &&
+                mv > 0 && mv <= 1073741824.0)
+                bounded = 1;
+            else
+                bounded = 0;
+        }
+        p += s;
+    }
+    return bounded;
 }
 
 /* Recognise `for (g = 0; g < K; g++) <int-pure body>` at [head, back] and
@@ -2215,38 +2448,71 @@ static int whale_loop_int_of(const uint8_t *pc, int len, int head, int back,
             else
                 return 0;
         } else if (w >= 0) {
-            /* set_loc/add_loc leave a double-meaning value on the stack (set)
-               or read-modify-write a double (add): that local can never run
-               on an int mirror - blacklist it, but keep the loop. Only g
-               must have the single induction write. bitops' acc (set_loc0
-               after xor/or, then `+`-polluted) is exactly this case. */
-            if (qo == OP_put_loc || qo == OP_put_loc8 ||
-                (qo >= OP_put_loc0 && qo <= OP_put_loc3)) {
-                if (w >= WHALE_JIT_MAX_SLOTS)
-                    return 0;
-                put_cnt[w]++;
-                /* producer = opcode ending right at q (the value on top).
-                   Only single-byte puts can read it off at q-1: a put_loc8's
-                   q-1 is its own slot operand, not the producer. Multi-byte
-                   puts keep -2 (double path, always safe). */
-                if (qo >= OP_put_loc0 && qo <= OP_put_loc3 && q > head) {
-                    int po = (int)pc[q - 1];
+            /* Producer = opcode ending right at q (the value on top). Only
+               single-byte stores can read it off at q-1: a put_loc8's q-1 is
+               its own slot operand, not the producer. Multi-byte stores keep
+               -2 (double path, always safe).
 
-                    /* single-byte producers (all int bitwise ops are) */
-                    if (po == OP_and || po == OP_or || po == OP_xor ||
-                        po == OP_shl || po == OP_sar || po == OP_not)
-                        put_prod[w] = po;
-                    else
+               set_loc leaves a double-meaning value on the stack, so it is
+               only int-safe when the next consumer turns it back into an int
+               (bitwise triple) or when it is folded straight back into the
+               same local (`v = v - X`). add_loc/inc/dec/check stores
+               read-modify-write a double and always blacklist. Only g must
+               have the single induction write. */
+            int po = -2;
+
+            if (w >= WHALE_JIT_MAX_SLOTS)
+                return 0;
+            /* single-byte stores read the producer at q-1; a multi-byte
+               store's q-1 is its own slot operand. */
+            if (((qo >= OP_put_loc0 && qo <= OP_put_loc3) ||
+                 (qo >= OP_set_loc0 && qo <= OP_set_loc3)) && q > head)
+                po = (int)pc[q - 1];
+            {
+                int is_int = (po == OP_and || po == OP_or || po == OP_xor ||
+                              po == OP_shl || po == OP_sar || po == OP_not);
+
+                /* `+`/`-` producers are int only with all three proofs: the
+                   store closes `v = v <op> X` with an int X (see
+                   whale_int_selfassign_store), v enters the loop holding an
+                   integer (whale_int_entry_int), and the value was already
+                   masked into int32 earlier in the same iteration
+                   (whale_int_bounded_before) - otherwise the mirror could
+                   wrap where the double grows. */
+                if (!is_int && (po == OP_add || po == OP_sub))
+                    is_int = whale_int_selfassign_store(pc, len, head, q, w) &&
+                             whale_int_entry_int(pc, len, head, w) &&
+                             whale_int_bounded_before(pc, len, head, q, w);
+                if (qo == OP_put_loc || qo == OP_put_loc8 ||
+                    (qo >= OP_put_loc0 && qo <= OP_put_loc3)) {
+                    put_cnt[w]++;
+                    if (!is_int)
                         put_prod[w] = -2; /* non-int producer */
+                    else if (put_prod[w] == -1)
+                        put_prod[w] = po;
+                    else if (put_prod[w] != -2)
+                        put_prod[w] = -3; /* every producer seen is int */
+                } else if (qo >= OP_set_loc0 && qo <= OP_set_loc3) {
+                    /* set_loc leaves the value on the stack, so it is int-safe
+                       only when the next consumer turns it back into an int
+                       (bitwise triple) or when it is folded straight back
+                       into the same local. */
+                    int cop = -1;
+
+                    if (is_int &&
+                        (whale_int_consumer_at(pc, len, q, &cop) ||
+                         whale_int_selfassign_at(pc, len, q, w, NULL))) {
+                        put_cnt[w]++;
+                        if (put_prod[w] == -1)
+                            put_prod[w] = po;
+                        else if (put_prod[w] != -2)
+                            put_prod[w] = -3;
+                    } else {
+                        no_mirror[w] = 1;
+                    }
                 } else {
-                    put_prod[w] = -2;
+                    no_mirror[w] = 1;
                 }
-            } else {
-                /* set/add/inc/dec on a non-g local: blacklist the mirror but
-                   keep the loop (see above). */
-                if (w >= WHALE_JIT_MAX_SLOTS)
-                    return 0;
-                no_mirror[w] = 1;
             }
         }
         q += qsz;
@@ -2303,11 +2569,12 @@ static int whale_loop_int_of(const uint8_t *pc, int len, int head, int back,
         if (i == g || put_cnt[i] == 0 || no_mirror[i])
             continue;
         po = put_prod[i];
-        if (po != OP_and && po != OP_or && po != OP_xor && po != OP_shl &&
-            po != OP_sar && po != OP_not)
+        if (po != -3 && po != OP_and && po != OP_or && po != OP_xor &&
+            po != OP_shl && po != OP_sar && po != OP_not)
             continue;
         /* every read of i inside the body must sit next to a bitwise
-           consumer (triple check); a `+` or comparison load refuses. */
+           consumer (triple check) or fold straight back into i (`i = i - X`);
+           a `+` or comparison load refuses. */
         {
             int qq2, ok = 1;
 
@@ -2330,7 +2597,8 @@ static int whale_loop_int_of(const uint8_t *pc, int len, int head, int back,
                     /* the head test's own `get_loc g` is the bound compare,
                        not a bitwise consumer - g is exempt, candidates are
                        never read there (their store comes later anyway). */
-                    if (!whale_int_consumer_at(pc, len, qq2, &cop))
+                    if (!whale_int_consumer_at(pc, len, qq2, &cop) &&
+                        !whale_int_selfassign_at(pc, len, qq2, i, NULL))
                         ok = 0;
                 }
                 qq2 += qsz2;
@@ -13111,6 +13379,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     /* No fver bump here either - same reason as put_loc above:
                        only the identity in the local changed, no property
                        table. */
+                    break;
+                }
+                /* Int-region mirror store: same as put_loc above - the value
+                   is int32 by recognition, so `(int)(...)` is exact, and the
+                   local keeps a bare int pending expression. */
+                if (whale_int_ok && idx >= 0 && idx < WHALE_JIT_MAX_SLOTS &&
+                    whale_int_mirror[idx] && whale_loop_depth > 0) {
+                    local_forget(idx);
+                    fm = fold_mark();
+                    wt('('); wk(JS_WK_INT); wt(')');
+                    wt('('); fold_inline(sp - 1); wt(')');
+                    local_set(idx, fm, whale_vexpr[sp - 1].inv);
+                    cur[idx] = WHALE_T_IBIT;
+                    cur[var_count + sp - 1] = WHALE_T_IBIT;
+                    whale_lo_c[idx] = 0;
+                    /* The slot's tokens are the statement just emitted; a
+                       later consumer must read I<idx> instead of replaying
+                       it (see the L<idx> rewrite below). */
+                    if (sp - 1 >= 0 && sp - 1 < WHALE_STACK_SLOTS &&
+                        !whale_lmem[idx].live && !whale_vmat[sp - 1]) {
+                        int rm = fold_mark();
+
+                        wt_slot("I", idx);
+                        fold_set(sp - 1, rm, 0);
+                    }
                     break;
                 }
                 local_forget(idx);
