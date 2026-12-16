@@ -9546,12 +9546,30 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     if (sv == WHALE_T_UNKNOWN) {
                         snap[base + k] = cv; /* optimistic merge */
                     } else if (cv != WHALE_T_UNKNOWN) {
+                        /* Two edges disagree about what this slot holds. Dropping
+                           the whole function is the wrong answer: the slot's type
+                           is unknown from here on, and every consumer of an
+                           unknown slot already refuses and hands that single
+                           instruction to the step path (see the WHALE_T_UNKNOWN
+                           guards in the get_loc / put_loc arms).
+
+                           Refusing instead is what kept most top-level scripts
+                           interpreted - WhaleNode's census counted 27 of 60
+                           failures at this one line, including `console.log(1+1)`.
+                           The shape it reported was `prev=1 (NUM)` against
+                           `now=184 (VAL(10))`: the same stack slot is a number
+                           down one edge and a parked value down the other.
+
+                           The one thing that must not survive the downgrade is a
+                           struct reading: WHALE_IS_STRUCT slots carry layout
+                           columns, and an unknown type does not stop the field
+                           arms from trusting a column that the other edge never
+                           wrote. Those are handled above and still refuse. */
                         if (getenv("WHALE_MERGE_DBG"))
                             fprintf(stderr, "[merge] pos=%d slot=%d (of %d) "
-                                    "prev=%d now=%d varc=%d sp=%d snap_sp=%d len=%d\n",
+                                    "prev=%d now=%d -> UNKNOWN varc=%d sp=%d snap_sp=%d len=%d\n",
                                     pos, k, live, sv, cv, var_count, sp, snap_sp, len);
-                        differ = 1;
-                        break;
+                        snap[base + k] = WHALE_T_UNKNOWN;
                     }
                 }
                 if (differ)
