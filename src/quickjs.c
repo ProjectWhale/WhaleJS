@@ -70572,6 +70572,7 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
      (op) == OP_for_of_next ||                          \
      (op) == OP_for_of_next ||                          \
      (op) == OP_iterator_close ||                       \
+     (op) == OP_to_object ||                            \
      (op) == OP_put_var_ref ||                          \
      (op) >= OP_put_var_ref0 && (op) <= OP_put_var_ref3 || \
      (op) >= OP_set_var_ref0 && (op) <= OP_set_var_ref3)
@@ -71075,6 +71076,27 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
         }
         JS_FreeValue(ctx, stack[0]);
         whale_step_took(stack, 0);
+        break;
+    /* to_object: the top of the stack becomes an object, in place. Nothing is
+       popped or pushed, so the in-place model holds trivially.
+
+       It is the first instruction of every destructuring assignment
+       (`const {a,b} = o`), which made a whole function fall back to the
+       interpreter: the generator has no arm for it and it was not in
+       WHALE_STEP_COVERED either, so neither path could carry it. A non-object
+       operand is converted with JS_ToObject - the same call the interpreter arm
+       makes - and an object operand is left untouched. */
+    case OP_to_object:
+        if (JS_VALUE_GET_TAG(stack[0]) != JS_TAG_OBJECT) {
+            JSValue ret;
+
+            sf->cur_pc = pc;
+            ret = JS_ToObject(ctx, stack[0]);
+            if (JS_IsException(ret))
+                return 0;
+            JS_FreeValue(ctx, stack[0]);
+            stack[0] = ret;
+        }
         break;
     case OP_put_var_ref0:
     case OP_put_var_ref1:
