@@ -4875,8 +4875,8 @@ int whale_wwx64_enabled(void)
 
     if (!wwx64_isa_ready)
         wwx64_isa_detect();
-    /* Opt-in. This used to be because the emitter was behind on the
-       integer-loop shapes (ident / branch / loop_sum) - TCC unrolls those
+    /* On by default. It used to be opt-in because the emitter was behind on
+       the integer-loop shapes (ident / branch / loop_sum) - TCC unrolls those
        loops 4x and mirrors the counter into a GPR, which this emitter did not
        do. That no longer holds: after <173> (the local-index decode, which had
        been declining every function with a local past slot 3) and <175>
@@ -4885,11 +4885,10 @@ int whale_wwx64_enabled(void)
        and ahead or at parity on every other case it takes over (arith 61 vs
        TCC 97, minmax 41 vs 61, fib 47 vs 91; perftest, WHALE_NO_MEMO=1).
 
-       It stays opt-in because flipping the default changes behaviour for
-       every embedder, and that is not this file's decision to make. Turning it
-       on is a one-line change here. */
+       WHALE_WWX64=0 still turns it off (A/B switch), and any other value
+       turns it back on. */
     s = getenv("WHALE_WWX64");
-    return s && *s && *s != '0';
+    return !(s && *s == '0');
 }
 
 #endif /* WHALE_JIT_AVAILABLE */
