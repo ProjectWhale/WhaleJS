@@ -3535,15 +3535,38 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
         || (n->wb >= WB_AND && n->wb <= WB_SAR))
         return -1;
     left = &w->nodes[n->a];
-    if (left->op == WN_LOC && left->aux == (int32_t)k
-        && e->an->node_reg[n->a] == hint) {
-        /* the base case: the chain bottoms out at the stored local itself */
+    /* The chain bottoms out at a local.
+
+       Case 1 (the original base case): that local is the one being stored, so
+       the destination register already holds it and the operation is in place.
+
+       Case 2: it is a *different* local (`a = b + 1`, the shape locals.js is
+       made of). The destination holds a's old value, which this store
+       overwrites anyway, so copy b into the destination and operate there -
+       two instructions instead of the generic path's three (evaluate into a
+       scratch, then move the result back).
+
+       Case 2 is refused when the right operand is the local that lives in the
+       destination: `y = x - y` would copy x over y and then subtract the new y
+       from itself. That shape takes the generic path, which evaluates into a
+       scratch. */
+    if (left->op == WN_LOC && e->an->node_reg[n->a] >= 0 &&
+        (left->aux == (int32_t)k ||
+         (e->an->node_reg[n->a] != hint &&
+          !(w->nodes[n->b].op == WN_LOC && e->an->node_reg[n->b] == hint)))) {
+        int lreg = e->an->node_reg[n->a];
+
         /* The sibling's call would clobber the destination - but only if it
            is volatile. Deciding this BEFORE the right side is evaluated also
            matters: checking afterwards spills and immediately reloads with
            the operand already in hand, a store-load pair with nothing between
            it, on every trip of the loop. */
         spilled = w->nodes[n->b].has_call && ww_needs_spill(hint);
+        /* Copy first, then spill the copy: the spill slot belongs to the
+           destination, so it has to hold the value that is about to be
+           operated on, not the one it replaces. */
+        if (left->aux != (int32_t)k && !ww_movsd_rr(c, hint, lreg))
+            return -1;
         if (spilled
             && !ww_movsd_rsp(c, hint, n->spill_off, 1))
             return -1;
@@ -3560,15 +3583,20 @@ static int em_store_rhs(WWEmit *e, int node, int hint, int k)
                 return -1;
             return hint;
         }
+        /* A right operand that is itself a local already in a register: use it
+           where it is. em_dbl would allocate a scratch and copy it there,
+           which in `t = a + b` is a register move with nothing between it and
+           the addsd that consumes it. The register is not freed here - it
+           belongs to the local, not to this expression. */
+        if (w->nodes[n->b].op == WN_LOC && e->an->node_reg[n->b] >= 0 &&
+            !spilled) {
+            if (!ww_fbin(c, op, hint, e->an->node_reg[n->b]))
+                return -1;
+            return hint;
+        }
         rb = em_dbl(e, n->b);
         if (rb < 0)
             return -1;
-        switch (n->wb) {
-        case WB_ADD: op = 0x58; break;
-        case WB_SUB: op = 0x5C; break;
-        case WB_MUL: op = 0x59; break;
-        default:     op = 0x5E; break;
-        }
         if (spilled && !ww_movsd_rsp(c, hint, n->spill_off, 0)) {
             em_xmm_free(e, rb);
             return -1;
