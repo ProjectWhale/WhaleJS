@@ -10938,6 +10938,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(',');
                         wt('&'); wt_arr("ap", os); wt('['); wt('('); wk(JS_WK_INT); wt(')'); wt_arr("v", tk); wt(']'); wt(','); wt_id("deopt"); wt(')');
                         wt(';');
+                        /* The cold arm above DEOPTS for an element that is not a
+                           number (it sets *deopt and answers 0). Nothing may
+                           consume that 0: the whole point of the flag is that
+                           this call re-runs in the interpreter. The field path
+                           above has the same check for the same reason. */
+                        wk(JS_WK_IF); wt('('); wt('*'); wt_id("deopt"); wt(')'); wk(JS_WK_RETURN); wt_int(0); wt(';');
                         fold_commit(fm);
                         whale_vname[sp - 2] = nm;
                         whale_vmat[sp - 2] = 1;
