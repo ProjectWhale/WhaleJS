@@ -4,7 +4,7 @@
 用 QuickJS-ng + TinyCC 做一个支持 **JIT / AOT** 的纯 JS 引擎。
 JIT 要求真编译成机器码（TinyCC 后端），不是把解释器循环包一层。
 
-WebAssembly 是一个**独立的扩展**（`libWhaleJS-wasm.a`），不是引擎的一部分：
+WebAssembly 是一个**独立的扩展**（`libwhalejs-wasm.a`），不是引擎的一部分：
 不链它时引擎不认识 wasm，链上之后由宿主调用一次挂载函数。
 
 ## 目录
@@ -50,7 +50,7 @@ TCC 的目标宏由 `xmake.lua:tcc_target_defines()` 按构建目标给出，不
 |------|------|
 | `libwhalejs.a` | 引擎本体：JS 运行时 + 标准库 + JIT/AOT，不认识 wasm |
 | `whalejs.dll/.so` | 同上，动态库形态 |
-| `libWhaleJS-wasm.a` | WebAssembly 扩展（wasm3 + 绑定层 + 翻译器） |
+| `libwhalejs-wasm.a` | WebAssembly 扩展（wasm3 + 绑定层 + 翻译器） |
 | `whalejs(.exe)` | CLI，手工验证与 perftest 用 |
 
 ## WebAssembly 扩展
@@ -79,7 +79,7 @@ TCC 的目标宏由 `xmake.lua:tcc_target_defines()` 按构建目标给出，不
   `WebAssembly.compile(bytes).then(WebAssembly.instantiate)`）依赖它是
   thenable。改成异步是契约变更，会影响现有嵌入方与测试，所以留作显式决策
   而不是顺手改掉。
-- 构建：`xmake build WhaleJS-wasm`；测试 `xmake run whale_wasm_test`；
+- 构建：`xmake build whalejs-wasm`；测试 `xmake run whale_wasm_test`；
   示例 `xmake run whale_wasm_demo`。
 
 ### 与 JIT 共享 TCCState 的约定

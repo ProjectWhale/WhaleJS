@@ -143,8 +143,8 @@ JS_EXTERN void JS_WhaleNoteJitResult(JSContext *ctx, int ok, uint64_t code_bytes
 JS_EXTERN int JS_WhalePollInterrupt(JSContext *ctx);
 
 /* ---- WebAssembly 扩展（可选组件） ----------------------------------------
-   实现在单独的静态库里（xmake target WhaleJS-wasm，基于 wasm3），引擎本体
-   不依赖它：不链接 WhaleJS-wasm 时下面这些符号不存在，引擎行为完全不变。
+   实现在单独的静态库里（xmake target whalejs-wasm，基于 wasm3），引擎本体
+   不依赖它：不链接 whalejs-wasm 时下面这些符号不存在，引擎行为完全不变。
 
    挂载是两步：
      1. JS_WhaleInstallWasmRuntime(rt)：在 runtime 上注册 Module / Instance /

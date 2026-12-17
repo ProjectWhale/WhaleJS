@@ -2,7 +2,7 @@
  * WebAssembly extension for WhaleJS, built on wasm3.
  *
  * This file is the whole binding. It lives in a separate static library
- * (xmake target WhaleJS-wasm) and uses only the public headers: quickjs.h,
+ * (xmake target whalejs-wasm) and uses only the public headers: quickjs.h,
  * whalejs.h and wasm3.h. Nothing in the engine changes, and a build that does
  * not link this library behaves exactly as before.
  *

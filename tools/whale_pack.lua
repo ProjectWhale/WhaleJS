@@ -45,8 +45,8 @@ os.cp(tdir .. "/libwhalejs.a", stage .. "/lib")
 -- The WebAssembly extension is a separate, optional static library: link it
 -- only if the program wants wasm. Its public header (whalejs.h) is staged
 -- above already, so no extra include is needed.
-if os.isfile(tdir .. "/libWhaleJS-wasm.a") then
-    os.cp(tdir .. "/libWhaleJS-wasm.a", stage .. "/lib")
+if os.isfile(tdir .. "/libwhalejs-wasm.a") then
+    os.cp(tdir .. "/libwhalejs-wasm.a", stage .. "/lib")
 end
 if plat == "windows" or plat == "mingw" then
     os.cp(tdir .. "/whalejs.dll", stage .. "/lib")

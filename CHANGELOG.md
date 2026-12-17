@@ -14,6 +14,8 @@ WhaleJS 变成可分发的库：编译产物含静态库、动态库与按惯例
 - 构建：`libwhalejs.a`（静态）+ `whalejs.dll`/`libwhalejs.so`（动态，Windows 另有
   导入库 `whalejs.dll.a`）；CLI 改名 `whalejs_cli`（产物仍是 `whalejs.exe`）；
   还有 `whale_test`（单元测试）与 `whale_demo`（嵌入示例，只依赖公开头文件+库）
+- WebAssembly 扩展是独立的可选静态库 `libwhalejs-wasm.a`（target `whalejs-wasm`），
+  不链它时引擎行为不变；产物名与 `libwhalejs.a` 同样全小写
 - 新增 `xmake whale_pack`：把 include/（quickjs.h、quickjs-libc.h、whalejs.h、
   LICENSE）与 lib/（静态库 + 动态库）打成 `.zip`，**不含 README、不含 demo exe、
   不含任何 tcc 相关文件**；zip 用纯 Lua 写（store 法），不依赖外部 tar/zip

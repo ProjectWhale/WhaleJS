@@ -1,7 +1,7 @@
 # wasm3（vendored）
 
 WhaleJS 的 WebAssembly 扩展用它做执行引擎。绑定层在 `src/whale_wasm.c`，
-构建目标是 `WhaleJS-wasm`（xmake.lua）。
+构建目标是 `whalejs-wasm`（xmake.lua）。
 
 - 上游：https://github.com/wasm3/wasm3
 - 版本：0.9.2（commit `28ecb9af6d2040e474a70f7cb7f43666740141fb`）

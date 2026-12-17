@@ -4,7 +4,7 @@
  * 构建：xmake run whale_wasm_demo
  *
  * 只依赖公开头文件（quickjs.h / whalejs.h），和 whale_demo 一样验证分发形态：
- * 库使用者只需要额外链接 libWhaleJS-wasm.a，再调一次 JS_WhaleInstallWasm。
+ * 库使用者只需要额外链接 libwhalejs-wasm.a，再调一次 JS_WhaleInstallWasm。
  *
  * 这里的模块是手写的（见 test_wasm.c 的说明），导出 add/poke/peek/grow/
  * dbl/inc64 和一个 memory。
@@ -46,7 +46,8 @@ static const char *SCRIPT =
     "  zero: function () { return 1234; },\n"
     "  addtwo: function (a, b) { return a + b; }\n"
     "} };\n"
-    "var inst = WebAssembly.instantiate(WebAssembly.compile(bytes), imports);\n"
+    "var mod = new WebAssembly.Module(bytes);\n"
+    "var inst = new WebAssembly.Instance(mod, imports);\n"
     "var e = inst.exports;\n"
     "e.poke(8, 0x2a);\n"
     "var mem = new Uint8Array(e.memory.buffer);\n"

@@ -6,6 +6,7 @@
 --
 -- 产物（本工程是**库**，不是专用解释器）：
 --   libwhalejs.a        静态库（引擎 + libc + TCC JIT 后端）
+--   libwhalejs-wasm.a  WebAssembly 扩展（可选，独立静态库，wasm3）
 --   whalejs.dll/.so     动态库（Windows 另有导入库 whalejs.dll.a）
 --   whalejs(.exe)       CLI，兼作手工验证与 perftest 的引擎命令
 --   whale_test(.exe)    单元测试
@@ -217,12 +218,12 @@ target("whalejs_static")
     add_includedirs(SRC, { public = true })
     link_whale(false)
 
--- WebAssembly 扩展：独立的静态库 libWhaleJS-wasm.a，基于 wasm3。
+-- WebAssembly 扩展：独立的静态库 libwhalejs-wasm.a，基于 wasm3。
 -- 它只 include 公开头文件（quickjs.h / whalejs.h / wasm3.h），不碰引擎内部，
 -- 所以不链它时引擎行为完全不变；链上之后调用 JS_WhaleInstallWasm(ctx) 即可
 -- 在 context 上挂出 globalThis.WebAssembly。
--- 注意：产物名必须与 whalejs_static 区分开（同名 target 会被 xmake 从链接行
--- 上丢掉，见 notes），所以 target 名是 WhaleJS-wasm、basename 是 WhaleJS-wasm。
+-- basename 必须与 whalejs_static 的 whalejs 不同（同名 target 会被 xmake 从
+-- 链接行上丢掉，见 notes），大小写则跟 libwhalejs.a 保持一致：全小写。
 local WASM3 = "thirdparty/wasm3/source"
 local wasm3_sources = {
     WASM3 .. "/m3_bind.c", WASM3 .. "/m3_code.c", WASM3 .. "/m3_compile.c",
@@ -232,9 +233,9 @@ local wasm3_sources = {
     WASM3 .. "/m3_deterministic.c",
 }
 
-target("WhaleJS-wasm")
+target("whalejs-wasm")
     set_kind("static")
-    set_basename("WhaleJS-wasm")
+    set_basename("whalejs-wasm")
     -- 绑定层 + wasm3 本体。wasm3 不启用 WASI/uvwasi（需要额外依赖），
     -- 只用核心解释器：WASI 的 host 函数由嵌入方通过 imports 提供。
     add_files(SRC .. "/whale_wasm.c")
@@ -286,7 +287,7 @@ target("whale_wasm_test")
     -- Pure C, like the whole project: no C++ runtime and no static
     -- initialisers in the test binary.
     set_languages("c11")
-    add_deps("whalejs_static", "WhaleJS-wasm")
+    add_deps("whalejs_static", "whalejs-wasm")
     add_files("tests/wasm/*.c")
     add_includedirs(SRC, WASM3)
     add_defines(qjs_defines)
@@ -299,7 +300,7 @@ target("whale_wasm_test")
 target("whale_wasm_demo")
     set_kind("binary")
     set_rundir("$(projectdir)")
-    add_deps("whalejs_static", "WhaleJS-wasm")
+    add_deps("whalejs_static", "whalejs-wasm")
     add_files("examples/wasm.c")
     add_includedirs(SRC)
     add_defines(qjs_defines)
