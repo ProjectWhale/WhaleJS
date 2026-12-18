@@ -9440,3 +9440,104 @@ locals 78 → 50ms（node 26）。
 
 **用户的方向比我的猜测准。** 我花了两轮想在 wwx64 里做 int 提升，实测 207ms vs 125ms
 （更慢）；用户一句"生成 int 的 C 代码"直接指到 TCC 路径的 mirror，130→71ms。
+
+---
+
+# wasm 产物命名 + 三个独立根因（`affbe66` / `3ea416b` / `a372d5f`）
+
+## 1. `libWhaleJS-wasm.a` → `libwhalejs-wasm.a`（`affbe66`）
+
+用户指出"wasm 的插件构建文件名不合适，二者应该统一大小写"。引擎产物全是小写
+（`libwhalejs.a` / `whalejs.dll` / `whalejs.exe`），只有 wasm 扩展是
+`libWhaleJS-wasm.a`。target 名和 basename 都改成 `whalejs-wasm`。
+
+basename 仍与 `whalejs` 不同——**这才是 xmake 不把它从链接行上丢掉的原因**，
+大小写只是表象。
+
+顺带修了 `examples/wasm.c`：它用 `WebAssembly.instantiate(WebAssembly.compile(bytes))`
+同步取 `inst.exports`，但 `compile`/`instantiate` 在这里按契约返回 Promise
+（vite 依赖这个契约），所以 demo **在我改动之前就是坏的**
+（`cannot read property 'poke' of undefined`）。改成规范里的同步构造器
+`new WebAssembly.Module(bytes)` + `new WebAssembly.Instance(mod, imports)`，
+与 `tests/wasm/test_wasm.c` 一致。
+
+## 2. `get_array_el` 缺 deopt 检查（`3ea416b`）
+
+打包数组分支把元素内联读成 int32/float64，其余交给 `JS_WhaleObjValueNum`
+（无条件 `*deopt = 1; return 0;`），**但下一行没检查标志就用那个 0**。
+`get_field` 的 stable 路径一直有这条检查（`whale_jit.c:3870`，注释解释了为什么必须有）。
+
+今天不可观测成错答案——非数值元素的下一条指令正好是 step 调用、它也会 deopt。
+但这是**潜在的双重执行**：deopt 会让整个调用在解释器里重跑，编译体在标志被
+注意到之前做过的副作用会再来一次。
+
+## 3. memo 对"参数总在变"的纯函数是净损失（`a372d5f`）
+
+`temp/t_call.js`（20000 次 `f(r,1)`）：
+
+| 条件 | 时间 |
+|---|---|
+| 默认（memo 开） | **92ms** |
+| `WHALE_NO_MEMO=1` | **6ms** |
+| 纯解释器（`WHALE_JIT_HOT` 极高） | 3ms |
+
+`whale_memo_lookup` 是全表线性扫描，`whale_memo_insert` 在表满
+（`WHALE_MEMO_MAX=4096`）后每次调用都 `whale_memo_evict`（全表扫描 + free）。
+参数每次都不同的纯函数：每次调用扫 4096 条 + 淘汰 + malloc。
+
+但 memo 对 fib 是 **12 倍收益**（3ms vs 38ms），不能简单禁用。
+改成按窗口测命中率：`WHALE_MEMO_PROBE=256` 次 lookup 一个窗口，**且表已长到
+256 条才开始判**（还在长的表处于热身期，那时的 miss 说明不了什么）。
+命中率低于 1/4 就放弃：清 `whale_pure`（调用方本来就测这个）+ 摘掉表。
+
+**表不在那里释放。** 第一次实现是 `whale_memo_disable` 里直接 `whale_memo_free`，
+结果 `n=500` 稳定 SEGV：拿到 -1 的调用方还在这次调用的栈帧里，在它下面释放
+表就是崩。改成只摘指针，释放归 `whale_memo_discard`（bytecode 释放时）。
+
+`perftest/main.js:127` 强制 `WHALE_NO_MEMO=1`，所以基准测试**从来没暴露过这个 bug**。
+
+## 推翻的两个旧结论
+
+**`[deopt] flag=0` 不是 deopt。** `JS_WhaleDeoptNote` 无条件打印，名字误导——
+`flag=0` 是**正常返回**。props_diff 全程 `flag!=0` 的次数是 **0**，它的 22ms
+是纯执行开销，不是 deopt。之前"对象元素扫描每轮走 step"的判断对 props_diff 是错的。
+
+**`_wsc.fver` 每次调用重置，字段缓存永不命中。** `shallowEq` 每个字段读都是
+`if (fv[k] != fver || fs[k] != JS_WhaleObjShape(...)) { fp[k] = JS_WhaleObjFieldPtr(...); }`，
+而 `_wsc` 是 core 局部变量、每次调用 `fver=1`、`fv[]={0}`，条件恒真
+→ 12 次 `JS_WhaleObjFieldPtr`（含 `find_own_property` 线性扫描）/调用。
+但 `WHALE_NO_UNBOX=1` / `WHALE_GENERIC=1` 实测都是 24-25ms，**不是主因**。
+
+## 遗留
+
+1. **realistic 的根因仍在**：`sumPoints` 的 `points[i]` 被无条件当数值
+   （`whale_jit.c:10946` 写死 `WHALE_T_NUM`），元素是对象时每次调用都 deopt。
+   让 `get_array_el` 产 VAL 有两条同构先例会静默错答案：
+   VAL 槽号只有 4 bit（`WHALE_VAL_T(15)` 截断成槽 -1，`index.md:2594`）、
+   NUM/VAL 在 merge 点相遇选错侧 → 隔轮读旧值（`current.md:3383`）。
+2. props_diff 22ms vs node 3ms：`makeProps` 10ms（node 2ms）、`shallowEq` 24ms（node 4ms），
+   都是纯执行开销，具体热点未定位。
+3. bitops 在 wwx64 路径仍 123ms（TCC 路径 71ms）。
+
+## 验证
+
+| 项目 | 结果 |
+|---|---|
+| perftest 26 例 | 0 mismatch |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | ok |
+| 压测 63 例 | `ok=63 wrong=0 fallback=0` |
+| `tests/whale/*.js` 11 个（含新增 `memo-adaptive.js`） | 全过 |
+| `xmake run whale_wasm_demo` | 9 行导出全对 |
+| `xmake whale_pack` | zip 内 `lib/libwhalejs-wasm.a` 与 `libwhalejs.a` 并列 |
+
+## 教训
+
+**"名字"要当成契约读。** `JS_WhaleDeoptNote` 让我把 39801 次正常返回当成 deopt，
+整轮诊断方向错了。看到"看起来像 deopt"的日志，先确认它是不是无条件打印的。
+
+**基准测试的开关会藏 bug。** `WHALE_NO_MEMO=1` 让 perftest 一直跑在"memo 关"的
+条件下，而 memo 开时真实调用慢 15 倍。用环境变量绕过某个特性做基准，就得另外
+测那个特性本身。
+
+**释放时机比释放本身更容易错。** memo 表在"判定"处释放 → SEGV；只摘指针、
+交给原本的所有者 → 对。谁的栈帧还在用，谁就不能释放。
