@@ -9541,3 +9541,109 @@ basename 仍与 `whalejs` 不同——**这才是 xmake 不把它从链接行上
 
 **释放时机比释放本身更容易错。** memo 表在"判定"处释放 → SEGV；只摘指针、
 交给原本的所有者 → 对。谁的栈帧还在用，谁就不能释放。
+
+# <266> 对象数组的元素按"记录"进 JIT，不再按数值（realistic 42→32ms）
+
+## 起点：三个关于架构的问题
+
+用户问"你是不是在 C 到机器码之间加了个 IR？JS2C2 机器码似乎没这问题"，值得先
+把事实钉住：
+
+- **没有加 IR。** `src/whale_emit_x64.c:118-129` 明确记着这个方向被否决
+  （"never build IR on the side"）。链路是 JS 字节码 →(生成器实时吐 token)→
+  TinyCC 单遍解析 → 机器码，零 IR、零文本中间层。
+- 唯一的 IR 是 `src/whale_wwx64.c:1010-1025` 的 `WNode/WStmt` 语句缓存，只覆盖
+  double 域数值核心，**`get_field`/`get_array_el` 根本不在覆盖集里**（`default: return 0`）。
+- 平台可移植性没变差：TinyCC 自带 `arm64-gen.c`（`src/tcc/tcc.h:145`），wwx64 是
+  纯 x86-64 的可选加速层，`WHALE_WWX64=0` 退回 TCC。本轮只碰 TCC 生成器。
+
+结论：**慢的不是架构，是一个具体缺陷**。
+
+## 病灶
+
+`OP_get_array_el`（`whale_jit.c:10885`）的 packed-array 分支把元素**无条件**按数值读：
+
+```
+_wsv[1] = ap[0][i].tag == 8 ? ... : ap[0][i].tag == 0 ? ... : JS_WhaleObjValueNum(...)
+if (*deopt) return 0;      /* 元素是对象 → 每轮走这里 */
+```
+
+`JS_WhaleObjValueNum`（`quickjs.c:10653`）无条件 `*deopt = 1`。deopt flag=1 会重试 8 次
+（`quickjs.c:23588`），第 9 次 `b->whale_jit_entry = NULL` **永久退役**。
+
+实测（`WHALE_ENTER_COUNT=1`）：`sumPoints` 20000 次调用只进编译代码 **8 次**，
+25ms 纯解释器。编译开销 100% 白费。`sumPoints(64)` vs `sumNums(64)` = 163ms vs 14ms（11.6x）。
+
+## 修法：给元素加一个"记录"形态（不需要新机制）
+
+零件都是现成的：
+- `JS_WhaleArrGetVal(ctx, slot, idx, out_slot)`（`quickjs.c:10805`）取元素停槽，
+  非数字元素不失败。`OP_get_array_el2` 已在用。
+- `get_field` 消费 `WHALE_VAL_T(slot)` 走数值路径（`whale_jit.c:12475-12504`），
+  产出 `WHALE_T_NUM`，不用改。
+
+新增两个判据：
+1. `whale_feeds_obj_element` —— 该元素只作为 `get_field` 接收者、从不参与数值运算。
+2. `whale_loc_is_record_only` —— `var p = points[i]` 形状：元素存进局部，而该局部
+   在**整个函数体**里每次读都紧跟 `get_field`/`get_field2`，且没有第二次写。
+   第二个判据是必需的：`realistic` 用的就是这个形状，只做前向扫描会卡在 `put_loc`。
+
+## 一个正确性硬要求（差点静默错答案）
+
+**`whale_loop_shape_dirty = 1` 必须设。** `fold_obj_field_load` 的 steady state
+（`whale_jit.c:3932`）判定条件是 `fv[fc] == fver + 1`，**只按缓存槽号**，不看对象
+身份。而新分支每轮把**不同元素对象**放进同一槽 → steady state 会一直读第一个元素的字段。
+
+实测（去掉脏标记时）：`cold s1=28` / `hot s1=0`——编译代码跑了 396 次，一直读
+第 0 个元素的 `.x`。加上脏标记后 `JS_WhaleObjShape(ctx,1) != fs[0]` 每轮都比，
+换元素就被发现。
+
+`fs[]` 存的是 `whale_obj_key(p)`（`quickjs.c:10502`，普通对象返回**对象指针本身**），
+所以这个比较真的是身份比较，不是形状比较——这是它能发现"同一形状的不同对象"的原因。
+
+## 顺手修的既有 bug：ObjBuildStore 原型少一个参数
+
+`a[i] = { x: ..., y: ... }`（数组元素直接赋对象字面量）自某个版本起就编译不过：
+
+```
+[tokerr] failed at token 2348 of 3148
+whale jit: compile failed (gen_ok=1 at line 0)   ← gen_ok=1 = 生成器成功，TCC 报错
+```
+
+C 端定义（`quickjs.c:10429`）与头文件（`whale_jit.h:382`）都是 **8 参数**
+（`ctx, arr_slot, idx, obj_slot, atoms, n, nums, num_mask`），调用处
+（`whale_jit.c:7001`）也按 8 个发出，**但生成端的 extern 声明只写了 7 个**（漏了
+`atoms`），所以原型和调用差一个参数。
+
+**证明是既有的**：用改动前的旧产物 `whalejs1.exe` 跑同一脚本，报同样的失败。
+
+修法：`whale_jit.c:9123-9134` 补上 `int *atoms`。修完后 `rec_park`/`rec_inline`/
+`rec_two_arrays` 这些"数组存对象、再扫描"的用例全部进编译代码。
+
+## 验证
+
+| 项目 | 结果 |
+|---|---|
+| `sumPoints` 20000 次调用 | `WHALE_ENTRIES` 8 → **20399**，25ms → **10ms** |
+| `realistic` | 42ms → **32ms**，2 个编译失败消失 |
+| `props_diff` | 21-25ms，check 19999 不变 |
+| perftest 26 例（node 对照，repeat=3） | 0 mismatch，exit 0 |
+| 压测套件（新增 6 个记录用例） | 69 例 `wrong=0 fallback=0` |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | 全 ok |
+| `tests/whale/*.js` | 11 个全过 |
+| debug 构建（`--whale_debug=y`） | 同样 0 mismatch |
+| **三重对照**（node / JIT / `WHALE_JIT_HOT=1e9` 解释器） | `temp/valstress.js` 8 形状逐字节相同 |
+| TCC-only（`WHALE_WWX64=0`） | 同 JIT 输出相同 |
+
+`temp/valstress.js` 覆盖的形状：槽每轮换身份、两数组跨循环、字符串字段（读 `.length`）、
+嵌套记录 `p.inner.v`、同元素按反序读两次、元素逃逸进函数调用、元素又被当数值用。
+最后两个必须**不**被当记录——实测 `escaped` / `mixed` 与 node 一致。
+
+`temp/vsmut.js` 专测运行期换形状：`{x:"zz"}` → 得到 `3zz4567`，`{y:5}` → `NaN`，
+与 node 逐字相同（deopt 而不是编造答案）。
+
+## 还没做
+
+`realistic` 剩下的 32ms 已不在 `sumPoints` 上（单测 10ms）。热点转到
+`makeAccumulator` 的闭包调用和 `keyOf` 的字符串拼接，是另一条线。
+`bitops` 在 wwx64 路径 126ms vs TCC 71ms 仍未动。

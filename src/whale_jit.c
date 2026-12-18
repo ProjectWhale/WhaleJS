@@ -1053,6 +1053,155 @@ static int whale_call_argc_at(const uint8_t *pc, int len, int k, int *is_ctor)
         return -1;
     }
 }
+/* Does the local `loc` travel only as a record - read for fields, and never as
+   a number, a callee, an argument, or the value of a store?
+
+   This is what makes `var p = points[i]; s = s + p.x + p.y` an object element
+   rather than a numeric one. Without it the element read is compiled as a
+   number, the first object element deopts, and eight deopts retire the entry
+   for good - which is why `realistic` measured the interpreter.
+
+   Every read has to be the receiver of a field access, and nothing else may
+   write the local: a second store would let a different value in half way
+   through the loop, and a numeric use anywhere would make the parked element
+   read as 0. Refusing is the safe direction - the element then keeps the
+   numeric reading it has always had. */
+static int whale_loc_is_record_only(const uint8_t *pc, int len, int loc,
+                                    int self_pos)
+{
+    int q = 0;
+
+    /* A long body makes this quadratic (one scan per call site), and the shape
+       it recognises is a small hot loop anyway. */
+    if (len > 2000)
+        return 0;
+    while (q < len) {
+        int qo = (int)pc[q];
+        int qsz = whale_op_size_of(qo);
+        int r, nsz, no;
+
+        if (qsz <= 0 || q + qsz > len)
+            return 0;
+        if (whale_writes_local(qo, pc, q) == loc && q != self_pos)
+            return 0;
+        /* get_loc0_loc1 reads two locals and names only the pair, so a read
+           through it cannot be attributed - refuse. */
+        if (qo == OP_get_loc0_loc1)
+            return 0;
+        r = -1;
+        if (qo >= OP_get_loc0 && qo <= OP_get_loc3)
+            r = qo - OP_get_loc0;
+        else if (qo == OP_get_loc8)
+            r = (int)pc[q + 1];
+        else if (qo == OP_get_loc)
+            r = (int)whale_get_u16(pc + q + 1);
+        if (r == loc) {
+            nsz = qsz;
+            if (q + nsz >= len)
+                return 0;
+            no = (int)pc[q + nsz];
+            if (no != OP_get_field && no != OP_get_field2)
+                return 0;
+        }
+        q += qsz;
+    }
+    return 1;
+}
+
+/* Is the value this instruction leaves on the stack used only as the *object*
+   of a property read - `get_arg0 p; get_field x` for `p.x` - and nowhere as a
+   number on the way there?
+
+   `above` counts the entries stacked on top of ours, so the entry at
+   `above == 0` is the one a `get_field` / `get_field2` reads as its receiver.
+   Anything that reaches down to our entry (`np > above`: an arithmetic or
+   comparison operand, a drop, a transform that overwrites the slot) proves it
+   is not merely an object and refuses, as does a call that takes it as callee
+   or argument. Branches, returns, throws and the end of the code refuse too:
+   what merges at a jump target is not what a linear scan sees.
+
+   The one store that is followed rather than refused is `put_loc N` with the
+   value in hand: the local then has to be record-only for the whole body (see
+   whale_loc_is_record_only), which is the `var p = points[i]` shape - the
+   element is parked in a local and read for fields from there.
+
+   Refusing is the safe direction - the value then keeps whatever type the
+   existing classifier gave it, and an object use of a number deopts instead of
+   computing something wrong. */
+static int whale_feeds_obj_element(const uint8_t *pc, int len, int pos, int sz)
+{
+    int k = pos + sz;
+    int n = 0;
+    int above = 0;      /* stack entries pushed on top of our value */
+
+    while (k < len && n < 20) {
+        int o = (int)pc[k];
+        int s, np, npu, store;
+
+        if (o == OP_get_field || o == OP_get_field2) {
+            if (above == 0)
+                return 1;   /* ours is the object this read applies to */
+        } else if (whale_is_call_op(o)) {
+            int is_ctor = 0;
+            int argc = whale_call_argc_at(pc, len, k, &is_ctor);
+            int callee_up;
+
+            if (argc < 0)
+                return 0;
+            /* `new F(...)` is `get F; dup; <args>; call_constructor`, so its
+               callee sits one slot higher than a plain call's. */
+            callee_up = argc + (is_ctor ? 1 : 0);
+            if (above <= callee_up)
+                return 0;   /* ours is the callee or one of the arguments */
+            /* the call drops its callee and arguments, pushes one result */
+            above -= is_ctor ? argc + 1 : argc;
+            s = whale_op_size_of(o);
+            if (s <= 0)
+                return 0;
+            k += s;
+            n++;
+            continue;
+        } else {
+            switch (o) {
+            /* A method call's receiver is read by call_method, not by a field
+               read; and the path past a branch is not provable. */
+            case OP_call_method: case OP_tail_call_method:
+            case OP_tail_call:
+            case OP_goto: case OP_goto8: case OP_goto16:
+            case OP_if_true: case OP_if_true8:
+            case OP_if_false: case OP_if_false8:
+            case OP_return: case OP_return_undef:
+            case OP_throw: case OP_throw_error:
+            case OP_gosub: case OP_ret: case OP_catch:
+                return 0;
+            default:
+                break;
+            }
+        }
+        /* `var p = <element>`: the element goes into a local, and every use of
+           that local is a field read. That is a record, not a number - check
+           the local's whole lifetime before believing it. */
+        s = whale_op_size_of(o);
+        if (s <= 0)
+            return 0;
+        store = whale_store_local(pc, len, k, s);
+        if (store >= 0 && above == 0)
+            return whale_loc_is_record_only(pc, len, store, k);
+        JS_WhaleOpArity(o, &np, &npu);
+        if (np < 0 || npu < 0)
+            return 0;
+        /* Reaching our entry means it is consumed here - as an arithmetic or
+           comparison operand, or overwritten by the result. put_field /
+           define_field pop two, so this also refuses when ours is the
+           receiver or the value of a store. */
+        if (np > above)
+            return 0;
+        above += npu - np;
+        k += s;
+        n++;
+    }
+    return 0;
+}
 static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
 {
     int k = pos + sz;
@@ -8975,6 +9124,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("arr_slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("idx"); wt(',');
         wk(JS_WK_INT); wt_id("obj_slot"); wt(',');
+        /* The atom list is `const int *` in the C declaration; the generated
+           unit spells it `int *` like every other list it passes, which TCC
+           accepts. It used to be missing here altogether - the call at the
+           fused `a[i] = { ... }` site has always passed it, so the prototype
+           and the call disagreed by one argument and TinyCC refused the whole
+           unit ("[tokerr] failed at token ..."). Every function that stored
+           an object literal straight into an array element stayed on the
+           interpreter because of it. */
+        wk(JS_WK_INT); wt('*'); wt_id("atoms"); wt(',');
         wk(JS_WK_INT); wt_id("n"); wt(',');
         wk(JS_WK_DOUBLE); wt('*'); wt_id("nums"); wt(',');
         wk(JS_WK_UNSIGNED); wt_id("num_mask"); wt(')'); wt(';');
@@ -10899,6 +11057,37 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 /* A packed array: the elements are JSValue, so the value is read
                    inline exactly as an object field is. */
                 if (WHALE_IS_ARR(ta)) {
+                    /* `points[i].x` - the element is only ever the receiver of a
+                       field read and never a number. Reading it as one deopts on
+                       the first object element, and a deopt retires the whole
+                       function, so an array of objects stayed on the interpreter
+                       for good. The criterion is what makes parking it sound:
+                       anything that would use the value as a number refuses. */
+                    if (whale_type_is_num(tb) && whale_objs < WHALE_CALL_BASE &&
+                        whale_feeds_obj_element(pc, len, pos, sz)) {
+                        int vs = whale_objs++;
+
+                        {
+                            int fm = fold_mark();
+
+                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrGetVal"); wt('(');
+                            wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
+                            fold_inline(sp - 1); wt(','); wt_int(vs); wt(')'); wt(')'); wt('{');
+                            wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                            fold_commit(fm);
+                        }
+                        /* The slot names a different element every iteration, and
+                           the field cache's steady state keys on the slot alone -
+                           it would answer the first element's field for ever
+                           (measured: 28 then 0 for a loop over {x:k}). Dirtying
+                           the loop's shape proof keeps the shape check on every
+                           later read of a VAL, which is what notices the swap. */
+                        whale_loop_shape_dirty = 1;
+                        cur[var_count + sp - 2] = WHALE_VAL_T(vs);
+                        sp--;
+                        break;
+                    }
                     if (!whale_type_is_num(tb))
                         { whale_out_line = __LINE__; goto out; }
                     os = WHALE_OBJ_SLOT(ta);
