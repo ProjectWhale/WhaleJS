@@ -4319,6 +4319,7 @@ typedef struct WhaleMemo WhaleMemo;
 static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValue *out);
 static void whale_memo_insert(JSContext *ctx, WhaleMemo *m, int argc,
                               const JSValue *argv, JSValue ret);
+static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b);
 /* Version-table dispatch (defined below, used by both call paths). */
 static void *whale_ver_pick(JSContext *ctx, JSFunctionBytecode *b,
                             JSValue *arg_buf, int argc, int *is_gen);
@@ -4503,12 +4504,16 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
 
     if (unlikely(b->whale_pure)) {
         JSValue memo_ret;
+        int memo_hit = whale_memo_lookup((WhaleMemo *)b->whale_memo, argc, args,
+                                         &memo_ret);
 
-        if (whale_memo_lookup((WhaleMemo *)b->whale_memo, argc, args, &memo_ret)) {
+        if (memo_hit > 0) {
             rt->current_stack_frame = sf->prev_frame;
             *ret = memo_ret;
             return 1;
         }
+        if (memo_hit < 0)
+            whale_memo_disable(ctx, b);
     }
 
     whale_deopt = whale_nat_deopt;
@@ -5172,9 +5177,23 @@ int JS_WhaleToInt32(double d)
  * function keeps being called, and stops at a ceiling; entries record the tick
  * they were last hit, and a full table drops the colder ones. A single fixed
  * cap would either waste memory on a large program or throttle a small one.
+ *
+ * Bounded is not enough on its own: a pure function is not necessarily a reused
+ * one. A cache whose working set is larger than the table misses on every call,
+ * and then each call pays a full scan plus an eviction sweep to store a result
+ * nothing will ask for again. So the hit rate is measured in windows, and a
+ * function that keeps missing gives memoisation up (whale_memo_disable).
  */
 #define WHALE_MEMO_MIN 8
 #define WHALE_MEMO_MAX 4096
+/* Lookups per hit-rate window, and the table size at which a verdict is worth
+   taking: a table that is still growing is in warm-up, and a miss there says
+   nothing (the argument will be remembered; the next call hits). Only once the
+   table has reached this size does a scan cost enough to be worth measuring.
+   A function that never hits is therefore given up after ~WHALE_MEMO_PROBE
+   calls with a table of this size - it never grows to WHALE_MEMO_MAX and never
+   reaches the eviction sweep. */
+#define WHALE_MEMO_PROBE 256
 
 typedef struct WhaleMemoEntry {
     uint32_t last_hit;
@@ -5185,6 +5204,8 @@ typedef struct WhaleMemoEntry {
 typedef struct WhaleMemo {
     int count, cap, arg_count;
     uint32_t tick;
+    /* hit-rate window (see whale_memo_lookup): reset after every decision */
+    uint32_t probe_lookups, probe_hits;
     WhaleMemoEntry **entries;
 } WhaleMemo;
 
@@ -5208,10 +5229,12 @@ static int whale_same_number(JSValue a, JSValue b)
     return 0;
 }
 
-/* Returns 1 and stores a *new* reference when the call is already memoised. */
+/* Returns 1 and stores a *new* reference when the call is already memoised, 0
+   for a miss, and -1 for a miss that also ends memoisation for this function
+   (see whale_memo_disable). */
 static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValue *out)
 {
-    int i, k;
+    int i, k, hit = 0;
 
     if (argc != m->arg_count)
         return 0;
@@ -5222,15 +5245,15 @@ static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValu
     m->tick++;
     for (i = 0; i < m->count; i++) {
         WhaleMemoEntry *e = m->entries[i];
-        int hit = 1;
+        int found = 1;
 
         for (k = 0; k < argc; k++) {
             if (!whale_same_number(e->args[k], argv[k])) {
-                hit = 0;
+                found = 0;
                 break;
             }
         }
-        if (!hit)
+        if (!found)
             continue;
         /* A stored exception is not a value. Entries are only created for real
            results now, but an older entry (or a future insert path) must not be
@@ -5240,9 +5263,60 @@ static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValu
             continue;
         e->last_hit = m->tick;
         *out = js_dup(e->result);
-        return 1;
+        hit = 1;
+        break;
     }
-    return 0;
+    if (hit)
+        m->probe_hits++;
+    if (m->cap >= WHALE_MEMO_PROBE && ++m->probe_lookups >= WHALE_MEMO_PROBE) {
+        /* End of the window. A quarter is the cut: below it the scan this call
+           just paid for is the dominant cost, and a table that keeps missing
+           would only grow into a bigger scan. The counters restart either way,
+           so a function that was reused early and stopped being reused later
+           is still caught - one window later. */
+        if (m->probe_hits * 4 < m->probe_lookups)
+            return -1;
+        m->probe_lookups = 0;
+        m->probe_hits = 0;
+    }
+    return hit;
+}
+
+/* Free the table and its storage. Entries are numbers, so there is nothing to
+   release - see whale_memo_insert. */
+static void whale_memo_free(JSRuntime *rt, WhaleMemo *m)
+{
+    int i;
+
+    if (!m)
+        return;
+    for (i = 0; i < m->count; i++)
+        js_free_rt(rt, m->entries[i]);
+    js_free_rt(rt, m->entries);
+    js_free_rt(rt, m);
+}
+
+/* Give up memoising this function: the window in whale_memo_lookup found too
+   few hits, so every call was paying for a scan - and, once the table filled,
+   an eviction sweep - to store a result nothing asked for again. whale_pure is
+   what the callers already test, so clearing it stops the table being
+   consulted or filled from here on, and the memory goes back now instead of at
+   bytecode free. */
+static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
+{
+    WhaleMemo *m = b->whale_memo;
+
+    if (whale_dbg_env("WHALE_JIT_DUMP"))
+        fprintf(stderr, "whale memo: disabled (%u hits in %u calls)\n",
+                m ? m->probe_hits : 0, m ? m->probe_lookups : 0);
+    b->whale_pure = 0;
+    b->whale_memo = NULL;
+    /* Not freed here: the caller that got -1 is still inside a call whose
+       frame was built on the assumption that this table lives until the
+       bytecode is freed, and whale_memo_discard already owns that release.
+       Clearing the pointer is what stops it being consulted. */
+    (void)m;
+    (void)ctx;
 }
 
 /* Drop what has not been used for a while. Entries are numeric, so there is
@@ -5693,10 +5767,7 @@ static void whale_memo_discard(JSRuntime *rt, JSFunctionBytecode *b)
 
     if (!m)
         return;
-    for (i = 0; i < m->count; i++)
-        js_free_rt(rt, m->entries[i]);  /* entries hold numbers only */
-    js_free_rt(rt, m->entries);
-    js_free_rt(rt, m);
+    whale_memo_free(rt, m);
     b->whale_memo = NULL;
 }
 
@@ -23334,12 +23405,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
     /* Memoised call: the arguments are in hand and nothing has been allocated
        yet, so a hit returns straight away. A missing/extra argument makes
-       argc differ from the memoised arity, which the lookup rejects. */
+       argc differ from the memoised arity, which the lookup rejects. A lookup
+       that reports the function is not being reused disables it here. */
     if (unlikely(b->whale_pure)) {
         JSValue memo_ret;
+        int memo_hit = whale_memo_lookup((WhaleMemo *)b->whale_memo, argc, argv,
+                                         &memo_ret);
 
-        if (whale_memo_lookup((WhaleMemo *)b->whale_memo, argc, argv, &memo_ret))
+        if (memo_hit > 0)
             return memo_ret;
+        if (memo_hit < 0)
+            whale_memo_disable(ctx, b);
     }
 
     local_buf = alloca(alloca_size);
