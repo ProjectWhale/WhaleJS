@@ -349,6 +349,16 @@ typedef struct JSClass {
     const JSClassExoticMethods *exotic;
 } JSClass;
 
+/* JIT small-integer concatenation cache entry: (left atom, right int) -> string.
+   Values are owned by the runtime and released by JS_WhaleConcatCacheFree. */
+#define WHALE_CAT_CACHE 64
+typedef struct WhaleCatEntry {
+    int32_t left_atom;
+    int32_t right_int;
+    JSValue value;
+} WhaleCatEntry;
+/* Size of JSRuntime.whale_vr_expect (the slot number baked into generated code). */
+#define WHALE_VR_EXPECT_MAX 64
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
@@ -455,6 +465,13 @@ struct JSRuntime {
 #define WHALE_OBJ_FREE_DEPTH 64
     JSObject *whale_obj_free;
     uint8_t whale_obj_free_n;
+    /* JIT caches, per-runtime so runtimes never share them. */
+    WhaleCatEntry whale_cat_cache[WHALE_CAT_CACHE];
+    int whale_cat_n;
+    /* Speculative-inline guard table: expected callee pointers, indexed by the
+       slot number baked into generated code (JS_WhaleVrExpectAdd). */
+    void *whale_vr_expect[WHALE_VR_EXPECT_MAX];
+    int whale_vr_expect_n;
 };
 
 typedef struct JSStackFrame {
@@ -3755,13 +3772,21 @@ int JS_WhalePollInterrupt(JSContext *ctx)
    fraction of the work it thinks it did - with a correct check value and no other
    sign. So the total is printed at exit under WHALE_ENTER_COUNT, and perftest
    shows it next to the time. */
+#ifdef CONFIG_ATOMICS
+static _Atomic long whale_entry_total;
+#define whale_entry_total_inc() atomic_fetch_add(&whale_entry_total, 1)
+#define whale_entry_total_load() atomic_load(&whale_entry_total)
+#else
 static long whale_entry_total;
+#define whale_entry_total_inc() (whale_entry_total++)
+#define whale_entry_total_load() (whale_entry_total)
+#endif
 static int whale_entry_registered;
 static int whale_entry_probed;
 
 static void whale_entry_at_exit(void)
 {
-    fprintf(stderr, "WHALE_ENTRIES n=%ld\n", whale_entry_total);
+    fprintf(stderr, "WHALE_ENTRIES n=%ld\n", whale_entry_total_load());
 }
 
 extern char *getenv(const char *);
@@ -3771,7 +3796,7 @@ void JS_WhaleDeoptNote(JSContext *ctx, int flag)
 
     (void)ctx;
     (void)flag;
-    whale_entry_total++;
+    whale_entry_total_inc();
     if (!whale_entry_registered) {
         /* Probe once. This runs on every compiled-call return; before the
            probe flag, the getenv ran on every one of them - a million calls
@@ -3799,9 +3824,9 @@ void JS_WhaleDeoptNote(JSContext *ctx, int flag)
             fb = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
         if (fb)
             fprintf(stderr, "[deopt] call=%ld flag=%d len=%d argc=%d\n",
-                    whale_entry_total, flag, fb->byte_code_len, fb->arg_count);
+                    whale_entry_total_load(), flag, fb->byte_code_len, fb->arg_count);
         else
-            fprintf(stderr, "[deopt] call=%ld flag=%d\n", whale_entry_total, flag);
+            fprintf(stderr, "[deopt] call=%ld flag=%d\n", whale_entry_total_load(), flag);
     }
 }
 
@@ -4750,33 +4775,32 @@ JS_EXTERN JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx)
    hold the exact function the call site was compiled against? The expected
    pointer comes from the compile-time registration table (index `slot`), so
    the generated code never spells a pointer literal. */
-static void *whale_vr_expect[64];
-static int whale_vr_expect_n;
-
-int JS_WhaleVrExpectAdd(void *fn)
+int JS_WhaleVrExpectAdd(JSContext *ctx, void *fn)
 {
-    if (whale_vr_expect_n >= 64)
+    JSRuntime *rt = ctx->rt;
+
+    if (rt->whale_vr_expect_n >= WHALE_VR_EXPECT_MAX)
         return -1;
-    whale_vr_expect[whale_vr_expect_n] = fn;
-    return whale_vr_expect_n++;
+    rt->whale_vr_expect[rt->whale_vr_expect_n] = fn;
+    return rt->whale_vr_expect_n++;
 }
 
 int JS_WhaleVarRefIsFn(JSContext *ctx, void *var_refs, int idx, int expect_slot)
 {
+    JSRuntime *rt = ctx->rt;
     JSVarRef **vrs = (JSVarRef **)var_refs;
     JSVarRef *vr;
     JSValue v;
 
-    (void)ctx;
     if (!vrs || idx < 0 || idx >= 4 || expect_slot < 0 ||
-        expect_slot >= whale_vr_expect_n)
+        expect_slot >= rt->whale_vr_expect_n)
         return 0;
     vr = vrs[idx];
     if (!vr || !vr->pvalue)
         return 0;
     v = *vr->pvalue;
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
-        JS_VALUE_GET_PTR(v) == whale_vr_expect[expect_slot] &&
+        JS_VALUE_GET_PTR(v) == rt->whale_vr_expect[expect_slot] &&
         JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION;
 }
 
@@ -5774,10 +5798,10 @@ static void whale_memo_discard(JSRuntime *rt, JSFunctionBytecode *b)
 /* Set by the generator: 1 when the function it just emitted never reads a
    global, i.e. its result depends only on its arguments. Mirrors whale_gen_ok
    (owned by src/tcc/whale_tcc_iface.c). */
-extern int whale_gen_pure;
-extern int whale_gen_objs;
-extern int whale_gen_self_ref;
-extern int whale_assume_self;
+extern _Thread_local int whale_gen_pure;
+extern _Thread_local int whale_gen_objs;
+extern _Thread_local int whale_gen_self_ref;
+extern _Thread_local int whale_assume_self;
 
 /* Tier-2 recompile attempt. Same compile function as tier 1 (hotter content
    plugs in later behind its own flag); only the bookkeeping differs: tier 1
@@ -21235,14 +21259,6 @@ int JS_WhaleObjToBool(JSContext *ctx, int slot)
 
    Nothing here is a general memo: the key is (left atom, right integer) and the
    value is the interned result string, so a hit costs a compare and a dup. */
-#define WHALE_CAT_CACHE 64
-typedef struct WhaleCatEntry {
-    int32_t left_atom;
-    int32_t right_int;
-    JSValue value;              /* owned: a string, released with the runtime */
-} WhaleCatEntry;
-static WhaleCatEntry whale_cat_cache[WHALE_CAT_CACHE];
-static int whale_cat_n;
 
 /* `atom_string + small_int`, cached by (atom, int).
 
@@ -21256,6 +21272,7 @@ static int whale_cat_n;
    only the repeat is cached. Returns 1 with the result parked in out_slot. */
 int JS_WhaleConcatAtomInt(JSContext *ctx, int atom, int b_slot, int out_slot)
 {
+    JSRuntime *rt = ctx->rt;
     JSValue *slots = whale_frame_obj_slots(ctx);
     JSValue b = slots[b_slot];
     int ri, k;
@@ -21265,14 +21282,14 @@ int JS_WhaleConcatAtomInt(JSContext *ctx, int atom, int b_slot, int out_slot)
     ri = JS_VALUE_GET_INT(b);
     if (ri < 0 || ri > 4096)
         return 0;                       /* keep the key space tiny */
-    for (k = 0; k < whale_cat_n; k++) {
-        if (whale_cat_cache[k].left_atom == atom &&
-            whale_cat_cache[k].right_int == ri) {
-            JS_WhaleObjSlot(ctx, out_slot, js_dup(whale_cat_cache[k].value));
+    for (k = 0; k < rt->whale_cat_n; k++) {
+        if (rt->whale_cat_cache[k].left_atom == atom &&
+            rt->whale_cat_cache[k].right_int == ri) {
+            JS_WhaleObjSlot(ctx, out_slot, js_dup(rt->whale_cat_cache[k].value));
             return 1;
         }
     }
-    if (whale_cat_n < WHALE_CAT_CACHE) {
+    if (rt->whale_cat_n < WHALE_CAT_CACHE) {
         /* Miss: do the real thing once and remember it. js_add_slow reads its
            operands at sp[-2]/sp[-1] and leaves the result at sp[-2]. */
         JSValue v[4];
@@ -21287,10 +21304,10 @@ int JS_WhaleConcatAtomInt(JSContext *ctx, int atom, int b_slot, int out_slot)
             JS_FreeValue(ctx, v[2]);
             return 0;
         }
-        whale_cat_cache[whale_cat_n].left_atom = atom;
-        whale_cat_cache[whale_cat_n].right_int = ri;
-        whale_cat_cache[whale_cat_n].value = js_dup(v[2]);
-        whale_cat_n++;
+        rt->whale_cat_cache[rt->whale_cat_n].left_atom = atom;
+        rt->whale_cat_cache[rt->whale_cat_n].right_int = ri;
+        rt->whale_cat_cache[rt->whale_cat_n].value = js_dup(v[2]);
+        rt->whale_cat_n++;
         JS_WhaleObjSlot(ctx, out_slot, v[2]);
         return 1;
     }
@@ -21311,19 +21328,20 @@ int JS_WhaleConcatAtomInt(JSContext *ctx, int atom, int b_slot, int out_slot)
 int JS_WhaleObjDefineConcat(JSContext *ctx, int obj_slot, int field_atom,
                             int prefix_atom, int str_slot, double v)
 {
+    JSRuntime *rt = ctx->rt;
     int ri = (int)v;
     int k;
 
     if (v != (double)ri || ri < 0 || ri > 4096)
         return 0;
-    for (k = 0; k < whale_cat_n; k++) {
-        if (whale_cat_cache[k].left_atom == prefix_atom &&
-            whale_cat_cache[k].right_int == ri) {
-            JS_WhaleObjSlot(ctx, str_slot, js_dup(whale_cat_cache[k].value));
+    for (k = 0; k < rt->whale_cat_n; k++) {
+        if (rt->whale_cat_cache[k].left_atom == prefix_atom &&
+            rt->whale_cat_cache[k].right_int == ri) {
+            JS_WhaleObjSlot(ctx, str_slot, js_dup(rt->whale_cat_cache[k].value));
             return JS_WhaleObjDefineValue(ctx, obj_slot, field_atom, str_slot);
         }
     }
-    if (whale_cat_n < WHALE_CAT_CACHE) {
+    if (rt->whale_cat_n < WHALE_CAT_CACHE) {
         JSValue a = JS_AtomToValue(ctx, prefix_atom);
         JSValue b = JS_NewFloat64(ctx, v);
         JSValue vv[4];
@@ -21340,10 +21358,10 @@ int JS_WhaleObjDefineConcat(JSContext *ctx, int obj_slot, int field_atom,
             JS_FreeValue(ctx, vv[2]);
             return 0;
         }
-        whale_cat_cache[whale_cat_n].left_atom = prefix_atom;
-        whale_cat_cache[whale_cat_n].right_int = ri;
-        whale_cat_cache[whale_cat_n].value = js_dup(vv[2]);
-        whale_cat_n++;
+        rt->whale_cat_cache[rt->whale_cat_n].left_atom = prefix_atom;
+        rt->whale_cat_cache[rt->whale_cat_n].right_int = ri;
+        rt->whale_cat_cache[rt->whale_cat_n].value = js_dup(vv[2]);
+        rt->whale_cat_n++;
         JS_WhaleObjSlot(ctx, str_slot, vv[2]);
         return JS_WhaleObjDefineValue(ctx, obj_slot, field_atom, str_slot);
     }
@@ -21420,9 +21438,9 @@ void JS_WhaleConcatCacheFree(JSRuntime *rt)
 {
     int k;
 
-    for (k = 0; k < whale_cat_n; k++)
-        JS_FreeValueRT(rt, whale_cat_cache[k].value);
-    whale_cat_n = 0;
+    for (k = 0; k < rt->whale_cat_n; k++)
+        JS_FreeValueRT(rt, rt->whale_cat_cache[k].value);
+    rt->whale_cat_n = 0;
 }
 
 /* ---- exception handling ---------------------------------------------------

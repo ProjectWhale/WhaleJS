@@ -42,6 +42,7 @@
 #include <string.h>
 
 #include "whalejs.h"
+#include "whale_jit_lock.h"
 
 /* Runtime helpers, defined in whale_wasm_rt.c. Declared here with their real
    signatures so the registration below can take their addresses. */
@@ -3561,10 +3562,10 @@ static void emit_function(void *unused)
  * is expected to iterate until that fixpoint is reached.
  *
  * Returns 1 when the body was emitted and parsed. */
-int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len,
-                          int nparams, const int *params,
-                          int nresults, const int *results,
-                          void *mod_ctx, int func_index)
+static int whale_wasm_translate_impl(const char *name, const uint8_t *body, size_t body_len,
+                                     int nparams, const int *params,
+                                     int nresults, const int *results,
+                                     void *mod_ctx, int func_index)
 {
     void *fn = NULL;
     int i;
@@ -3698,4 +3699,18 @@ int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len
     if (whale_wasm_c_dbg())
         fprintf(stderr, "[wasm-c] %s translated\n", name);
     return 1;
+}
+
+int JS_WhaleWasmTranslate(const char *name, const uint8_t *body, size_t body_len,
+                          int nparams, const int *params,
+                          int nresults, const int *results,
+                          void *mod_ctx, int func_index)
+{
+    int ok;
+
+    JS_WhaleJitLock();
+    ok = whale_wasm_translate_impl(name, body, body_len, nparams, params,
+                                   nresults, results, mod_ctx, func_index);
+    JS_WhaleJitUnlock();
+    return ok;
 }

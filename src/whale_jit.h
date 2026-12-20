@@ -447,7 +447,7 @@ JS_EXTERN int JS_WhaleCallValue(JSContext *ctx, int func_slot, int argc, int arg
    its table index travels in the generated code. */
 int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
                            void **fn_out, JSWhaleFuncInfo *out);
-int JS_WhaleVrExpectAdd(void *fn);
+int JS_WhaleVrExpectAdd(JSContext *ctx, void *fn);
 JS_EXTERN int JS_WhaleVarRefIsFn(JSContext *ctx, void *var_refs, int idx, int expect_slot);
 /* The storage cell of closure slot `idx`: get_var_ref/put_var_ref become
    tag-checked loads and stores through it (zero helper calls per access). */

@@ -12,11 +12,76 @@
 #include <string.h>
 #include <stdarg.h>
 
+#include "cutils.h"
 #include "quickjs.h"
 #include "whale_dbg.h"
 #include "whale_jit.h"
 #include "whalejs.h"
+#include "whale_jit_lock.h"
 
+/* ---- process-global JIT compile lock -----------------------------------
+   TinyCC's state and the generator's scratch buffers are process-global
+   singletons, so every public entry that touches them is serialized here. The
+   lock is recursive: an entry may call a lower-level entry on the same thread.
+   in_compile is per-thread and rejects a nested compile attempt, which the
+   single TCCState cannot support. */
+static _Thread_local int whale_jit_lock_depth;
+static _Thread_local int whale_jit_in_compile;
+
+#if JS_HAVE_THREADS
+static js_mutex_t whale_jit_lock_mutex;
+static js_once_t whale_jit_lock_once = JS_ONCE_INIT;
+
+static void whale_jit_lock_init(void)
+{
+    js_mutex_init(&whale_jit_lock_mutex);
+}
+
+void JS_WhaleJitLock(void)
+{
+    js_once(&whale_jit_lock_once, whale_jit_lock_init);
+    if (whale_jit_lock_depth++ == 0)
+        js_mutex_lock(&whale_jit_lock_mutex);
+}
+
+void JS_WhaleJitUnlock(void)
+{
+    if (--whale_jit_lock_depth == 0)
+        js_mutex_unlock(&whale_jit_lock_mutex);
+}
+#else
+void JS_WhaleJitLock(void)
+{
+    whale_jit_lock_depth++;
+}
+
+void JS_WhaleJitUnlock(void)
+{
+    whale_jit_lock_depth--;
+}
+#endif
+
+int JS_WhaleJitCompileEnter(void)
+{
+    JS_WhaleJitLock();
+    if (whale_jit_in_compile) {
+        JS_WhaleJitUnlock();
+        return 0;
+    }
+    whale_jit_in_compile = 1;
+    return 1;
+}
+
+void JS_WhaleJitCompileLeave(void)
+{
+    whale_jit_in_compile = 0;
+    JS_WhaleJitUnlock();
+}
+
+int JS_WhaleJitInCompile(void)
+{
+    return whale_jit_in_compile;
+}
 #ifdef WHALE_JIT_AVAILABLE
 #include "libtcc.h"
 
@@ -42,10 +107,10 @@ void JS_WhaleTokCommit(int *tok, double *num, int n);
    comes out does not mean what the generator said - it has to be a refusal,
    not a compile. Cleared by JS_WhaleTokSink(). */
 int  JS_WhaleTokSinkOverflowed(void);
-extern int whale_tok_active;   /* owned by the TinyCC-side file */
-extern int whale_gen_ok;       /* set by whale_gen_cb, read by the interface */
-extern int whale_gen_pure;     /* 0 once a global read is emitted (no memoising) */
-extern int whale_gen_objs;     /* object slots the emitted function uses (0 = none) */
+extern _Thread_local int whale_tok_active;   /* owned by the TinyCC-side file */
+extern _Thread_local int whale_gen_ok;       /* set by whale_gen_cb, read by the interface */
+extern _Thread_local int whale_gen_pure;     /* 0 once a global read is emitted (no memoising) */
+extern _Thread_local int whale_gen_objs;     /* object slots the emitted function uses (0 = none) */
 int JS_WhaleCompileTokens(struct TCCState *s, void (*emit)(void *), void *emit_ctx);
 
 /* WhaleJS services implemented in quickjs.c. The generated code only *names*
@@ -128,7 +193,7 @@ static uint32_t whale_get_u16(const uint8_t *p)
 /* implemented inside the TinyCC translation unit (src/tcc/whale_tcc_iface.c) */
 int JS_WhaleTccProbe(void);
 void JS_WhaleTokPush(int t, double val);
-extern int whale_tok_active;   /* owned by the TinyCC-side file */
+extern _Thread_local int whale_tok_active;   /* owned by the TinyCC-side file */
 int JS_WhaleCompileTokens(struct TCCState *s, void (*emit)(void *), void *emit_ctx);
 /* skip the CRT libraries for this state (iface); the JIT registers every
    external it needs as a host symbol instead */
@@ -611,11 +676,11 @@ static int whale_is_call_op(int op)
 /* How a closure slot that feeds a call is read - see the note where it is
    defined (whale_tcc_iface.c). The engine compiles both readings when a
    function needs it, so this is set by the caller rather than sniffed here. */
-extern int whale_assume_self;
+extern _Thread_local int whale_assume_self;
 /* 1 when this compilation put a "is this closure slot this function?" check in
    the entry, i.e. when the two readings above actually differ for this
    function. That is what tells the engine a second compilation is worth it. */
-int whale_gen_self_ref = 0;
+_Thread_local int whale_gen_self_ref = 0;
 
 /* Does this instruction push a literal or a variable read? Used only to look a
    few instructions ahead for the `f(a, b)` shape. */
@@ -13958,7 +14023,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             whale_vr_info[idx].is_normal &&
                             whale_vr_info[idx].var_count == 0 &&
                             whale_vr_info[idx].arg_count <= 4) {
-                            int gi = JS_WhaleVrExpectAdd(fn);
+                            int gi = JS_WhaleVrExpectAdd(ctx, fn);
 
                             if (gi >= 0) {
                                 whale_vr_fn[idx] = fn;
@@ -16693,7 +16758,7 @@ int JS_WhaleRenderStream(const int *tok, const double *num, int n, char **out);
 void JS_WhaleRenderFree(char *p);
 
 /* Defined below, next to the failure accounting that owns it. */
-static int whale_jit_speculative;
+static _Thread_local int whale_jit_speculative;
 /* Report what the last compilation's sink collected, once. Called on the
    failure path only, so a successful compile costs nothing. */
 static void whale_tcc_error_report(const char *unit)
@@ -16862,20 +16927,29 @@ int JS_WhaleGetLastJitFailure(char *buf, int len)
     if (!buf || len <= 0)
         return 0;
     buf[0] = '\0';
-    if (!whale_jit_last_failure[0])
+    JS_WhaleJitLock();
+    if (!whale_jit_last_failure[0]) {
+        JS_WhaleJitUnlock();
         return 0;
+    }
     n = (int)strlen(whale_jit_last_failure);
     if (n >= len)
         n = len - 1;
     memcpy(buf, whale_jit_last_failure, (size_t)n);
     buf[n] = '\0';
+    JS_WhaleJitUnlock();
     return n;
 }
 
 /* How many compiles have failed so far in this process. */
 int JS_WhaleJitFailureCount(void)
 {
-    return whale_jit_fail_count;
+    int n;
+
+    JS_WhaleJitLock();
+    n = whale_jit_fail_count;
+    JS_WhaleJitUnlock();
+    return n;
 }
 
 /* Withdraw the most recent failure.
@@ -16890,15 +16964,17 @@ int JS_WhaleJitFailureCount(void)
 
    Keyed by position rather than by name: the name here is the compile unit
    (`whale_jit_core_N`), which the caller that knows the later attempt succeeded
-   does not have. No other compile can run in between - this is one thread
-   driving one attempt at a time. */
+   does not have. Compiles are serialized by the lock; a speculative attempt and
+   this undo are on the same thread. */
 void JS_WhaleJitFailUndo(void)
 {
-    if (whale_jit_fail_count <= 0)
-        return;
-    whale_jit_fail_count--;
-    if (whale_jit_fail_count < 3)
-        whale_jit_fail_first[whale_jit_fail_count][0] = '\0';
+    JS_WhaleJitLock();
+    if (whale_jit_fail_count > 0) {
+        whale_jit_fail_count--;
+        if (whale_jit_fail_count < 3)
+            whale_jit_fail_first[whale_jit_fail_count][0] = '\0';
+    }
+    JS_WhaleJitUnlock();
 }
 
 static int whale_tcc_compile(JSContext *ctx, const char *src, void **entry_out, void **handle_out)
@@ -17029,6 +17105,7 @@ static char whale_cc_flags[WHALE_CC_PATH];
 
 void JS_WhaleSetJitCc(const char *driver, const char *flags)
 {
+    JS_WhaleJitLock();
     if (driver && *driver)
         snprintf(whale_cc_driver, sizeof(whale_cc_driver), "%s", driver);
     else
@@ -17037,6 +17114,7 @@ void JS_WhaleSetJitCc(const char *driver, const char *flags)
         snprintf(whale_cc_flags, sizeof(whale_cc_flags), "%s", flags);
     else
         whale_cc_flags[0] = '\0';
+    JS_WhaleJitUnlock();
 }
 
 static int whale_gcc_compile(JSContext *ctx, const char *src, void **entry_out, void **handle_out)
@@ -17210,7 +17288,7 @@ static JSWhaleJitBackend whale_backend_tcc = {
 static JSWhaleJitBackend *whale_jit_backend = &whale_backend_tcc;
 
 /* Public entry: compile one function's bytecode and hand back the entry point. */
-static void *whale_last_nat_entry;
+static _Thread_local void *whale_last_nat_entry;
 
 void *JS_WhaleJitLastNatEntry(void)
 {
@@ -17221,10 +17299,13 @@ int JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
                                void **entry_out, void **handle_out)
 {
     void *entry = NULL, *handle = NULL;
+    int ok = 0;
 
-    whale_last_nat_entry = NULL;
     if (!entry_out || !handle_out)
         return 0;
+    if (!JS_WhaleJitCompileEnter())
+        return 0;
+    whale_last_nat_entry = NULL;
     whale_gen_ctx = ctx;
     whale_gen_info = info;
 
@@ -17246,7 +17327,7 @@ int JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
     else
         whale_jit_backend = &whale_backend_tcc;
     if (!whale_jit_backend->compile(ctx, NULL, &entry, &handle))
-        return 0;
+        goto done;
 
     /* Both backends compile into the one process-wide TCCState, so the numeric
        leaf (if the generator emitted one) is resolvable from here. */
@@ -17255,13 +17336,19 @@ int JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
 
     *entry_out = entry;
     *handle_out = handle;
-    return 1;
+    ok = 1;
+done:
+    JS_WhaleJitCompileLeave();
+    return ok;
 }
 
 void JS_WhaleJitRelease(void *handle)
 {
-    if (handle)
+    if (handle) {
+        JS_WhaleJitLock();
         whale_jit_backend->release(handle);
+        JS_WhaleJitUnlock();
+    }
 }
 
 /* ---- compile-through-the-engine entry for extensions --------------------
@@ -17282,12 +17369,15 @@ int JS_WhaleCompileExtern(void (*emit)(void *), void *emit_ctx,
 {
     TCCState *s;
     void *fn;
+    int ok = 0;
 
     if (!emit || !symbol || !fn_out)
         return 0;
     *fn_out = NULL;
-    if (!whale_jit_state_ensure())
+    if (!JS_WhaleJitCompileEnter())
         return 0;
+    if (!whale_jit_state_ensure())
+        goto done;
     s = whale_jit_state;
 
     /* Fresh names are not needed: the caller picked a unique symbol, and the
@@ -17298,13 +17388,16 @@ int JS_WhaleCompileExtern(void (*emit)(void *), void *emit_ctx,
        translation possible: one function the translator mishandles costs that
        function, not the ones after it. */
     if (!JS_WhaleCompileTokens(s, emit, emit_ctx))
-        return 0;
+        goto done;
     /* Compile only: the caller relocates once for the whole batch
        (JS_WhaleRelocateExtern) and takes addresses afterwards. Relocating here
        would move every function compiled before this one. */
     fn = tcc_get_symbol(s, symbol);
     *fn_out = fn;
-    return 1;
+    ok = 1;
+done:
+    JS_WhaleJitCompileLeave();
+    return ok;
 }
 
 /* Relocate the shared state once and resolve every symbol a batch added.
@@ -17316,19 +17409,26 @@ int JS_WhaleCompileExtern(void (*emit)(void *), void *emit_ctx,
  * afterwards. */
 int JS_WhaleRelocateExtern(void)
 {
-    if (!whale_jit_state_ensure())
+    int ok = 0;
+
+    if (!JS_WhaleJitCompileEnter())
         return 0;
+    if (!whale_jit_state_ensure())
+        goto done;
     /* Same reason as in JS_WhaleCompileTokens: pe_output_file() records an
        entry symbol in runtime_main, and a later relocate would then inject an
        unresolvable __runmain plus the CRT libraries. This code is never a
        program. (The field is private to TinyCC, hence the wrapper.) */
     JS_WhaleTccClearRuntimeMain(whale_jit_state);
     if (tcc_relocate(whale_jit_state, TCC_RELOCATE_AUTO) < 0)
-        return 0;
+        goto done;
     /* tcc_relocate() bumped the generation itself, so every address handed out
        before this point is now marked stale - including ones taken by the JS
        JIT, which shares the state. */
-    return 1;
+    ok = 1;
+done:
+    JS_WhaleJitCompileLeave();
+    return ok;
 }
 
 /* Bumped by every tcc_relocate(). An address obtained from JS_WhaleFindSymbol
@@ -17344,15 +17444,25 @@ int JS_WhaleRelocateExtern(void)
  * holding stale entries with nothing to notice it. */
 unsigned JS_WhaleJitGeneration(void)
 {
-    return tcc_reloc_generation;
+    unsigned gen;
+
+    JS_WhaleJitLock();
+    gen = tcc_reloc_generation;
+    JS_WhaleJitUnlock();
+    return gen;
 }
 
 /* A symbol's address in the relocated state, or NULL. */
 void *JS_WhaleFindSymbol(const char *symbol)
 {
-    if (!whale_jit_state || !symbol)
+    void *fn;
+
+    if (!symbol)
         return NULL;
-    return tcc_get_symbol(whale_jit_state, symbol);
+    JS_WhaleJitLock();
+    fn = whale_jit_state ? tcc_get_symbol(whale_jit_state, symbol) : NULL;
+    JS_WhaleJitUnlock();
+    return fn;
 }
 
 /* The environment the generated code resolves against: the engine registers
@@ -17362,7 +17472,12 @@ void *JS_WhaleFindSymbol(const char *symbol)
    state exists. */
 int JS_WhaleJitReady(void)
 {
-    return whale_jit_state_ensure();
+    int ok;
+
+    JS_WhaleJitLock();
+    ok = whale_jit_state_ensure();
+    JS_WhaleJitUnlock();
+    return ok;
 }
 
 /* Register one host symbol for code compiled through JS_WhaleCompileExtern.
@@ -17377,18 +17492,23 @@ int JS_WhaleAddHostSymbol(const char *name, void *addr)
 {
     char *copy;
     size_t len;
+    int ok = 0;
 
     if (!name || !*name || !addr)
         return 0;
+    JS_WhaleJitLock();
     if (!whale_jit_state_ensure())
-        return 0;
+        goto done;
     len = strlen(name);
     copy = malloc(len + 1);
     if (!copy)
-        return 0;
+        goto done;
     memcpy(copy, name, len + 1);
     tcc_add_symbol(whale_jit_state, copy, addr);
-    return 1;
+    ok = 1;
+done:
+    JS_WhaleJitUnlock();
+    return ok;
 }
 
 #else /* !WHALE_JIT_AVAILABLE ------------------------------------------------ */

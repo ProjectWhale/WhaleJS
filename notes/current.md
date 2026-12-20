@@ -9751,3 +9751,87 @@ int dst = (k == 0) ? WHALE_CALL_BASE + argc
 - 两个 SEGV 报告需要 WhaleNode 侧能跑的最小脚本
 - `temp/wh_inc_probe3/5/6/7.js`、`temp/wh_cmp2.js` 在 `HOT=1` 下 SEGV，都是"字符串字段 + 循环 + 方法调用"，与同一根因同源
 
+# <268> 让 JIT 线程安全：全局可重入编译锁 + per-thread 重入守卫 + 执行期状态搬进 JSRuntime
+
+## 起点：下游报告 `whalenode-worker-threads.md`
+
+worker 线程（每线程独立 `JSRuntime`/`JSContext`）里 `jit_mode = JS_JIT_OFF`，理由：
+JIT 的编译状态是进程级单例、无锁。用户要求做成线程安全，让下游不用特意支持。
+
+报告列的状态：`whale_jit_state`（单例 `TCCState`）、`whale_jit_state_ensure`、`whale_tcc_compile`、
+`whale_gcc_compile`、`JS_WhaleRelocateExtern`、`JS_WhaleAddHostSymbol`、`whale_gen_ctx`/`whale_gen_info`、
+token workspace、失败统计。
+
+## 决策：为什么不用 per-thread TCC，改用锁
+
+调研（两轮）后改判原计划「首选 per-thread 化」。可证明的理由：
+
+1. **per-thread 化 TCC 不是改一个宏**。`src/tcc/tcc.h:302` 与 `tcc.h:1698` 两次 `#define ST_DATA`，
+   后者在 `#undef` 之后重新定义，改 302 会被 1698 覆盖 → `__thread` **静默失效**（最危险的形态）。
+   且 `table_ident`(ST_DATA) 与 `hash_ident`(static)、`tokc`(ST_DATA) 与 `token_buf`(static) 是**成对**的，
+   只改一侧会让 token 表跨线程串用 → 静默错乱。全量盘点 70–90 处声明改动，风险全在"静默"。
+2. **加锁够用的关键事实**：`tcc_relocate` 每次都 malloc 一块**新**镜像，旧镜像挂在 `s1->runtime_mem`
+   里不释放。所以别的线程 relocate 不会让本线程已拿到并缓存的 `b->whale_jit_entry` 变成悬空——
+   加锁串行化编译即可，不需要 per-thread state。编译是每函数一次，不在执行热路径。
+3. **但"加锁"本身不够**：执行期仍有进程级可变状态（`wwx64_entries`、`whale_cat_cache`、
+   `whale_vr_expect`、`whale_entry_total`），这些无论哪个方案都要修。
+
+→ 定为：**全局可重入编译锁 + per-thread 重入守卫 + 修执行期全局**。
+
+## 实现
+
+### 1. 锁与重入守卫（`src/whale_jit_lock.h` + `src/whale_jit.c`）
+
+- `JS_WhaleJitLock/Unlock`：`js_mutex_t` + `_Thread_local whale_jit_lock_depth` 递归计数（可重入）。
+  `js_once` 初始化互斥量。`JS_HAVE_THREADS == 0` 时退化为只计深度。
+- `JS_WhaleJitCompileEnter/Leave/InCompile`：per-thread `whale_jit_in_compile`。
+  同一线程嵌套编译**直接拒绝**（返回 0，调用方回退解释器）——因为单 TCCState 不支持嵌套。
+  重入点是真实存在的：`whale_jit_gen` 的 `OP_get_var` 会调 `JS_WhaleGlobalIsU8Ctor` → `JS_GetGlobalVar`，
+  全局属性是 accessor 时会执行用户 JS 并可再次触发编译。
+- 覆盖的公开入口：`JS_WhaleJitCompileFunction`、`JS_WhaleCompileExtern`、`JS_WhaleRelocateExtern`、
+  `JS_WhaleAddHostSymbol`、`JS_WhaleFindSymbol`、`JS_WhaleJitReady`、`JS_WhaleJitGeneration`、
+  `JS_WhaleSetJitCc`、`JS_WhaleJitFailUndo`、`JS_WhaleGetLastJitFailure`/`JS_WhaleJitFailureCount`、
+  `JS_WhaleCompileTokens`（`JS_WhaleJitInCompile()` 时只加锁不重复守卫）、`JS_WhaleWasmTranslate`、
+  `JS_WhaleIrCompileAdd2`/`JS_WhaleIrAdd2C`/`JS_WhaleTokCompileAdd2`、`JS_WhaleTccClearRuntimeMain`/
+  `JS_WhaleTccNoStdLibs`。
+
+### 2. 执行期进程级状态（任何方案都要修）
+
+- **`wwx64_entries[256]` → append-only 动态表 + 原子发布**（`src/whale_wwx64.c`）。
+  顺带修既有 bug：`id = wwx64_seq & 255` 是环形覆盖，编译超过 256 个 core 后旧函数会调到别人的机器码。
+  `whale_wwx64_call` 按 acquire 读 cap → 表指针 → 槽位；缺 id 时 `*deopt = 1; return 0.0`。
+  发布在自旋锁内：先写槽位、再写表指针、再写 cap，最后推进 seq。旧表永不释放（读者可能仍持有）。
+- **`whale_cat_cache`/`whale_cat_n` 搬进 `JSRuntime`**（`src/quickjs.c`）。
+  修掉跨 runtime 释放：`JS_WhaleConcatCacheFree(rt)` 只释放本 runtime 的缓存（原来销毁任意 runtime
+  都会释放进程共享缓存里别的 runtime 的 JSValue → UAF）。
+- **`whale_vr_expect`/`whale_vr_expect_n` 搬进 `JSRuntime`**。`JS_WhaleVrExpectAdd` 多收一个 `JSContext *ctx`
+  （`whale_jit.c` 调用点同步改）。
+- **`whale_entry_total` 改 `_Atomic long`**（`CONFIG_ATOMICS` 下；否则回退普通 long）。
+- **`_Thread_local` 化**：`whale_tok_active`、`whale_gen_ok`、`whale_gen_pure`、`whale_gen_objs`、
+  `whale_assume_self`、`whale_gen_self_ref`、`whale_jit_speculative`、`whale_last_nat_entry`。
+  `src/tcc/libtcc.c`、`src/tcc/tccpp.c`、`src/whale_wwx64.c`、`src/quickjs.c` 的 extern 声明同步加 `_Thread_local`。
+
+### 3. 多线程测试（`tests/thread/test_jit_threads.c` + `xmake` target `whale_thread_test`）
+
+单线程参考值 + 4 线程各自 `JS_NewRuntime`/`JS_NewContext` 跑热循环（双层循环 + 300 次调用），
+断言：返回值与参考一致、每线程 per-context `compiled` 增量 > 0（真实编译，不是悄悄退回解释器）、
+并显式调 `JS_WhaleSetJitMode(ctx, JS_JIT_LAZY)` 验证非主线程可用。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| `whale_thread_test` | `whale_thread_test: ok`（连跑 5 次，各线程 `hot result = 17484, compiled delta = 1`） |
+| perftest 26 例 | 26/26，**0 mismatch**（bitops 127 / mixed 127 / objshape 135 / realistic 25 ms） |
+| 压测 69 例 | `cases=69 ok=69 wrong=0 fallback=0` |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | 三个 ok |
+| `tests/whale/*.js` | 11 个通过；`jit-readback.js` 是已知缺陷的预期失败（exit 1） |
+| `xmake check_exports` | 104 registered / 406 exported，全 ok |
+
+## 遗留
+
+- 编译被全局锁串行化（执行仍并行）——这是单 TCCState 的代价；若日后编译成为瓶颈再议 per-thread 化。
+- `whale_wwx64_call` 的 `static int trace` 仍是非原子懒初始化（良性竞争，只影响诊断输出）。
+- wwx64 旧表按设计不释放（O(log n) 次扩容，量级为指针数组）。
+- MSVC 分支的 `_Interlocked*` 原子宏本机（mingw gcc）未编译验证。
+- increment-readback（deopt 从 pc 0 重放整帧）仍未修。

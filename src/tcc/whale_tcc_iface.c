@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+#include "../whale_jit_lock.h"
 #include "libtcc.c"
 
 /* ========================================================================
@@ -40,12 +41,14 @@ int JS_WhaleTccProbe(void)
    no-op there - the same condition the field itself is declared under. */
 void JS_WhaleTccClearRuntimeMain(TCCState *s)
 {
+    JS_WhaleJitLock();
 #ifdef TCC_IS_NATIVE
     if (s)
         s->runtime_main = NULL;
 #else
     (void)s;
 #endif
+    JS_WhaleJitUnlock();
 }
 
 /* The JIT registers every external the generated code references as a host
@@ -54,8 +57,10 @@ void JS_WhaleTccClearRuntimeMain(TCCState *s)
    which only this file can set (TCCState is opaque to whale_jit.c). */
 void JS_WhaleTccNoStdLibs(TCCState *s)
 {
+    JS_WhaleJitLock();
     if (s)
         s->nostdlib = 1;
+    JS_WhaleJitUnlock();
 }
 
 /* ------------------------------------------------------------------------
@@ -159,7 +164,7 @@ static int whale_ir_unit_open;
 /* Emit `double whale_ir_add(double a, double b) { return a + b; }`.
    The entry point of the whole route: with parameters there is no constant
    pool involved, so this isolates "does IR emission produce callable code". */
-void *JS_WhaleIrCompileAdd2(void)
+static void *whale_ir_compile_add2_impl(void)
 {
     TCCState *s = NULL;
     CType ft, dt;
@@ -269,13 +274,24 @@ void *JS_WhaleIrCompileAdd2(void)
 done:
     return fn;
 }
+
+void *JS_WhaleIrCompileAdd2(void)
+{
+    void *fn;
+
+    if (!JS_WhaleJitCompileEnter())
+        return NULL;
+    fn = whale_ir_compile_add2_impl();
+    JS_WhaleJitCompileLeave();
+    return fn;
+}
 /* ------------------------------------------------------------------------
  * Control experiment: the SAME function, same name and signature, produced by
  * the working C-source path. Diffing its bytes against the IR version is the
  * fastest way to find what IR emission is missing - and calling both tells us
  * whether the fault is in the code or in the state.
  * ---------------------------------------------------------------------- */
-void *JS_WhaleIrAdd2C(void)
+static void *whale_ir_add2c_impl(void)
 {
     TCCState *s;
     void *fn = NULL;
@@ -326,9 +342,20 @@ void *JS_WhaleIrAdd2C(void)
         fprintf(stderr, "  irC: entry=%p\n", fn);
     return fn;
 }
+
+void *JS_WhaleIrAdd2C(void)
+{
+    void *fn;
+
+    if (!JS_WhaleJitCompileEnter())
+        return NULL;
+    fn = whale_ir_add2c_impl();
+    JS_WhaleJitCompileLeave();
+    return fn;
+}
 /* Dump the first bytes of the text section - only the interface file can see
    Section/TCCState internals, so whale_jit.c asks through here. */
-void JS_WhaleIrDumpText(TCCState *s, const char *tag)
+static void whale_ir_dump_text_impl(TCCState *s, const char *tag)
 {
     Section *ts = NULL;
     int k, n;
@@ -352,6 +379,13 @@ void JS_WhaleIrDumpText(TCCState *s, const char *tag)
         fprintf(stderr, " %02x", ts->data[k]);
     fprintf(stderr, "\n");
 }
+
+void JS_WhaleIrDumpText(TCCState *s, const char *tag)
+{
+    JS_WhaleJitLock();
+    whale_ir_dump_text_impl(s, tag);
+    JS_WhaleJitUnlock();
+}
 /* ========================================================================
  * WhaleJS: custom token source
  *
@@ -362,24 +396,24 @@ void JS_WhaleIrDumpText(TCCState *s, const char *tag)
  * gen_op() - runs untouched, so all the parser state is correct by construction.
  * ======================================================================== */
 
-int whale_tok_active;
+_Thread_local int whale_tok_active;
 /* Set by the generator callback: 0 means it bailed on an opcode it cannot lower,
    so the tokens emitted so far form a truncated function. */
-int whale_gen_ok = 1;
+_Thread_local int whale_gen_ok = 1;
 /* Also set by the generator: 1 when the function it emitted never reads a
    global. Such a function's result depends only on its arguments, which is what
    lets the engine memoise it (see whale_memo in quickjs.c). */
-int whale_gen_pure = 1;
+_Thread_local int whale_gen_pure = 1;
 /* Also set by the generator: how many frame object slots the emitted function
    uses. The engine only has to initialise and release those slots when this is
    non-zero, which keeps plain numeric functions (fib, arith, ...) from paying
    for machinery they never touch. */
-int whale_gen_objs = 0;
+_Thread_local int whale_gen_objs = 0;
 /* Which reading of a closure slot that feeds a call to compile. 1 = the slot is
    this function (self-recursion); 0 = it is an enclosing closure's value. The
    bytecode is identical, so the engine compiles both and lets the entry check
    decide which one is running. */
-int whale_assume_self = 1;
+_Thread_local int whale_assume_self = 1;
 /* The parser's stream, grown on demand (see JS_WhaleTokCommit). */
 #define WHALE_TOK_INIT 32768
 static int *whale_tok_buf;
@@ -808,7 +842,7 @@ static void whale_tok_build_add2(void)
 }
 
 /* Compile that function by driving TinyCC's parser with our tokens. */
-void *JS_WhaleTokCompileAdd2(void)
+static void *whale_tok_compile_add2_impl(void)
 {
     TCCState *s;
     void *fn = NULL;
@@ -884,6 +918,17 @@ void *JS_WhaleTokCompileAdd2(void)
     s->error_set_jmp_enabled = 0;
     return fn;
 }
+
+void *JS_WhaleTokCompileAdd2(void)
+{
+    void *fn;
+
+    if (!JS_WhaleJitCompileEnter())
+        return NULL;
+    fn = whale_tok_compile_add2_impl();
+    JS_WhaleJitCompileLeave();
+    return fn;
+}
 /* ------------------------------------------------------------------------
  * Compile by driving TinyCC's parser with the JIT's token stream.
  * No source text is parsed and no header is read: everything after
@@ -916,7 +961,7 @@ static void whale_label_unlink(Sym *s)
             table_ident[s->v - TOK_IDENT]->sym_label = s->prev_tok;
     }
 }
-int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
+static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *emit_ctx)
 {
     /* Set once tcc_open_bf/tccelf_begin_file have run, so the longjmp path
        unwinds exactly what was opened. A failure inside preprocess_start
@@ -1123,6 +1168,26 @@ int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
 
     s->error_set_jmp_enabled = 0;
     return s->nb_errors == 0;
+}
+
+int JS_WhaleCompileTokens(TCCState *s, void (*emit)(void *), void *emit_ctx)
+{
+    int owned = 0;
+    int ok;
+
+    if (!JS_WhaleJitInCompile()) {
+        if (!JS_WhaleJitCompileEnter())
+            return 0;
+        owned = 1;
+    } else {
+        JS_WhaleJitLock();
+    }
+    ok = whale_compile_tokens_impl(s, emit, emit_ctx);
+    if (owned)
+        JS_WhaleJitCompileLeave();
+    else
+        JS_WhaleJitUnlock();
+    return ok;
 }
 void JS_WhaleTokKw(int w)
 {

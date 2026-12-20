@@ -122,7 +122,7 @@ typedef enum OPCodeEnum {
 } WOpEnum;
 
 int JS_WhaleToInt32(double d);          /* quickjs.c: the spec ToInt32 */
-extern int whale_assume_self;           /* tcc iface: this reading is the
+extern _Thread_local int whale_assume_self;           /* tcc iface: this reading is the
                                            self-recursive one */
 JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx);
 
@@ -4642,7 +4642,6 @@ typedef struct WWPage {
 } WWPage;
 
 static WWPage *wwx64_pages;
-static unsigned wwx64_seq;
 static int wwx64_disabled;
 
 /* The core entries, indexed by compile id. The wrapper reaches its core
@@ -4651,16 +4650,79 @@ static int wwx64_disabled;
    (measured: +0x1000, the buffer-move delta), which corrupts a direct
    registration on the NEXT relocate. The dispatcher itself lives in the
    host executable - registered once at state creation, never rebased. */
-#define WWX64_MAX_ENTRIES 256
-static double (*wwx64_entries[WWX64_MAX_ENTRIES])(void *, JSValue *, double *,
-                                                  int *, JSValue *, void *);
+typedef double (*WWEntry)(void *, JSValue *, double *, int *, JSValue *, void *);
+static WWEntry *wwx64_entries;
+static unsigned wwx64_entries_cap;
+static unsigned wwx64_seq;
+static int wwx64_lock;
+
+#if defined(_MSC_VER)
+#define WW_LOAD_PTR(p) ((void *)_InterlockedCompareExchangePointer((void * volatile *)(p), NULL, NULL))
+#define WW_STORE_PTR(p, v) ((void)_InterlockedExchangePointer((void * volatile *)(p), (void *)(v)))
+#define WW_LOAD_U(p) ((unsigned)_InterlockedCompareExchange((volatile LONG *)(p), 0, 0))
+#define WW_STORE_U(p, v) ((void)_InterlockedExchange((volatile LONG *)(p), (LONG)(v)))
+#define WW_XCHG_I(p, v) ((int)_InterlockedExchange((volatile LONG *)(p), (LONG)(v)))
+#else
+#define WW_LOAD_PTR(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define WW_STORE_PTR(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define WW_LOAD_U(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define WW_STORE_U(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define WW_XCHG_I(p, v) __atomic_exchange_n((p), (v), __ATOMIC_ACQUIRE)
+#endif
+
+static void wwx64_lock_acquire(void)
+{
+    while (WW_XCHG_I(&wwx64_lock, 1) != 0)
+        ;
+}
+
+static void wwx64_lock_release(void)
+{
+    WW_STORE_U(&wwx64_lock, 0);
+}
+
+/* Caller holds wwx64_lock. Old tables are never freed: a concurrent caller
+   may have loaded the old pointer before the swap and still index it; growth
+   happens O(log n) times over the process lifetime. */
+static int wwx64_publish(unsigned id, WWEntry fn)
+{
+    unsigned cap = WW_LOAD_U(&wwx64_entries_cap);
+    WWEntry *tab = (WWEntry *)WW_LOAD_PTR(&wwx64_entries);
+
+    if (id >= cap) {
+        unsigned ncap = cap ? cap : 256;
+        WWEntry *ntab;
+
+        while (ncap <= id)
+            ncap *= 2;
+        ntab = (WWEntry *)calloc(ncap, sizeof(WWEntry));
+        if (!ntab)
+            return 0;
+        if (tab && cap)
+            memcpy(ntab, tab, (size_t)cap * sizeof(WWEntry));
+        tab = ntab;
+        /* Slot before table before cap: a caller loads cap then the table,
+           so it can never pair the new cap with the old table. */
+        WW_STORE_PTR(&tab[id], fn);
+        WW_STORE_PTR(&wwx64_entries, tab);
+        WW_STORE_U(&wwx64_entries_cap, ncap);
+    } else {
+        WW_STORE_PTR(&tab[id], fn);
+    }
+    return 1;
+}
 
 double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
                         int *deopt, JSValue *ret_obj, void *var_refs)
 {
     static int trace = -1;
-    double (*fn)(void *, JSValue *, double *, int *, JSValue *, void *)
-        = wwx64_entries[id & (WWX64_MAX_ENTRIES - 1)];
+    /* cap before table: matches the publish order (table, then cap). */
+    unsigned cap = WW_LOAD_U(&wwx64_entries_cap);
+    WWEntry *tab = (WWEntry *)WW_LOAD_PTR(&wwx64_entries);
+    WWEntry fn = NULL;
+
+    if (id > 0 && (unsigned)id < cap && tab)
+        fn = (WWEntry)WW_LOAD_PTR(&tab[id]);
 
     /* Probed once, not per call. This is the dispatcher every compiled core
        goes through, so it is on the hottest path the emitter has; the CRT's
@@ -4672,7 +4734,12 @@ double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
         trace = wwx64_dbg_env("WHALE_WWX64_TRACE");
     if (trace)
         fprintf(stderr, "[wwx64-call] id=%d -> %p (table %p)\n",
-                id, (void *)fn, (void *)wwx64_entries);
+                id, (void *)fn, (void *)tab);
+    if (!fn) {
+        if (deopt)
+            *deopt = 1;
+        return 0.0;
+    }
     return fn(ctx, args, An, deopt, ret_obj, var_refs);
 }
 
@@ -4715,7 +4782,7 @@ static void wwx64_free_cache(WWT *w, WWAn *a, WWC *c)
 
 int whale_wwx64_last_id(void)
 {
-    return (int)wwx64_seq;
+    return (int)WW_LOAD_U(&wwx64_seq);
 }
 
 int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
@@ -4728,7 +4795,7 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
     uint8_t *image = NULL;
     size_t code_len, vec_off, pool_d_off, pool_i_off, image_len;
     int i, ok = 1;
-    unsigned m;
+    unsigned m, id = 0;
 
     if (!wwx64_isa_ready)
         wwx64_isa_detect();
@@ -4893,13 +4960,22 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
             ok = 0;
             goto fail;
         }
+        wwx64_lock_acquire();
+        id = WW_LOAD_U(&wwx64_seq) + 1;
+        if (!wwx64_publish(id, (WWEntry)image)) {
+            wwx64_lock_release();
+            free(pg);
+            ok = 0;
+            goto fail;
+        }
         pg->mem = image;
         pg->size = image_len;
         pg->next = wwx64_pages;
         wwx64_pages = pg;
-        wwx64_seq++;
-        wwx64_entries[wwx64_seq & (WWX64_MAX_ENTRIES - 1)] =
-            (double (*)(void *, JSValue *, double *, int *, JSValue *, void *))image;
+        /* Seq last: a caller that sees id must see its slot and the page
+           that keeps the image alive. */
+        WW_STORE_U(&wwx64_seq, id);
+        wwx64_lock_release();
     }
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), image, image_len);
@@ -4916,7 +4992,7 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
         fprintf(stderr,
                 "[wwx64] #%u nodes=%d stmts=%d sites=%d spilled=%d "
                 "xmm=%d code=%d selfcalls=%d core=%p total=%d\n",
-                wwx64_seq, w.nn, w.ns, an.nsite, an.spilled_groups,
+                id, w.nn, w.ns, an.nsite, an.spilled_groups,
                 fr.xmm_used, (int)code_len, w.n_selfcall,
                 (void *)image, (int)fr.total);
     }
@@ -4925,7 +5001,7 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
         FILE *f;
 
         snprintf(path, sizeof(path), "%s/wwx64_%u.bin",
-                 getenv("WHALE_WWX64_DUMP"), wwx64_seq);
+                 getenv("WHALE_WWX64_DUMP"), id);
         f = fopen(path, "wb");
         if (f) {
             fwrite(image, 1, code_len, f);

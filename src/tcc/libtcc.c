@@ -687,7 +687,7 @@ LIBTCCAPI void tcc_define_symbol(TCCState *s1, const char *sym, const char *valu
     int len1, len2;
     /* Defining a macro must never read the JIT's token stream (it calls
        next_nomacro() directly, bypassing tcc_compile). */
-    extern int whale_tok_active;
+    extern _Thread_local int whale_tok_active;
     int whale_saved_active = whale_tok_active;
     whale_tok_active = 0;
     /* default value */
@@ -2043,4 +2043,3 @@ PUB_FUNC void tcc_print_stats(TCCState *s, unsigned total_time)
     fprintf(stderr, "* %d bytes memory used\n", mem_max_size);
 #endif
 }
-

@@ -340,6 +340,17 @@ target("whale_promise_test")
     add_defines(qjs_defines)
     link_whale(false)
 
+-- 多线程 JIT 基线测试：xmake run whale_thread_test
+target("whale_thread_test")
+    set_kind("binary")
+    set_rundir("$(projectdir)")
+    set_languages("c11")
+    add_deps("whalejs_static")
+    add_files("tests/thread/*.c")
+    add_includedirs(SRC)
+    add_defines(qjs_defines)
+    link_whale(false)
+
 -- 嵌入示例：只 include 公开头文件、只链 libwhalejs.a，验证分发形态本身可用。
 -- 不参与打包（归档里没有 demo exe）。
 target("whale_demo")

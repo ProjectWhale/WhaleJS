@@ -2972,7 +2972,7 @@ keep_tok_flags:
    The hook replaces only the real-lexer call, so a macro string left behind by
    unget_tok() (used by is_label() and friends) still gets consumed first:
    otherwise the pushed-back token would be dropped and the stream would slip. */
-extern int whale_tok_active;
+extern _Thread_local int whale_tok_active;
 extern void whale_next_token(void);
 
 /* return next token without macro substitution. Can read input from
