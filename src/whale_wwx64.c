@@ -611,6 +611,22 @@ static int ww_cvtsi2sd_rr(WWC *c, int xmm, int gpr)
     return ww_b(c, (uint8_t)(0xC0 | ((xmm & 7) << 3) | (gpr & 7)));
 }
 
+/* cvtsi2sd xmm, r64 with an r32 source: the 32-bit mov before it zero-extends
+   the register, so the 64-bit signed conversion reads 0..2^32-1 exactly. That
+   is the range `>>>` produces, and the int32 form would wrap it. */
+static int ww_cvtsi2sd_u32(WWC *c, int xmm, int gpr)
+{
+    if (!ww_b(c, (uint8_t)ww_rex(0, gpr >= 8, 0, gpr >= 8))
+        || !ww_b(c, 0x8B)
+        || !ww_b(c, (uint8_t)(0xC0 | ((gpr & 7) << 3) | (gpr & 7))))
+        return 0;
+    if (!ww_b(c, 0xF2)
+        || !ww_b(c, (uint8_t)ww_rex(1, xmm >= 8, 0, gpr >= 8))
+        || !ww_b(c, 0x0F) || !ww_b(c, 0x2A))
+        return 0;
+    return ww_b(c, (uint8_t)(0xC0 | ((xmm & 7) << 3) | (gpr & 7)));
+}
+
 /* cvtsi2sd xmm, dword [rax] (F2 0F 2A /r, mod=00 rm=rax) */
 static int ww_cvtsi2sd_mem_rax(WWC *c, int xmm)
 {
@@ -971,9 +987,11 @@ static int ww_call_rel32(WWC *c, int stmt)
  * ==================================================================== */
 
 /* expression nodes. Numeric domain facts ride on the node: is_int says the
-   value is an exact int32 (a bitwise result), has_call says evaluating the
-   subtree may call (self-recursion, fmod, the ToInt32 slow path) - the
-   emission discipline spills live siblings around such nodes. */
+   value is an exact int32 (a bitwise result); is_u32 says it is a uint32
+   instead (`>>>`, whose result reaches 2^32-1) and that boxing it has to
+   convert unsigned; has_call says evaluating the subtree may call
+   (self-recursion, fmod, the ToInt32 slow path) - the emission discipline
+   spills live siblings around such nodes. */
 enum {
     WN_CONST,     /* double literal: c */
     WN_ICONST,    /* int32 literal: ival - exact in both domains */
@@ -1008,7 +1026,7 @@ enum {
 };
 
 typedef struct {
-    uint8_t op, wb, is_int, has_call;
+    uint8_t op, wb, is_int, is_u32, has_call;
     int16_t a, b;          /* child node ids (-1 = none) */
     int32_t aux;           /* loc / arg / cell / temp index, or selfcall argc */
     int32_t ival;          /* iconst value; selfcall: arg-node arena offset */
@@ -1147,7 +1165,9 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
        The bitwise family has its own rule because it also crosses domains:
        `x | 0`, `x ^ 0` and the shifts by 0 are ToInt32(x), so they fold to x
        only when x is already an exact int32. `x & 0` is 0 outright - not the
-       identity - and is folded to the literal instead. */
+       identity - and is folded to the literal instead. A u32 operand is not
+       "already int32" for this purpose: `(x >>> 0) | 0` is -1, not its u32
+       reading, so it must not be handed on as it is. */
     if (!is_cmp) {
         if (wb == WB_MUL) {
             if (rb && cb == 1.0)
@@ -1163,13 +1183,14 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
         } else if (is_bit && rb) {
             if (wb == WB_AND && cb == 0.0)
                 return wwx64_push_const(w, 0, 0.0, 1);
-            if (pa->is_int && (ca == 0.0 || cb == 0.0)) {
-                /* x | 0, x ^ 0, x << 0, x >> 0, x >>> 0 - and x & -1 */
-                if (wb == WB_AND ? cb == -1.0 : cb == 0.0)
-                    return na;
-            }
-            if (pa->is_int && wb == WB_AND && ca == -1.0)
-                return nb;
+            /* `x & -1` and `x op 0` for the non-shift members of the family
+               are the int32 reading of x, so they fold to x only when x already
+               is an exact int32. A u32 operand is not (its int32 reading is a
+               different double), and `x >>> 0` is that u32 reading itself - so
+               >>> always builds a node, whose is_u32 then says how to box it. */
+            if (pa->is_int && !pa->is_u32 && wb != WB_SHR
+                && (wb == WB_AND ? cb == -1.0 : cb == 0.0))
+                return na;
         }
     }
 
@@ -1222,18 +1243,26 @@ static int wn_bin(WWT *w, int wb, int na, int nb, int sp_pos)
         if (rb && cb == 0.0) {
             if (wb == WB_AND)
                 return wwx64_push_const(w, 0, 0.0, 1);
-            return na;
+            /* Everything but >>> folds to the already-wrapped left operand.
+               >>> must build the node: its result is a uint32, and the left
+               node does not carry that (0xFFFFFFFF would box as -1). */
+            if (wb != WB_SHR && !pa->is_u32)
+                return na;
         }
-        if (ra && ca == 0.0 && wb != WB_AND && wb != WB_SUB)
+        /* `0 op x` is x for | and ^ only - a shift by a variable count gives
+           0, not x. A u32 operand also cannot be handed on as it is: the
+           identity result is int32. */
+        if (ra && ca == 0.0 && (wb == WB_OR || wb == WB_XOR) && !pb->is_u32)
             return nb;
-        if (rb && cb == -1.0 && wb == WB_AND)
+        if (rb && cb == -1.0 && wb == WB_AND && !pa->is_u32)
             return na;
-        if (ra && ca == -1.0 && wb == WB_AND)
+        if (ra && ca == -1.0 && wb == WB_AND && !pb->is_u32)
             return nb;
     }
     n.a = (int16_t)na;
     n.b = (int16_t)nb;
     n.is_int = (uint8_t)(is_bit || is_cmp); /* bitwise + 0/1 compare results */
+    n.is_u32 = (uint8_t)(wb == WB_SHR);     /* >>> leaves the int32 domain */
     call = pa->has_call || pb->has_call || wb == WB_MOD;
     n.has_call = (uint8_t)call;
     size = pa->size + pb->size + 1;
@@ -2332,10 +2361,13 @@ static void wwx64_collect(WWAn *a)
 
                 if (s->op != WS_STORE || s->k < 0 || s->k >= a->nlocal)
                     continue;
-                if (!w->nodes[s->a].is_int)
+                /* A u32 definition disqualifies as well: the slot would hold
+                   its int32 reading and every read would box that signed. */
+                if (!w->nodes[s->a].is_int || w->nodes[s->a].is_u32) {
                     a->loc_is_int[s->k] = 2;    /* disqualified */
-                else if (a->loc_is_int[s->k] == 0)
+                } else if (a->loc_is_int[s->k] == 0) {
                     a->loc_is_int[s->k] = 1;
+                }
             }
             for (k = 0; k < a->nlocal; k++)
                 if (a->loc_is_int[k] == 2)
@@ -3681,7 +3713,8 @@ static int em_dbl(WWEmit *e, int node)
         if (g < 0)
             return -1;
         r = em_xmm_alloc(e);
-        if (r < 0 || !ww_cvtsi2sd_rr(c, r, g)) {
+        if (r < 0 || !(n->is_u32 ? ww_cvtsi2sd_u32(c, r, g)
+                                 : ww_cvtsi2sd_rr(c, r, g))) {
             em_gpr_free(e, g);
             return -1;
         }
@@ -3816,7 +3849,8 @@ static int em_dbl(WWEmit *e, int node)
             if (g < 0)
                 return -1;
             r = em_xmm_alloc(e);
-            if (r < 0 || !ww_cvtsi2sd_rr(c, r, g)) {
+            if (r < 0 || !(n->is_u32 ? ww_cvtsi2sd_u32(c, r, g)
+                                     : ww_cvtsi2sd_rr(c, r, g))) {
                 em_gpr_free(e, g);
                 return -1;
             }
@@ -4002,7 +4036,7 @@ static int em_ret(WWEmit *e, int node)
 
         if (g < 0)
             return 0;
-        if (!ww_cvtsi2sd_rr(c, 0, g))
+        if (!(n->is_u32 ? ww_cvtsi2sd_u32(c, 0, g) : ww_cvtsi2sd_rr(c, 0, g)))
             return 0;
         em_gpr_free(e, g);
         return 1;
@@ -4282,7 +4316,8 @@ static int ww_emit_stmts(WWEmit *e)
                 if (g < 0)
                     return 0;
                 r = em_xmm_alloc(e);
-                if (r < 0 || !ww_cvtsi2sd_rr(c, r, g)) {
+                if (r < 0 || !(n->is_u32 ? ww_cvtsi2sd_u32(c, r, g)
+                                         : ww_cvtsi2sd_rr(c, r, g))) {
                     em_gpr_free(e, g);
                     return 0;
                 }

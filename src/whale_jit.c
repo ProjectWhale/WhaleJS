@@ -14343,19 +14343,33 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     ret_slot = whale_objs++;
                 }
                 fm = fold_mark();
-                /* receiver at CALL_BASE+argc, method right after it, then args */
+                /* Layout: args at CALL_BASE..CALL_BASE+argc-1, the receiver at
+                   CALL_BASE+argc and the method at CALL_BASE+argc+1 - that is
+                   what the helper's (func_slot, this_slot, argc, arg_base)
+                   arguments below name. Copying the stack in order
+                   (`cur[sp_new+k]` -> `CALL_BASE+k`) only agrees with it when
+                   argc is 0: for `o.f(k)` it put the argument in the method's
+                   slot, the method in the receiver's and the receiver in arg 0,
+                   so the callee was a number and the call threw
+                   `TypeError: not a function`. It stayed invisible because
+                   every such function also deopted on its first call and the
+                   interpreter then answered correctly - the error only showed
+                   up once it ran long enough to be compiled before the deopt. */
                 for (k = 0; k < argc + 2; k++) {
                     int tk = cur[var_count + sp_new + k];
+                    int dst = (k == 0) ? WHALE_CALL_BASE + argc
+                            : (k == 1) ? WHALE_CALL_BASE + argc + 1
+                            : WHALE_CALL_BASE + (k - 2);
 
                     wk(JS_WK_IF); wt('('); wt('!');
                     if (whale_type_is_num(tk)) {
                         wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx"); wt(',');
-                        wt_int(WHALE_CALL_BASE + k); wt(',');
+                        wt_int(dst); wt(',');
                         fold_inline(sp_new + k); wt(')');
                     } else {
                         wt_id("JS_WhaleObjSlotCopy"); wt('('); wt_id("ctx"); wt(',');
                         wt_int(WHALE_SLOT(tk)); wt(',');
-                        wt_int(WHALE_CALL_BASE + k); wt(')');
+                        wt_int(dst); wt(')');
                     }
                     wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');

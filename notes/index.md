@@ -3346,3 +3346,126 @@ TinyCC 把 `L23` 当表达式操作数解析，报 `'L23' undeclared`。
 <265>(SOLVED): **wasm 产物命名统一 + 两个独立根因**。用户指出 wasm 扩展产物 `libWhaleJS-wasm.a` 与其余全小写产物（`libwhalejs.a`/`whalejs.dll`/`whalejs.exe`）大小写不一致，改成 `libwhalejs-wasm.a`（target 与 basename 都是 `whalejs-wasm`；basename 仍与 `whalejs` 不同才是 xmake 不丢链接行的原因）。顺带发现 `examples/wasm.c` 用 `instantiate(compile(bytes))` 同步取 `exports`，但这两个 API 按契约返回 Promise（vite 依赖），demo 在我改动前就是坏的，改成规范里的同步构造器。另修 `get_array_el` 打包数组分支缺 `if (*deopt) return 0;`（`get_field` 的 stable 路径一直有，注释解释了为什么必须有）——今天不可观测成错答案，但 deopt 会让整个调用在解释器重跑，是潜在的双重执行。**最大发现：memo 对"参数总在变"的纯函数是净损失**——20000 次 `f(r,1)` 有 memo 92ms、`WHALE_NO_MEMO=1` 6ms、纯解释器 3ms；`whale_memo_lookup` 是全表线性扫描，表满 4096 后每次调用还加一次 `whale_memo_evict` 全表扫描+free。但 fib 靠 memo 是 3ms vs 38ms，不能禁用，改成按 256 次 lookup 一个窗口测命中率（且表长到 256 条才判，热身期的 miss 说明不了什么），低于 1/4 就清 `whale_pure` 摘表。**表不能在判定处释放**——第一次实现直接 `whale_memo_free` 导致 n=500 稳定 SEGV（拿到 -1 的调用方还在这次调用的栈帧里），改成只摘指针、释放归 `whale_memo_discard`。`perftest/main.js:127` 强制 `WHALE_NO_MEMO=1`，所以基准测试从来没暴露过这个 bug。**推翻两个旧结论**：(1) `[deopt] flag=0` 不是 deopt，`JS_WhaleDeoptNote` 无条件打印、名字误导，props_diff 全程 `flag!=0` 是 0 次，22ms 是纯执行开销；(2) `_wsc.fver` 每次调用重置导致字段缓存永不命中（`shallowEq` 每字段都走 `JS_WhaleObjFieldPtr`），但 `WHALE_NO_UNBOX=1`/`WHALE_GENERIC=1` 实测都是 24-25ms，不是主因。验证：perftest 26 例 0 mismatch、压测 63 例 `wrong=0 fallback=0`、`whale_test`/`whale_wasm_test`/`whale_promise_test` ok、`tests/whale` 11 个全过、`whale_pack` 内 `lib/libwhalejs-wasm.a` 就位。遗留：realistic 的 `points[i]` 仍被无条件当数值（元素是对象时每次调用 deopt），让 `get_array_el` 产 VAL 有两条同构先例会静默错答案（VAL 槽号 4 bit 截断、NUM/VAL merge 选错侧）。见 current.md <265>
 
 <266>(SOLVED): **对象数组的元素按"记录"进 JIT，不再按数值（realistic 42→32ms，`sumPoints` 单测 25→10ms）**。用户先问"是不是在 C 到机器码之间加了个 IR、JS2C2 没这问题"，先把事实钉住：**没有 IR**（`src/whale_emit_x64.c:118-129` 记着这个方向被否决），链路是 JS 字节码→生成器实时吐 token→TinyCC 单遍解析→机器码；唯一的 IR 是 `whale_wwx64.c:1010` 的 `WNode/WStmt`，只覆盖 double 数值核心，**`get_field`/`get_array_el` 不在覆盖集**（`default: return 0`）；可移植性没变差（TinyCC 自带 `arm64-gen.c`，wwx64 是可选的 x86-64 加速层，`WHALE_WWX64=0` 退回 TCC）。**真正的问题是 `OP_get_array_el`（`whale_jit.c:10885`）把 packed 数组元素无条件按数值读**，`JS_WhaleObjValueNum`（`quickjs.c:10653`）无条件 `*deopt=1`，而 deopt flag=1 重试 8 次后（`quickjs.c:23588`）就把 `whale_jit_entry` 置 NULL **永久退役**——实测 `sumPoints` 20000 次调用只进编译代码 **8 次**，25ms 全是解释器，编译开销 100% 白费；`sumPoints(64)` vs `sumNums(64)` 163ms vs 14ms。修法是给元素加"记录"形态（零件全现成：`JS_WhaleArrGetVal` 已在 `get_array_el2` 用，`get_field` 已能消费 `WHALE_VAL_T`），加两个判据：`whale_feeds_obj_element`（元素只作 `get_field` 接收者、不参与数值运算）+ `whale_loc_is_record_only`（`var p = points[i]` 形状：元素存进局部，该局部**整个函数体**每次读都紧跟 `get_field`、且没有第二次写）——**第二个判据是必需的**，`realistic` 用的正是这个形状，只前向扫描会卡在 `put_loc`。**一个正确性硬要求**：`whale_loop_shape_dirty = 1` 必须设，因为 `fold_obj_field_load` 的 steady state（`3932`）判据是 `fv[fc]==fver+1`、**只按槽号不看对象身份**，而新分支每轮把不同元素放进同一槽 → 不设时实测 `cold s1=28 / hot s1=0`（跑了 396 次一直读第 0 个元素）；`fs[]` 存的是 `whale_obj_key(p)`（普通对象返回**对象指针本身**），所以那个比较真的是身份比较。**顺手修了既有 bug**：`a[i] = {x,y}` 自某版本起编译不过，C 定义与头文件是 8 参数（含 `atoms`）、调用处也发 8 个，但**生成端 extern 声明只写了 7 个**（`whale_jit.c:9123` 漏 `atoms`），用改动前的旧产物 `whalejs1.exe` 复现同样失败可证是既有的。验证：`sumPoints` ENTER_COUNT 8→20399、25→10ms；realistic 42→32ms 且 2 个编译失败消失；perftest 26 例 0 mismatch；压测扩到 **69 例 `wrong=0 fallback=0`**（新增 6 个记录形状用例）；三套引擎测试 + `tests/whale` 11 个全过；debug 构建同样 0 mismatch；**三重对照**（node / JIT / `WHALE_JIT_HOT=1e9` 解释器）`temp/valstress.js` 8 形状逐字节相同，TCC-only 路径亦然；`temp/vsmut.js` 运行期换形状得到 `3zz4567` / `NaN` 与 node 逐字相同。教训：①"和 V8 比慢"先确认被测代码真的编译了——`WHALE_ENTER_COUNT` 是最便宜的证据；②优化一条路径前先查它的**退役条件**，"deopt 兜底正确但慢"在永久退役面前等于"从来没编译"；③声明与调用参数个数由两个地方生成时，编译器只能在后一个地方报错，看到 `gen_ok=1` + tokerr 就该去比对原型。见 current.md <266>
+
+<267>(SOLVED, 部分未修): **`OP_call_method` 的槽位布局从 argc>=1 起就整体错位，`o.f(k)` 抛 `TypeError: not a function`**。
+
+用户给了四份下游反馈。其中 `whalenode-child-pid-and-reaping.md` 自己写明 "Upstream relevance: None"（WhaleNode 自己的 JS/C 边界，已自行修复），本引擎无动作。其余三份都指向引擎，本轮逐个复现。
+
+## 1. 复现与分类
+
+| 报告 | 本仓库实测 | 结论 |
+|---|---|---|
+| `whalejs-jit-increment-readback.md` | `[".dev","dev","dev","dev"]`（应为 4 个 `".dev"`） | 静默错答案，已定位未修 |
+| `whalejs-jit-anon-closure-crash.md` | 依赖 WhaleNode 的 `require('stream')` | 无法在本仓库复现 |
+| `whalejs-jit-loop-miscompile.md` | 依赖 svelte 1.6MB bundle | 无法在本仓库复现 |
+
+## 2. 本轮修掉的真 bug（与三份报告无关，是查 increment-readback 时撞上的）
+
+`temp/wh_cm2.js` / `wh_cm4.js` / `wh_callmethod_argc.js`：
+
+```js
+const o = { f: function (x) { return x * 2; } };
+function g(o, k) { return o.f(k); }
+for (let i = 0; i < 4; i++) console.log(g(o, i + 5));
+```
+
+判据：`WHALE_JIT_HOT=1` 下第一行后抛 `TypeError: not a function`；不带 `HOT` 时全部正确。
+
+根因（`src/whale_jit.c` 的 `OP_call_method` 分支）：
+
+```c
+/* 错：把栈按顺序摊进 CALL_BASE+k */
+for (k = 0; k < argc + 2; k++)
+    ... wt_int(WHALE_CALL_BASE + k) ...
+```
+
+而 helper 的签名是 `JS_WhaleCallMethodValue(ctx, func_slot, this_slot, argc, arg_base, ret_slot)`，
+调用点要求：**参数在 `CALL_BASE..`，接收者在 `CALL_BASE+argc`，方法在 `CALL_BASE+argc+1`**。
+按顺序摊只在 `argc == 0` 时与之吻合。`o.f(k)` 于是把参数写进方法的槽、把方法写进接收者的槽、
+把接收者当 arg0 —— 被调用的是一个数字。
+
+**为什么一直没被发现**：这种函数第一次调用必然 deopt（`slice` 之类的字段读），
+然后解释器从 pc 0 重跑给出正确答案；只有编译发生在 deopt 之前（`HOT=1`，或跑得足够久）才暴露。
+perftest / 压测都跑不出这个组合。
+
+修法：按目标槽位映射而不是按顺序摊。
+
+```c
+int dst = (k == 0) ? WHALE_CALL_BASE + argc
+        : (k == 1) ? WHALE_CALL_BASE + argc + 1
+        : WHALE_CALL_BASE + (k - 2);
+```
+
+## 3. `JS_WhaleObjFieldVal` 只接受对象接收者（顺带修）
+
+`this.s.slice(start, this.i)` 的 `get_field2`（atom 323）走这个 helper，
+而 `this.s` 是**字符串**——`JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT` 直接 `goto bad` → `*deopt = 1`。
+字符串的方法来自 `String.prototype`，这里没有属性表可解析，拒绝是错的。
+
+补上原始值接收者分支：数字/布尔/null/undefined 仍然拒绝（没有值得追的原型），
+其余（字符串、symbol、bigint）交给 `JS_GetProperty`——解释器自己就是这么答的。
+
+```c
+if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT) {
+    int tag = JS_VALUE_GET_TAG(o);
+    if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag) || tag == JS_TAG_BOOL ||
+        tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED)
+        goto bad;
+    r = JS_GetProperty(ctx, o, atom);
+    ...
+}
+```
+
+## 4. increment-readback 的根因（**已定位，本轮未修**）
+
+真因不是"写回与表达式结果共用寄存器"，而是**deopt 从 pc 0 重跑整个函数、且不回滚 JIT 已提交的副作用**。
+
+实测链条（`WHALE_DEOPT_DBG=1` + `WHALE_JIT_SRC`）：
+
+1. `this.i++` 在生成代码里**直接写进对象字段内存**：
+   `_wsc.fp[1]->tag = 8; _wsc.fp[1]->u.float64 = (_wsv[0] + 1);` —— 没有任何 undo。
+2. 后面 `this.s.length` 的 `get_length` 用 `JS_WhaleStepRun(ctx, 36, 1, 1)`，
+   而 `this.s` 当时被 `JS_WhaleObjValueNum` 当数字读（字符串 tag）→ `*deopt = 1`。
+3. 宿主 `JS_CallInternal`（`src/quickjs.c:23603` 起）看到 deopt 跳 `restart:`（`:23660`），
+   `pc = b->byte_code_buf` —— **从头解释**。`this.i++` 于是执行第二次，`start` 变成 2。
+4. 第 9 次起 `b->whale_deopt_count` 到 8，JIT 放弃该函数，答案又变对
+   （`:23614` 的 `< 8` 解释了"头一次对、中间错、后面又对"）。
+
+**为什么没在本轮修**：试过让 `get_field` 的结果保持为值（`JS_WhaleObjFieldVal` + `WHALE_T_VAL`），
+deopt 确实消失了（`flag=0`），但引入了**新的静默错答案**——VAL 路径上
+`temp/wh_inc_probe8.js` 输出 `[object Object]1`（`this.i` 的字符串拼接拿到了对象）。
+VAL 路径本身还有既有缺陷（多处 `[object Object]`、SEGV），不是能一条腿改完的。
+该 diff 存在 `temp/_sub27_whale_jit.diff`，已回退。
+
+**方向**（下一轮）：deopt 必须携带恢复点，或者"已经产生副作用"之后不允许 deopt。
+后者更小：让生成器在一条已提交的 store 之后把 deopt 降级为"这条指令交给 step 路径"；
+前者需要给每个 deopt 点记 `pc` 偏移 + var_buf/对象槽快照。
+
+## 5. 验证（全量）
+
+| 项 | 结果 |
+|---|---|
+| perftest 26 例 | 无 mismatch（bitops 122ms / mixed 124ms / objshape 130ms / realistic 24ms） |
+| 压测 69 例 | `cases=69 ok=69 wrong=0 fallback=0` |
+| `whale_test` | `whale api test: ok` |
+| `whale_wasm_test` | `whale wasm test: ok` |
+| `whale_promise_test` | `promise hook test: ok` |
+| `tests/whale/*.js` 11 个 | 无 error 输出 |
+| `xmake check_exports` | 104 registered / 406 exported，全 ok |
+
+`temp/wh_callmethod_argc.js`：`argc1: 10 12 14 16` / `argc0: 42 42 42 42`（`HOT=1` 下）。
+`temp/wh_cm2.js`：`this=true x=5..8`（`HOT=1` 下，修前第二行就 `not a function`）。
+
+## 6. 教训（第三次同款）
+
+**"某条路径只在第一次调用正确"= 那条路径的正确答案是解释器给的。**
+`call_method` 这个 bug 在默认阈值下 100% 隐藏，因为每个用例都先 deopt 一次。
+排查任何"第二次起才错"的问题，第一步应该是 `WHALE_JIT_HOT=1` 强制编译 —— 它让
+"编译前 deopt" 这个掩体消失。
+
+## 7. 待办
+
+- **deopt 的副作用回滚**（上面 §4），这是 `increment-readback` 的根因，也是同类问题会反复出现的地方
+- 两个 SEGV 报告需要 WhaleNode 侧的最小脚本（本仓库没有 `require('stream')` / svelte）
+- `temp/wh_inc_probe3/5/6/7.js`、`temp/wh_cmp2.js` 在 `HOT=1` 下 SEGV —— 都是"字符串字段 + 循环 + 方法调用"，与 §4 同源
+

@@ -9647,3 +9647,107 @@ C 端定义（`quickjs.c:10429`）与头文件（`whale_jit.h:382`）都是 **8 
 `realistic` 剩下的 32ms 已不在 `sumPoints` 上（单测 10ms）。热点转到
 `makeAccumulator` 的闭包调用和 `keyOf` 的字符串拼接，是另一条线。
 `bitops` 在 wwx64 路径 126ms vs TCC 71ms 仍未动。
+
+---
+
+# <267> `OP_call_method` 的槽位布局从 argc>=1 起整体错位
+
+## 起点：四份下游反馈
+
+| 报告 | 本仓库实测 | 结论 |
+|---|---|---|
+| `whalejs-jit-increment-readback.md` | `[".dev","dev","dev","dev"]`（应 4 个 `".dev"`） | 静默错答案，已定位未修 |
+| `whalejs-jit-anon-closure-crash.md` | 需要 `require('stream')`（WhaleNode 有，本仓库没有） | 无法复现 |
+| `whalejs-jit-loop-miscompile.md` | 需要 svelte 1.6MB bundle | 无法复现 |
+| `whalenode-child-pid-and-reaping.md` | 报告自述 "Upstream relevance: None" | 不是引擎问题 |
+
+## 修掉的两个真 bug
+
+### 1. `OP_call_method` 槽位错位（`src/whale_jit.c`）
+
+```js
+const o = { f: function (x) { return x * 2; } };
+function g(o, k) { return o.f(k); }
+for (let i = 0; i < 4; i++) console.log(g(o, i + 5));
+```
+
+`WHALE_JIT_HOT=1` 下：`10` 之后立刻 `TypeError: not a function`。
+不带 `HOT`：`10 12 14 16` 全对。
+
+生成代码把栈按顺序摊：
+
+```c
+for (k = 0; k < argc + 2; k++)
+    ... wt_int(WHALE_CALL_BASE + k) ...
+```
+
+而 helper 要求 参数在 `CALL_BASE..`、接收者在 `CALL_BASE+argc`、方法在 `CALL_BASE+argc+1`。
+只在 `argc == 0` 时两者一致。`o.f(k)` 于是：参数占了方法的槽，方法占了接收者的槽，
+接收者当了 arg0 —— 被调用者是个数字。
+
+**隐藏机制**：这个形状的函数第一次调用必然先 deopt（后面的字段读），
+解释器从 pc 0 重跑给出正确答案；只有编译赶在 deopt 之前才暴露。
+perftest / 压测都跑不出这个组合，所以一直没抓到。
+
+修法：
+
+```c
+int dst = (k == 0) ? WHALE_CALL_BASE + argc
+        : (k == 1) ? WHALE_CALL_BASE + argc + 1
+        : WHALE_CALL_BASE + (k - 2);
+```
+
+### 2. `JS_WhaleObjFieldVal` 拒绝原始值接收者（`src/quickjs.c`）
+
+`this.s.slice(start, this.i)` 的 `get_field2`（atom 323）走这个 helper，
+而 `this.s` 是字符串 → `JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT` → `goto bad` → `*deopt = 1`。
+
+方法来自 `String.prototype`，这里根本没有属性表可解析，拒绝就是错的。
+补上原始值分支：数字/布尔/null/undefined 仍然拒绝（没有值得追的原型），
+字符串/symbol/bigint 交给 `JS_GetProperty`——解释器自己就是这么答的。
+
+## increment-readback 的根因（已定位，未修）
+
+**不是**"写回与表达式结果共用寄存器"。是 **deopt 从 pc 0 重跑整帧，且不回滚 JIT 已提交的副作用**。
+
+证据链（`WHALE_DEOPT_DBG=1` + `WHALE_JIT_SRC=temp/xxx.c`）：
+
+1. `this.i++` 在生成代码里直接改对象字段内存：
+   `_wsc.fp[1]->tag = 8; _wsc.fp[1]->u.float64 = (_wsv[0] + 1);` —— 没有 undo。
+2. 后面 `this.s.length` 的 `get_length` 走 `JS_WhaleStepRun(ctx, 36, 1, 1)`；
+   而 `this.s` 之前被当成数字读（字符串 tag）→ `*deopt = 1`。
+3. 宿主 `src/quickjs.c:23603` 看到 deopt 跳 `restart:`（`:23660`），`pc = b->byte_code_buf`，
+   整个函数从头解释 → `this.i++` 执行第二次，`start` = 2。
+4. `:23614` 的 `++b->whale_deopt_count < 8` 解释了"第 1 次对、中间 8 次错、之后又对"。
+
+试过让 `get_field` 保持为值（`JS_WhaleObjFieldVal` + `WHALE_T_VAL`）：deopt 消失（`flag=0`），
+但 `temp/wh_inc_probe8.js` 给出 `[object Object]1` —— VAL 路径自己有既有缺陷，
+不是能一条腿改完的。diff 留在 `temp/_sub27_whale_jit.diff`，已回退。
+
+**下一轮方向**：deopt 要么带恢复 pc，要么在已提交 store 之后禁止 deopt（把该指令降级到 step 路径）。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| perftest 26 例 | 无 mismatch（bitops 122 / mixed 124 / objshape 130 / realistic 24 ms） |
+| 压测 69 例 | `cases=69 ok=69 wrong=0 fallback=0` |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | 三个 ok |
+| `tests/whale/*.js` | 11 个无 error |
+| `xmake check_exports` | 104 registered / 406 exported，全 ok |
+| `temp/wh_cm2.js`（`HOT=1`） | `this=true x=5..8`（修前第二行 `not a function`） |
+| `temp/wh_callmethod_argc.js` | `argc1: 10 12 14 16` / `argc0: 42 42 42 42` |
+
+## 教训
+
+**"只有第一次调用正确" = 那条路径的正确答案是解释器给的。**
+`call_method` 这个 bug 在默认阈值下 100% 隐藏，因为每个用例都先 deopt 一次。
+排查"第二次起才错"的问题，第一步应该是 `WHALE_JIT_HOT=1` 强制编译，
+让"先 deopt 一次"这个掩体消失。
+
+## 待办
+
+- deopt 的副作用回滚（上面那个根因）
+- 两个 SEGV 报告需要 WhaleNode 侧能跑的最小脚本
+- `temp/wh_inc_probe3/5/6/7.js`、`temp/wh_cmp2.js` 在 `HOT=1` 下 SEGV，都是"字符串字段 + 循环 + 方法调用"，与同一根因同源
+

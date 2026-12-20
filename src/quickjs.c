@@ -6057,6 +6057,44 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
         fprintf(stderr, "[hot] count=%u threshold=%d loops=%d bytelen=%d\n",
                 b->whale_call_count, whale_hot_threshold(b),
                 b->whale_loop_count, b->byte_code_len);
+    /* TEMPORARY DIAGNOSTIC (WhaleNode bisect): refuse to JIT a function by
+       name, so a miscompile can be pinned to one construct without patching
+       the generator. Remove once the bug is reported upstream. */
+    if (getenv("WHALE_JIT_SKIP_NAME")) {
+        /* Comma separated so a bisect can exclude several at once; "*" refuses
+           every named function, which isolates the anonymous ones. */
+        const char *skip = getenv("WHALE_JIT_SKIP_NAME");
+        const char *nm = b->func_name ? JS_AtomToCString(b->realm, b->func_name)
+                                      : NULL;
+        const char *wanted = nm ? nm : "";
+
+        if (strcmp(skip, "*") == 0 && !nm) {
+            if (nm)
+                JS_FreeCString(b->realm, nm);
+            return 0;                      /* skip every ANONYMOUS unit */
+        }
+        if (strcmp(skip, "!") == 0 && nm) {
+            JS_FreeCString(b->realm, nm);
+            return 0;                      /* skip every NAMED unit */
+        }
+        if (nm) {
+            const char *cur = skip;
+
+            while (*cur) {
+                const char *comma = strchr(cur, ',');
+                size_t len = comma ? (size_t)(comma - cur) : strlen(cur);
+
+                if (strlen(wanted) == len && memcmp(wanted, cur, len) == 0) {
+                    JS_FreeCString(b->realm, nm);
+                    return 0;
+                }
+                if (!comma)
+                    break;
+                cur = comma + 1;
+            }
+            JS_FreeCString(b->realm, nm);
+        }
+    }
     if (getenv("WHALE_JIT_DUMP") && b->func_name) {
         /* WHALE_JIT_DUMP=3 also names the function, which is what makes a
            miscompile traceable back to a source construct. */
@@ -10911,9 +10949,29 @@ int JS_WhaleObjFieldVal(JSContext *ctx, int slot, int atom,
     JSObject *p;
     JSValue *v;
 
-    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || out_slot < 0 ||
-        out_slot >= WHALE_OBJ_SLOTS)
+    if (out_slot < 0 || out_slot >= WHALE_OBJ_SLOTS)
         goto bad;
+    /* `s.slice(1, n)` on a string: the receiver is a primitive, so there is no
+       property table to resolve in - the method comes from String.prototype.
+       Everything below this point assumes an object, and refusing here is what
+       made every method call on a string deopt: the re-run then met a field the
+       earlier part of the same call had already written back (measured: a
+       `this.i++` executed twice, `start` one too large). JS_GetProperty is the
+       interpreter's own answer for exactly this case, so a primitive receiver
+       costs one call and stays correct. */
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT) {
+        int tag = JS_VALUE_GET_TAG(o);
+        JSValue r;
+
+        if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag) || tag == JS_TAG_BOOL ||
+            tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED)
+            goto bad;           /* no prototype worth chasing here */
+        r = JS_GetProperty(ctx, o, atom);
+        if (JS_IsException(r))
+            goto bad;
+        JS_WhaleObjSlot(ctx, out_slot, r);   /* takes over the reference */
+        return 1;
+    }
     p = JS_VALUE_GET_OBJ(o);
     if (p->class_id == JS_CLASS_WHALE_STRUCT) {
         WhaleStruct *ws = whale_struct_of(o);
