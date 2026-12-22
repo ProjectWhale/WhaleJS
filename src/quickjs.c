@@ -14826,6 +14826,16 @@ static JSProperty *add_property(JSContext *ctx,
             p->shape = new_sh;
         }
     }
+    sh = p->shape;
+    if (!sh->is_hashed && JS_REF_COUNT(sh) != 1) {
+        /* the shape is shared (e.g. pinned by the profile table):
+           clone it before modifying it in place */
+        new_sh = js_clone_shape(ctx, sh);
+        if (!new_sh)
+            return NULL;
+        js_free_shape(ctx->rt, sh);
+        p->shape = new_sh;
+    }
     assert(JS_REF_COUNT(p->shape) == 1);
     if (add_shape_property(ctx, &p->shape, p, prop, prop_flags))
         return NULL;
@@ -15839,22 +15849,21 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     uint32_t idx = 0;    /* prevent warning */
 
     sh = p->shape;
-    if (sh->is_hashed) {
-        if (JS_REF_COUNT(sh) != 1) {
-            if (pprs)
-                idx = *pprs - get_shape_prop(sh);
-            /* clone the shape (the resulting one is no longer hashed) */
-            sh = js_clone_shape(ctx, sh);
-            if (!sh)
-                return -1;
-            js_free_shape(ctx->rt, p->shape);
-            p->shape = sh;
-            if (pprs)
-                *pprs = &get_shape_prop(sh)[idx];
-        } else {
-            js_shape_hash_unlink(ctx->rt, sh);
-            sh->is_hashed = false;
-        }
+    if (JS_REF_COUNT(sh) != 1) {
+        /* the shape is shared (e.g. pinned by the profile table):
+           clone it. The resulting one is no longer hashed and is exclusive. */
+        if (pprs)
+            idx = *pprs - get_shape_prop(sh);
+        sh = js_clone_shape(ctx, sh);
+        if (!sh)
+            return -1;
+        js_free_shape(ctx->rt, p->shape);
+        p->shape = sh;
+        if (pprs)
+            *pprs = &get_shape_prop(sh)[idx];
+    } else if (sh->is_hashed) {
+        js_shape_hash_unlink(ctx->rt, sh);
+        sh->is_hashed = false;
     }
     return 0;
 }

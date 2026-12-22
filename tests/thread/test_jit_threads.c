@@ -47,6 +47,11 @@ typedef struct {
         }                                                                     \
     } while (0)
 
+static js_mutex_t gate_mu;
+static js_cond_t gate_cv;
+static int gate_entered;
+static int gate_go;
+
 static void thread_main(void *arg)
 {
     thread_result_t *r = arg;
@@ -56,6 +61,14 @@ static void thread_main(void *arg)
     uint32_t compiled_before;
     JSValue v;
     int32_t val = 0;
+
+    /* 所有线程到齐后同时开始，保证 JIT 编译阶段真正重叠。 */
+    js_mutex_lock(&gate_mu);
+    gate_entered++;
+    js_cond_broadcast(&gate_cv);
+    while (!gate_go)
+        js_cond_wait(&gate_cv, &gate_mu);
+    js_mutex_unlock(&gate_mu);
 
     rt = JS_NewRuntime();
     CHECK_T(r, rt != NULL);
@@ -71,7 +84,6 @@ static void thread_main(void *arg)
 
     JS_WhaleSetJitMode(ctx, JS_JIT_LAZY);
     JS_WhaleGetJitStats(ctx, &st);
-    compiled_before = st.compiled;
     compiled_before = st.compiled;
 
     v = JS_Eval(ctx, HOT_SRC, strlen(HOT_SRC), "<jit-thread>",
@@ -116,6 +128,7 @@ int main(void)
     js_thread_t threads[TEST_THREADS];
     thread_result_t results[TEST_THREADS];
     int created[TEST_THREADS];
+    int created_count = 0;
     int i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -171,17 +184,28 @@ int main(void)
     JS_FreeRuntime(rt);
 
     /* ---- N 线程并发 ---- */
+    js_mutex_init(&gate_mu);
+    js_cond_init(&gate_cv);
     for (i = 0; i < TEST_THREADS; i++) {
         memset(&results[i], 0, sizeof(results[i]));
         results[i].id = i + 1;
         created[i] = (js_thread_create(&threads[i], thread_main,
                                        &results[i], 0) == 0);
-        if (!created[i]) {
+        if (created[i]) {
+            created_count++;
+        } else {
             printf("FAIL %s:%d: thread %d: js_thread_create failed\n",
                    __FILE__, __LINE__, i + 1);
             failures++;
         }
     }
+
+    js_mutex_lock(&gate_mu);
+    while (gate_entered < created_count)
+        js_cond_wait(&gate_cv, &gate_mu);
+    gate_go = 1;
+    js_cond_broadcast(&gate_cv);
+    js_mutex_unlock(&gate_mu);
 
     for (i = 0; i < TEST_THREADS; i++) {
         thread_result_t *r = &results[i];
@@ -209,6 +233,9 @@ int main(void)
                    r->id, (int)r->value, r->compiled_delta);
         }
     }
+
+    js_cond_destroy(&gate_cv);
+    js_mutex_destroy(&gate_mu);
 
     if (failures) {
         printf("whale_thread_test: %d FAILED\n", failures);

@@ -9835,3 +9835,62 @@ token workspace、失败统计。
 - wwx64 旧表按设计不释放（O(log n) 次扩容，量级为指针数组）。
 - MSVC 分支的 `_Interlocked*` 原子宏本机（mingw gcc）未编译验证。
 - increment-readback（deopt 从 pc 0 重放整帧）仍未修。
+
+
+# <269> profile 表 pinned 的 shape 仍被原地 resize/释放（WhaleNode _full16 回归）
+
+## 起点：`doc-internal/whalejs-jit-full16-regressions.md`
+
+WhaleNode `7e5b236` + 预编译库 `837d12b`：
+`test-domain-stack.js` 约 40% 概率 `0xC0000005`；gdb 现场
+`whale_prof_record+0x32e` -> `js_free_shape0` 遍历已释放内存的哈希链。
+报告归因是「`whale_prof_record()` 没 `js_dup_shape()`」——**但那是 2026-10-20
+的旧报告，`a68b9ae` 已经加过 `js_dup_shape`（`whale_prof_site_release` /
+`whale_memo_discard` 也释放）。**
+（同报告里的 `test-tls-honorcipherorder.js` 是 WhaleNode 自己
+`src/lib_c/mod_tls_http.c` 的槽位复用竞态，JIT off 同样崩，不归 WhaleJS。）
+
+## 根因：pin 住引用不等于地址不变
+
+QuickJS 的「shape 被共享就不能原地改」只检查了 `is_hashed`，没有检查引用计数：
+
+- `add_property()`：non-hashed 分支只有 `assert(JS_REF_COUNT(p->shape) == 1)`
+  （release 构建断言消失），之后 `add_shape_property` -> `resize_properties`
+  会 `js_realloc` 或新分配 + `js_free(old_sh)`，pinned 的 shape 指针立刻悬空。
+- `js_shape_prepare_update()`：只在 `if (sh->is_hashed)` 里检查 refcount；
+  non-hashed + refcount>1 直接原地改（proto/flags/delete），
+  `delete_property` -> `compact_properties` 同样会 `js_free(old_sh)`。
+
+复现：debug 构建 `temp/wh_prof_move6.js` 直接命中
+`Assertion failed: JS_REF_COUNT(p->shape) == 1, src\quickjs.c`（5/5）。
+
+## 修法：不变量改为「refcount != 1 就不能原地改 shape」
+
+`src/quickjs.c`：
+1. `js_shape_prepare_update()`：首查 `JS_REF_COUNT(sh) != 1` -> `js_clone_shape`（先算
+   `pprs` 的索引再 clone）；只有 `refcount == 1 && is_hashed` 才走 unlink 分支。
+2. `add_property()`：hashed 分支之后新增
+   `if (!sh->is_hashed && JS_REF_COUNT(sh) != 1)` -> `js_clone_shape`（clone 出来
+   `is_hashed=false`，不 link hash 表）。
+
+确认不需要改：`compact_properties`（唯一调用点 `delete_property` 之前已
+`js_shape_prepare_update`）、`resize_properties`（`add_shape_property` 由
+`add_property`/`js_new_shape_with2` 调、`convert_fast_array_to_array` 之前已
+prepare_update）、`JS_SetPrototypeInternal`、`JS_DefineProperty`、`JS_AutoInitProperty`
+（都先 prepare_update）。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| debug `temp/wh_prof_move6.js` ×3 | `done 194 2000`，不再触发断言 |
+| release `temp/wh_prof_move6.js` ×5 | exit 0 |
+| `wh_prof_move4.js` / `wh_prof_move5.js` ×3 | exit 0 |
+| perftest 26 例 | 26/26，0 mismatch |
+| 压测 69 例 | `cases=69 ok=69 wrong=0 fallback=0` |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` / `whale_thread_test` | 全 ok |
+| `tests/whale/*.js` | 11 pass，`jit-readback.js` 已知预期失败 |
+| `xmake check_exports` | 104 registered / 406 exported，全 ok |
+
+另外修了上一轮留下的 `tests/thread/test_jit_threads.c` 里重复的
+`rt = JS_NewRuntime();`（会泄漏一个 runtime）。
