@@ -3364,13 +3364,24 @@ static int whale_struct_col(JSContext *ctx, WhaleStruct *ws, JSAtom name)
     return -1;
 }
 
-/* Read a column as a number. 0 means "not a plain number here", and the caller keeps
-   to the ordinary path - the column may hold a string, or the name may not be a column
-   at all. */
+/* Read a column of a laid-out object as a number. 0 means "not a plain number
+   here", and the caller keeps to the ordinary path - the column may hold a
+   string, or the name may not be a column at all.
+
+   The slot does not always hold a layout. A literal built as frame columns
+   becomes a plain object the moment it is stored where the layout does not
+   follow (an array element, a call argument), and reading it back through the
+   same site then arrives here with an ordinary object. Answering 0 there is not
+   "not a number" - the generated code turns it into a deopt and discards the
+   whole frame's result, which is how `a[k].x` over one shape plus `a2[k].y` over
+   another answered 0. So an ordinary object is read the ordinary way: own data
+   property, same atom. An accessor or a prototype hit still answers 0 - those
+   have side effects or a chain to walk, and the interpreter does that better
+   than a helper pretending to be a column read. */
 int JS_WhaleStructFieldNum(JSContext *ctx, int slot, JSAtom name, double *out)
 {
     WhaleStruct *ws;
-    JSValue v;
+    JSValue o, v;
     int col;
 
     if (whale_str_stat_on()) {
@@ -3379,15 +3390,30 @@ int JS_WhaleStructFieldNum(JSContext *ctx, int slot, JSAtom name, double *out)
         if (n == 1 || (n & (n - 1)) == 0)
             fprintf(stderr, "[str-stat] FieldNum calls=%ld\n", n);
     }
-    if (slot < 0 || slot >= WHALE_OBJ_SLOTS)
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS || !out)
         return 0;
-    ws = whale_struct_of(whale_frame_obj_slots(ctx)[slot]);
-    if (!ws || !out)
-        return 0;
-    col = whale_struct_col(ctx, ws, name);
-    if (col < 0 || (uint32_t)col >= ws->nslots)
-        return 0;
-    v = ws->data[col];
+    o = whale_frame_obj_slots(ctx)[slot];
+    ws = whale_struct_of(o);
+    if (!ws) {
+        JSObject *p;
+        JSProperty *pr;
+        JSShapeProperty *prs;
+
+        if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
+            return 0;
+        p = JS_VALUE_GET_OBJ(o);
+        if (p->class_id != JS_CLASS_OBJECT)
+            return 0;
+        prs = find_own_property(&pr, p, name);
+        if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            return 0;
+        v = pr->u.value;
+    } else {
+        col = whale_struct_col(ctx, ws, name);
+        if (col < 0 || (uint32_t)col >= ws->nslots)
+            return 0;
+        v = ws->data[col];
+    }
     if (JS_VALUE_GET_TAG(v) == JS_TAG_FLOAT64) {
         *out = JS_VALUE_GET_FLOAT64(v);
         return 1;

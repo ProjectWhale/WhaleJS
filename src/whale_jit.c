@@ -1672,13 +1672,16 @@ static const char *whale_op_name(int op)
    fold_materialize can hand out, plus the canonical per-slot names an inlined
    body uses.
 
-   This is a *stack* array, and Windows requires a stack probe (`__chkstk`) for
-   a frame over one page while TinyCC emits none - a function whose tail pushed
-   the frame past 4KB could not be compiled at all. So the tail is capped at a
-   size that stays inside one page, and a function needing more keeps the
-   interpreter. That cap is what the old constant was really expressing; it
-   just was not stated. */
-#define WHALE_VTAIL_STACK_MAX 320
+
+   This is a *stack* array, and the cap here used to be 320 because a frame
+   over one page needs a Windows stack probe that TinyCC did not generate - a
+   function whose tail pushed the frame past 4KB could not be compiled at all.
+   That is fixed in x86_64-gen.c: the probed prologue now builds its own frame
+   and calls the probe only to touch the pages, so a frame of any size is legal.
+   What is left is a sanity bound - one slot per opcode of the function is the
+   true ceiling, and this covers every real function with room to spare while
+   keeping a pathological one from reserving megabytes of stack. */
+#define WHALE_VTAIL_STACK_MAX 8192
 #define WHALE_VTAIL(len) \
     ((len) > WHALE_VTAIL_STACK_MAX ? WHALE_VTAIL_STACK_MAX : (len))
 

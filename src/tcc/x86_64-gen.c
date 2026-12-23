@@ -1119,7 +1119,12 @@ void gfunc_call(int nb_args)
 }
 
 
-#define FUNC_PROLOG_SIZE 11
+/* Bytes reserved at the front of every function for the prologue, which is
+   written by gfunc_epilog once the frame size is known. The largest form is
+   the probed one - push %rbp (1) + mov %rsp,%rbp (3) + mov $v,%eax (5) +
+   call __chkstk (5) + sub %rax,%rsp (3) = 17 - and the short form is padded
+   up to it with nops. */
+#define FUNC_PROLOG_SIZE 17
 
 /* generate function prolog of type 't' */
 void gfunc_prolog(CType *func_type)
@@ -1230,15 +1235,41 @@ void gfunc_epilog(void)
     v = (func_scratch + -loc + 15) & -16;
 
     if (v >= 4096) {
+        /* A frame this large needs the Windows stack probe, and the probe is
+           only that: it touches every page of the range so a hit on a guard
+           page is a real stack overflow, and it returns with rax unchanged.
+
+           The frame is allocated here, the way MSVC and gcc do it. Leaving
+           rsp alone and trusting __chkstk to build the frame (which is what
+           this emitted before, matching the chkstk.S in win32/lib) only works
+           with that one assembly implementation: a probe-only __chkstk - the
+           documented Windows ABI, and what a host symbol has to be - leaves
+           rbp on the caller's frame, so every local and every parameter home
+           slot of this function lands in the caller's stack.
+
+           rbp is set up first, so the unwind record tccpe.c writes
+           (PrologSize=4, UWOP_PUSH_NONVOL rbp @1, UWOP_SET_FPREG @4) still
+           describes the bytes it claims to. */
         Sym *sym = external_global_sym(TOK___chkstk, &func_old_type, 0);
+        o(0xe5894855);  /* push %rbp, mov %rsp, %rbp */
         oad(0xb8, v); /* mov stacksize, %eax */
-        oad(0xe8, 0); /* call __chkstk, (does the stackframe too) */
+        oad(0xe8, 0); /* call __chkstk - probes, the frame stays ours */
         greloca(cur_text_section, sym, ind-4, R_X86_64_PC32, -4);
-        o(0x90); /* fill for FUNC_PROLOG_SIZE = 11 bytes */
+        o(0xc42948); /* sub %rax, %rsp - 48 29 c4 */
     } else {
         o(0xe5894855);  /* push %rbp, mov %rsp, %rbp */
         o(0xec8148);  /* sub rsp, stacksize */
         gen_le32(v);
+    }
+    /* Pad the hole to FUNC_PROLOG_SIZE: gfunc_prolog reserved that many bytes
+       and what it emitted after them (the register-parameter stores) is
+       already placed, so a short prologue must not shorten the hole. Counted
+       rather than compared against ind, because g() writes nothing while
+       nocode_wanted and ind would never reach the end. */
+    {
+        int pad = (int)func_sub_sp_offset - ind;
+        while (pad-- > 0)
+            o(0x90);
     }
 
     /* add the "func_scratch" area after each alloca seen */

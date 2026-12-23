@@ -9893,4 +9893,65 @@ prepare_update）、`JS_SetPrototypeInternal`、`JS_DefineProperty`、`JS_AutoIn
 | `xmake check_exports` | 104 registered / 406 exported，全 ok |
 
 另外修了上一轮留下的 `tests/thread/test_jit_threads.c` 里重复的
+另外修了上一轮留下的 `tests/thread/test_jit_threads.c` 里重复的
 `rt = JS_NewRuntime();`（会泄漏一个 runtime）。
+
+## <270> 大栈帧（>=4KB）：prologue 改成真实编译器形态，`__chkstk` 只探页
+
+WhaleNode 报告 #7（`_loop` 在 `JS_WhaleVarRefGetObj` 崩，exit 5）的根因不在
+闭包槽位，而在 TinyCC x86_64 PE 的大栈帧 prologue。
+
+**根因**：`src/tcc/x86_64-gen.c` 对 `v >= 4096` 只发
+`mov $v,%eax; call __chkstk; nop`，**一条建帧指令都没有**（注释写 "does the
+stackframe too"）。stock TCC 能跑是因为它的 libtcc1 里带了
+`src/tcc/win32/lib/chkstk.S:36-55`，那个 `__chkstk` 自己建帧 + 设 rbp + 探页。
+但 WhaleJS 的 JIT 走 `nostdlib=1`，`__chkstk` 来自宿主符号
+`whale_jit_chkstk`（`src/whale_jit.c:16535`），那是 MSVC/GCC 语义：**只探页、
+不改 rsp/rbp**。两种 ABI 相反 → 大帧函数的局部量与形参 home 槽全部落进调用者
+帧 → SEGV。实测 `temp/loop_closure_repro.js` 5/5 exit 139。
+
+**修法**（照真实编译器）：本机 `gcc -O2` 对 7208 字节帧发的是
+`mov $0x1c28,%eax / call __chkstk / sub %rax,%rsp`。所以：
+- `FUNC_PROLOG_SIZE` 11 → 17（最长形态 4+5+5+3）；
+- `v >= 4096`：`push %rbp; mov %rsp,%rbp` → `mov $v,%eax` → `call __chkstk`
+  → `sub %rax,%rsp`。`push/mov` 仍在偏移 0..4，所以 `tccpe.c` 那条全局共享的
+  `.xdata`（PrologSize=4、UWOP_PUSH_NONVOL rbp @1、UWOP_SET_FPREG @4）继续字面正确；
+- 短序言补 nop 到 17 字节（用计数，`nocode_wanted` 时 `g()` 不写字节）；
+- `__chkstk` 宿主符号保持 probe-only，现在与 codegen 一致。
+
+实测生成的字节：大帧 `55 48 89 e5 b8 10 10 00 00 e8 .. .. .. .. 48 29 c4`，
+小帧 `55 48 89 e5 48 81 ec c0 00 00 00` + 6×nop。
+
+**顺带修的既有缺陷**（同一次排查中撞到，与 chkstk 无关）：
+`JS_WhaleStructFieldNum` 原来只认 `WHALE_STRUCT`，非 struct 直接返回 0，而生成
+代码把 0 当成 `*deopt = 1` → wrapper `if (*deopt) return 0;` → 整个帧的结果被
+丢弃。读侧用的是**函数级**标志 `whale_ret_obj_g` 当**逐值类型断言**，所以一个
+按 frame 列布局构造、存进数组后物化成普通对象的字面量，再从数组读字段时必然
+踩中。最小复现：同函数里两个 shape 不同的对象数组，其中一个是内联函数构造的，
+第二次调用起结果变 0（`temp/min4.js`、`temp/min8.js`、
+`temp/stress/cases/rec_two_arrays.js`）。修法：slot 里不是 layout 时按普通对象
+读 own data property（accessor / prototype 仍返回 0），语义与
+`JS_WhaleObjFieldNum` 的双类路径一致。
+
+`WHALE_VTAIL_STACK_MAX` 320 → 8192：那个 320 当初只是为了把 `_wsv` 压在
+Windows 一页以内（prologue 不可用的绕行方案），prologue 修好后它只剩
+"别 reserving 兆字节栈"的健全性作用。
+
+**验证**：
+- `temp/loop_closure_repro.js` ×5 exit 0（改前 SEGV 139）
+- `tests/whale/jit-big-frame.js`（新增回归）ok
+- `temp/stress/cases/rec_two_arrays.js` `check=14000`、`temp/min8.js` `14000 14000`
+- perftest 26 例 0 mismatch（objshape 139ms，与改动前的 130-135 持平）
+- 压测 `cases=69 ok=69 wrong=0 fallback=0`
+- `whale_test`（含新增 `check_big_frame`：`[frame] >4KB frame: probe entered 2 time(s)`）、
+  `whale_wasm_test` / `whale_promise_test` / `whale_thread_test` 全 ok
+- `tests/whale/*.js` 13 pass（含 `jit-readback.js`）
+- `xmake check_exports` 104 registered / 406 exported ok
+
+**排障教训（值钱的一条）**：`xmake f --builddir=build-dbg2` 会**永久覆盖**
+`.xmake/windows/x64/xmake.conf` 的 `builddir`，之后所有 `xmake -y` 都去构建那个
+目录，`build/` 下的二进制变成陈旧的 —— 这次因此产生了“HEAD 是 14000 / 我的改动
+是 0”“debug 正确 release 错误”等一系列**假结论**，最后才发现两边跑的其实是
+同一个旧二进制。判断真编译：日志耗时 15s+ 才是真编，1 秒级是缓存命中；必要时
+`grep -a -c` 在 exe 里查一个刚加的字符串标记。另外 bash 下 `cd /c/aaa/WhaleJS`
+会变成 `C:/c/aaa/WhaleJS`（不存在），终端要用 `shell=cmd` + `cd /d C:\aaa\WhaleJS`。
