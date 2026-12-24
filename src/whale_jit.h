@@ -433,6 +433,10 @@ JS_EXTERN JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it b
 /* Park a plain number in slot k, so it can be a call argument (JS_Call takes
    JSValues, and an argument has to stay visible to GC while the callee runs). */
 JS_EXTERN int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
+/* Park a boolean in slot k. The generator holds booleans as 0/1 in its double
+   domain; boxing one with JS_WhaleObjSlotNum made `'eq=' + (a === b)` answer
+   `eq=0`, because the value is a boolean to JS and not a number. */
+JS_EXTERN int JS_WhaleObjSlotBool(JSContext *ctx, int slot, int b);
 /* Call the value in func_slot with the arguments parked in
    arg_base..arg_base+argc-1. The result is parked in ret_slot, or dropped when
    ret_slot is negative. 0 means deopt (the call threw). Callee and arguments are

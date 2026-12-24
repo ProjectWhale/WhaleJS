@@ -4302,6 +4302,18 @@ int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v)
     return 1;
 }
 
+/* Park a boolean in slot k. The generator carries booleans as 0/1 in its
+   double domain, and boxing one with JS_WhaleObjSlotNum turned every
+   `'eq=' + (a === b)` into `eq=0`: the value is a boolean to JS, not a
+   number, and only this helper can say so. */
+int JS_WhaleObjSlotBool(JSContext *ctx, int slot, int b)
+{
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    JS_WhaleObjSlot(ctx, slot, JS_NewBool(ctx, b != 0));
+    return 1;
+}
+
 /* Duplicate slot src into slot dst - how a value that is already parked (an
    object literal, a property that is not a number) gets into the contiguous
    scratch area a compiled call needs. */

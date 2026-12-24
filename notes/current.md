@@ -9955,3 +9955,39 @@ Windows 一页以内（prologue 不可用的绕行方案），prologue 修好后
 同一个旧二进制。判断真编译：日志耗时 15s+ 才是真编，1 秒级是缓存命中；必要时
 `grep -a -c` 在 exe 里查一个刚加的字符串标记。另外 bash 下 `cd /c/aaa/WhaleJS`
 会变成 `C:/c/aaa/WhaleJS`（不存在），终端要用 `shell=cmd` + `cd /d C:\aaa\WhaleJS`。
+
+## <271> increment-readback：字符串字段被当数字读 → deopt 重放整帧
+
+WhaleNode 报告 `whalejs-jit-increment-readback.md`：`this.i++; const start = this.i;
+while (this.i < this.s.length) ...` 第二次调用起 `start` 大 1。
+
+**根因不是报告猜的"写回与表达式结果共用寄存器"**：生成代码里读回用的是独立的
+`fp[2]` 缓存对，真的重新读内存。真因是 `this.s`（字符串）走了**数值**字段路径：
+`_wsv[3] = (fp->tag==8) ? ... : JS_WhaleObjValueNum(...)`，对非数值无条件
+`*deopt = 1`；宿主 `JS_CallInternal` 从 pc 0 重放整帧，已经写进对象字段的
+`this.i++` 再执行一次。`WHALE_DEOPT_DBG=1` 现场 `[deopt] call=1..8 flag=1`，
+第 9 次起 `whale_deopt_count` 到 8 退役入口，答案又变对。
+
+修法（`src/whale_jit.c` + `src/quickjs.c` + `src/whale_jit.h`）：
+
+1. `whale_consumes_value_at()`：从 `get_field` 往后按栈深度走到消费者，1=当值用
+   （走 `JS_WhaleObjFieldVal` 停到对象槽）、0=当数用、2=判不出（交给 step 路径）。
+2. `whale_feeds_method_call()` 改成按栈深度走参数表达式（`this.s.slice(start, this.i)`
+   的参数含 `get_field` 时不再误判为非方法调用）。
+3. `OP_tail_call_method` 补 return：尾调用结果经 `ret_obj` 返回。之前落到循环的
+   `this.i++` 绕回循环头，第二次调用返回 null。
+4. `WHALE_EMIT_CONCAT_ATOM_INT` 回退路径用 `WHALE_VAL_SLOT(cur[var_count+ia])`
+   而不是栈下标 `ia`（`"i=" + this.i` 曾答 `[object Object]1`）。
+5. 布尔装箱统一走 `WHALE_BOX_OPERAND` → 新增 `JS_WhaleObjSlotBool`（`'eq=' + (a === b)`
+   曾答 `eq=0`）。
+6. `put_loc`/`set_loc` 保留 `WHALE_T_OBJ` 不统一成 VAL（否则 `flags[k]` 的 Uint8Array
+   局部退回 step，sieve 60ms→346ms）。
+
+**验证**：`tests/whale/jit-readback.js` 6 checks 全绿（之前 5 shape 全红）；
+perftest 26 例 0 mismatch（sieve 68 / bitops 121 / objshape 128 / realistic 24）；
+压测 69 例 `wrong=0 fallback=0`；4 个 C 测试 ok（`check_big_frame` 新增 prologue
+字节断言 `55 48 89 e5 b8 v e8 .. 48 29 c4` + `v%16==0`）；tests/whale 13 例全过；
+`check_exports` 105/407 ok。
+
+**遗留**：`{ flag: a === b }` 对象字面量字段仍把布尔当 double 写（`JS_WhaleObjDefineNum`
+路径，既有缺陷）；deopt 仍从 pc 0 重放（本轮修的是触发它的读路径，不是重放本身）。

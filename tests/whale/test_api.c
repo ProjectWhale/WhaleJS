@@ -271,6 +271,36 @@ static void check_big_frame(void)
         /* Reaching this at all means the >4KB prologue ran; that it ran twice
            means both calls did. */
         CHECK(probe_calls >= 2);
+        /* The prologue bytes themselves. An answer-only test cannot see a
+           prologue that forgot to build the frame (both the local and its
+           read-back land in the same wrong place), and the crash it causes
+           looks like a random SEGV somewhere else. The contract:
+
+               55 48 89 e5          push %rbp; mov %rsp,%rbp
+               b8 <v: int32>        mov $v,%eax
+               e8 <rel32>           call __chkstk
+               48 29 c4             sub %rax,%rsp
+
+           v is the frame size and must be 16-byte aligned: the SysV x64
+           convention is rsp%16==8 at entry, push rbp makes it 0, and a
+           misaligned sub would break every movaps in a callee. */
+        {
+            const unsigned char *p = (const unsigned char *)(uintptr_t)fn;
+            unsigned v;
+
+            CHECK(p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 && p[3] == 0xe5);
+            CHECK(p[4] == 0xb8);
+            v = (unsigned)p[5] | ((unsigned)p[6] << 8) |
+                ((unsigned)p[7] << 16) | ((unsigned)p[8] << 24);
+            CHECK(v >= 4096);
+            CHECK((v & 15u) == 0);
+            CHECK(p[9] == 0xe8);
+            CHECK(p[14] == 0x48 && p[15] == 0x29 && p[16] == 0xc4);
+            if (!(p[0] == 0x55 && p[4] == 0xb8 && p[9] == 0xe8 &&
+                  p[14] == 0x48 && p[15] == 0x29 && p[16] == 0xc4))
+                printf("  [frame] prologue bytes: %02x %02x %02x %02x %02x ... %02x %02x %02x\n",
+                       p[0], p[1], p[2], p[3], p[4], p[14], p[15], p[16]);
+        }
 #else
         printf("  [frame] >4KB frame: ok (plain sub rsp path)\n");
 #endif
