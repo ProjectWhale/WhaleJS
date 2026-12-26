@@ -965,8 +965,14 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
 {
     /* Set once tcc_open_bf/tccelf_begin_file have run, so the longjmp path
        unwinds exactly what was opened. A failure inside preprocess_start
-       happens before the unit exists and must not run end_file on it. */
-    int unit_open = 0;
+       happens before the unit exists and must not run end_file on it.
+
+       volatile: the handler below reads it after a longjmp, and a local
+       written after setjmp() is indeterminate on that path unless it is
+       volatile - the compiler was keeping it in a register that still held
+       the setjmp-time 0, so the unwind never ran and every failed unit
+       stayed in the shared symbol table. */
+    volatile int unit_open = 0;
 
     if (!s)
         return 0;

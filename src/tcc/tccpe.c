@@ -342,6 +342,10 @@ struct import_symbol {
     int sym_index;
     int iat_index;
     int thk_offset;
+    /* Further symtab entries for the same imported object: they all name the
+       slot, so pe_build_imports() patches them together with iat_index. */
+    void **dup_syms;
+    int nb_dup_syms;
 };
 
 struct pe_import_info {
@@ -785,9 +789,11 @@ found_dll:
 
 void pe_free_imports(struct pe_info *pe)
 {
-    int i;
+    int i, k;
     for (i = 0; i < pe->imp_count; ++i) {
         struct pe_import_info *p = pe->imp_info[i];
+        for (k = 0; k < p->sym_count; ++k)
+            dynarray_reset(&p->symbols[k]->dup_syms, &p->symbols[k]->nb_dup_syms);
         dynarray_reset(&p->symbols, &p->sym_count);
     }
     dynarray_reset(&pe->imp_info, &pe->imp_count);
@@ -796,7 +802,7 @@ void pe_free_imports(struct pe_info *pe)
 /*----------------------------------------------------------------------------*/
 static void pe_build_imports(struct pe_info *pe)
 {
-    int thk_ptr, ent_ptr, dll_ptr, sym_cnt, i;
+    int thk_ptr, ent_ptr, dll_ptr, sym_cnt, i, j;
     DWORD rva_base = pe->thunk->sh_addr - pe->imagebase;
     int ndlls = pe->imp_count;
 
@@ -854,6 +860,12 @@ static void pe_build_imports(struct pe_info *pe)
 
                 org_sym->st_value = thk_ptr;
                 org_sym->st_shndx = pe->thunk->sh_num;
+                for (j = 0; j < p->symbols[k]->nb_dup_syms; ++j) {
+                    ElfW(Sym) *dup = (ElfW(Sym) *)symtab_section->data
+                        + (int)(intptr_t)p->symbols[k]->dup_syms[j];
+                    dup->st_value = thk_ptr;
+                    dup->st_shndx = pe->thunk->sh_num;
+                }
 
                 if (dllref)
                     v = 0, ordinal = imp_sym->st_value; /* ordinal from pe_load_def */
@@ -1226,174 +1238,164 @@ static int pe_check_symbols(struct pe_info *pe)
     ElfW(Sym) *sym;
     int sym_index, sym_end;
     int ret = 0;
+    int pass;
 
-    /* WhaleJS: a failed link must not leave its IAT slots behind.
+    /* Two passes over the undefined symbols.
 
-       This function creates one `IAT.<name>` helper symbol per imported
-       function, and pe_build_imports() is what later points it at the thunk.
-       When the link fails (an undefined symbol, a parse error upstream) that
-       second step never runs, so the helpers stay SHN_UNDEF in the shared
-       symbol table - and the NEXT tcc_relocate() walks them, sees undefined
-       symbols, and fails too. One bad unit then poisons every compile after
-       it, which is exactly what WhaleNode reported as "undefined symbol
-       'IAT.JS_WhaleVarRefPval'" on a function that never referenced it.
+       The first only validates: every SHN_UNDEF symbol has to resolve to an
+       import (or be weak) before the second pass appends anything. The symbol
+       table and the text section belong to the one TCCState that outlives this
+       link - every later compile relocates them again - so a link that fails
+       must leave them exactly as it found them. Appending first and rolling
+       back afterwards is not an option: the helpers are already in the symbol
+       hash and the thunks already have relocations against them.
 
-       Rolling the helper symbols back here costs nothing on the success path:
-       pe_build_imports() runs right after this returns and re-creates them. */
-    int iat_mark = symtab_section->data_offset;
+       The second pass binds: a function import gets an `IAT.<name>` helper
+       symbol and a `jmp [IAT]` thunk, which pe_build_imports() later points at
+       the slot. A second symbol for an import already bound in this pass
+       (stricmp/_stricmp, or a duplicate name) reuses the thunk instead of
+       building another helper - that orphan used to be left SHN_UNDEF and was
+       reported by the next relocate. */
+    for (pass = 0; pass < 2; pass++) {
+        if (pass == 1)
+            pe_align_section(text_section, 8);
+        sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
+        for (sym_index = 1; sym_index < sym_end; ++sym_index) {
 
-    pe_align_section(text_section, 8);
-
-    sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
-    for (sym_index = 1; sym_index < sym_end; ++sym_index) {
-
-        sym = (ElfW(Sym) *)symtab_section->data + sym_index;
-        if (sym->st_shndx == SHN_UNDEF) {
-
-            const char *name = (char*)symtab_section->link->data + sym->st_name;
-            unsigned type = ELFW(ST_TYPE)(sym->st_info);
-            int imp_sym;
-            struct import_symbol *is;
-
-            /* An `IAT.<name>` helper left behind by a link that failed. Its
-               thunk and its real symbol went with that unit, so there is
-               nothing to bind it to; pe_build_imports() would have rebound it
-               on the success path. Treat it as satisfied - otherwise every
-               later relocate reports it, and one failed compile poisons the
-               whole JIT. */
-            if (strncmp(name, "IAT.", 4) == 0) {
-                sym->st_info = ELFW(ST_INFO)(STB_WEAK, STT_NOTYPE);
+            sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+            if (sym->st_shndx != SHN_UNDEF) {
+                /* if -rdynamic option, then export all non local symbols */
+                if (pass && pe->s1->rdynamic
+                    && ELFW(ST_BIND)(sym->st_info) != STB_LOCAL)
+                    sym->st_other |= ST_PE_EXPORT;
                 continue;
             }
 
-            imp_sym = pe_find_import(pe->s1, sym);
+            {
+                const char *name = (char*)symtab_section->link->data + sym->st_name;
+                unsigned type = ELFW(ST_TYPE)(sym->st_info);
+                int imp_sym;
+                struct import_symbol *is;
 
-            if (whale_dbg_env("WHALE_JIT_DUMP"))
-                fprintf(stderr, "[pe] undef '%s' type=%u other=0x%x -> imp_sym=%d\n",
-                        name, type, (unsigned)sym->st_other, imp_sym);
+                imp_sym = pe_find_import(pe->s1, sym);
 
-            /* An `IAT.<name>` helper this function created for an earlier link
-               that then failed. Its real symbol is gone (the unit was rolled
-               back), so there is nothing to bind it to and nothing that uses
-               it - every thunk that referenced it went with the unit. Skipping
-               it is what stops one failed compile from making every later one
-               report it. */
-            if (imp_sym <= 0) {
-                if (strncmp(name, "IAT.", 4) == 0)
+                if (whale_dbg_env("WHALE_JIT_DUMP"))
+                    fprintf(stderr, "[pe] undef '%s' type=%u other=0x%x -> imp_sym=%d\n",
+                            name, type, (unsigned)sym->st_other, imp_sym);
+
+                if (imp_sym <= 0) {
+                    if (ELFW(ST_BIND)(sym->st_info) == STB_WEAK)
+                        /* STB_WEAK undefined symbols are accepted */
+                        continue;
+                    if (whale_dbg_env("WHALE_JIT_DUMP"))
+                        fprintf(stderr, "[pe] NOTFOUND '%s' idx=%d imp_sym=%d\n",
+                                name, sym_index, imp_sym);
+                    tcc_error_noabort("undefined symbol '%s'%s", name,
+                        imp_sym < 0 ? ", missing __declspec(dllimport)?":"");
+                    ret = -1;
                     continue;
-                goto not_found;
-            }
+                }
+                if (pass == 0)
+                    continue;
 
-            if (type == STT_NOTYPE) {
-                /* symbols from assembler have no type, find out which */
-                if (pe_isafunc(sym_index))
-                    type = STT_FUNC;
-                else
-                    type = STT_OBJECT;
-            }
+                if (type == STT_NOTYPE) {
+                    /* symbols from assembler have no type, find out which */
+                    if (pe_isafunc(sym_index))
+                        type = STT_FUNC;
+                    else
+                        type = STT_OBJECT;
+                }
 
-            is = pe_add_import(pe, imp_sym);
-            /* Remember the symbol so a later link into the same state can put
-               it back to SHN_UNDEF. Linking rebinds imports, and that is what
-               stops them looking like imports - the next pe_check_symbols()
-               would then find none at all. Restoring them (pe_restore_imports)
-               is what makes a second link work. */
-            dynarray_add(&pe->s1->pe_import_syms, &pe->s1->nb_pe_import_syms,
-                         (void *)(intptr_t)sym_index);
+                is = pe_add_import(pe, imp_sym);
+                /* Remember the symbol so a later link into the same state can put
+                   it back to SHN_UNDEF. Linking rebinds imports, and that is what
+                   stops them looking like imports - the next pe_check_symbols()
+                   would then find none at all. Restoring them (pe_restore_imports)
+                   is what makes a second link work. */
+                dynarray_add(&pe->s1->pe_import_syms, &pe->s1->nb_pe_import_syms,
+                             (void *)(intptr_t)sym_index);
 
-            if (type == STT_FUNC) {
-                unsigned long offset = is->thk_offset;
-                if (offset) {
-                    /* got aliased symbol, like stricmp and _stricmp */
+                if (type == STT_FUNC) {
+                    unsigned long offset = is->thk_offset;
+                    if (offset) {
+                        /* got aliased symbol, like stricmp and _stricmp */
+                    } else {
+                        char buffer[100];
+                        WORD *p;
 
-                } else {
-                    char buffer[100];
-                    WORD *p;
+                        /* An object symbol for the same import may have
+                           claimed iat_index first; it names the same slot,
+                           so keep it alongside the helper. */
+                        if (is->iat_index && is->iat_index != sym_index)
+                            dynarray_add(&is->dup_syms, &is->nb_dup_syms,
+                                         (void *)(intptr_t)is->iat_index);
 
-                    /* add a helper symbol, will be patched later in
-                       pe_build_imports */
-                    sprintf(buffer, "IAT.%s", name);
-                    is->iat_index = put_elf_sym(
-                        symtab_section, 0, sizeof(DWORD),
-                        ELFW(ST_INFO)(STB_GLOBAL, STT_OBJECT),
-                        0, SHN_UNDEF, buffer);
+                        /* add a helper symbol, will be patched later in
+                           pe_build_imports */
+                        sprintf(buffer, "IAT.%s", name);
+                        is->iat_index = put_elf_sym(
+                            symtab_section, 0, sizeof(DWORD),
+                            ELFW(ST_INFO)(STB_GLOBAL, STT_OBJECT),
+                            0, SHN_UNDEF, buffer);
 
-                    offset = text_section->data_offset;
-                    /* add the 'jmp IAT[x]' instruction */
+                        offset = text_section->data_offset;
+                        /* add the 'jmp IAT[x]' instruction */
 #if defined(TCC_TARGET_ARM)
-                    p = section_ptr_add(text_section, 8+4); // room for code and address
-                    (*(DWORD*)(p)) = 0xE59FC000; // arm code ldr ip, [pc] ; PC+8+0 = 0001xxxx
-                    (*(DWORD*)(p+2)) = 0xE59CF000; // arm code ldr pc, [ip]
-                    put_elf_reloc(symtab_section, text_section,
-                        offset + 8, R_XXX_THUNKFIX, is->iat_index); // offset to IAT position
+                        p = section_ptr_add(text_section, 8+4); // room for code and address
+                        (*(DWORD*)(p)) = 0xE59FC000; // arm code ldr ip, [pc] ; PC+8+0 = 0001xxxx
+                        (*(DWORD*)(p+2)) = 0xE59CF000; // arm code ldr pc, [ip]
+                        put_elf_reloc(symtab_section, text_section,
+                            offset + 8, R_XXX_THUNKFIX, is->iat_index); // offset to IAT position
 #elif defined(TCC_TARGET_ARM64)
-                    /* 24 bytes: load the address of the IAT slot, load the
-                       slot, branch to it. The literal (8 bytes) sits at
-                       offset 16 and is the relocated part; the two nops keep
-                       the sequence 8-byte aligned like a real linker's
-                       thunk. */
-                    p = section_ptr_add(text_section, 24);
-                    write32le((unsigned char *)p + 0, 0x58000090);  /* ldr x16, [pc, #16] */
-                    write32le((unsigned char *)p + 4, 0xf9400210);  /* ldr x16, [x16] */
-                    write32le((unsigned char *)p + 8, 0xd61f0200);  /* br x16 */
-                    write32le((unsigned char *)p + 12, 0xd503201f); /* nop */
-                    put_elf_reloc(symtab_section, text_section,
-                        offset + 16, R_XXX_THUNKFIX, is->iat_index);
+                        /* 24 bytes: load the address of the IAT slot, load the
+                           slot, branch to it. The literal (8 bytes) sits at
+                           offset 16 and is the relocated part; the two nops keep
+                           the sequence 8-byte aligned like a real linker's
+                           thunk. */
+                        p = section_ptr_add(text_section, 24);
+                        write32le((unsigned char *)p + 0, 0x58000090);  /* ldr x16, [pc, #16] */
+                        write32le((unsigned char *)p + 4, 0xf9400210);  /* ldr x16, [x16] */
+                        write32le((unsigned char *)p + 8, 0xd61f0200);  /* br x16 */
+                        write32le((unsigned char *)p + 12, 0xd503201f); /* nop */
+                        put_elf_reloc(symtab_section, text_section,
+                            offset + 16, R_XXX_THUNKFIX, is->iat_index);
 #else
-                    p = section_ptr_add(text_section, 8);
-                    *p = 0x25FF;
+                        p = section_ptr_add(text_section, 8);
+                        *p = 0x25FF;
 #ifdef TCC_TARGET_X86_64
-                    *(DWORD*)(p+1) = (DWORD)-4;
+                        *(DWORD*)(p+1) = (DWORD)-4;
 #endif
-                    put_elf_reloc(symtab_section, text_section, 
-                        offset + 2, R_XXX_THUNKFIX, is->iat_index);
+                        put_elf_reloc(symtab_section, text_section, 
+                            offset + 2, R_XXX_THUNKFIX, is->iat_index);
 #endif
-                }
+                        is->thk_offset = offset;
+                    }
 
-                /* tcc_realloc might have altered sym's address */
-                sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+                    /* tcc_realloc might have altered sym's address */
+                    sym = (ElfW(Sym) *)symtab_section->data + sym_index;
 
-                /* patch the original symbol */
-                sym->st_value = offset;
-                sym->st_shndx = text_section->sh_num;
-                sym->st_other &= ~ST_PE_EXPORT; /* do not export */
-                continue;
-            }
-
-            if (type == STT_OBJECT) { /* data, ptr to that should be */
-                if (0 == is->iat_index) {
-                    /* original symbol will be patched later in pe_build_imports */
-                    is->iat_index = sym_index;
+                    /* patch the original symbol */
+                    sym->st_value = offset;
+                    sym->st_shndx = text_section->sh_num;
+                    sym->st_other &= ~ST_PE_EXPORT; /* do not export */
                     continue;
                 }
+
+                if (type == STT_OBJECT) { /* data, ptr to that should be */
+                    if (0 == is->iat_index) {
+                        /* original symbol will be patched later in pe_build_imports */
+                        is->iat_index = sym_index;
+                    } else if (is->iat_index != sym_index) {
+                        /* a second symbol for the same imported object: both
+                           name the slot, so pe_build_imports patches both */
+                        dynarray_add(&is->dup_syms, &is->nb_dup_syms,
+                                     (void *)(intptr_t)sym_index);
+                    }
+                }
             }
-
-        not_found:
-            if (ELFW(ST_BIND)(sym->st_info) == STB_WEAK)
-                /* STB_WEAK undefined symbols are accepted */
-                continue;
-            tcc_error_noabort("undefined symbol '%s'%s", name,
-                imp_sym < 0 ? ", missing __declspec(dllimport)?":"");
-            ret = -1;
-
-        } else if (pe->s1->rdynamic
-                   && ELFW(ST_BIND)(sym->st_info) != STB_LOCAL) {
-            /* if -rdynamic option, then export all non local symbols */
-            sym->st_other |= ST_PE_EXPORT;
         }
-    }
-    /* A failed link never reaches pe_build_imports(), so the `IAT.<name>`
-       helpers created above stay SHN_UNDEF in the shared symbol table - and the
-       next tcc_relocate() walks them, finds undefined symbols, and fails too.
-       One bad unit then poisons every compile after it.
-
-       Dropping them is enough: the thunks that referenced them went with the
-       failed unit, and pe_build_imports() re-creates every helper it needs on
-       the success path. Helpers left over from an EARLIER unit are handled by
-       the `IAT.` skip at the top of the loop. */
-    if (ret) {
-        symtab_section->data_offset = iat_mark;
-        pe->s1->nb_pe_import_syms = 0;
+        if (ret)
+            break;
     }
     return ret;
 }

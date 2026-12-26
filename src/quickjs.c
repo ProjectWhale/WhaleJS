@@ -5594,22 +5594,25 @@ static int whale_eager_compile(JSFunctionBytecode *b)
         return 0;
     if (b->whale_loop_count < 1)
         return 0;                       /* nothing to amortise over */
-    /* No closure state at all: no captured bindings read or written, and no
-       cells this function's children capture.
+    /* Closure traffic is allowed, creating a closure is not.
 
-       This is the second half of the correctness gate (the first is the
-       throw/catch scan below). A function with closure traffic makes the
-       generator emit a prologue that fetches storage cells through
-       JS_WhaleVarRefPval and pins them in per-slot pointers - and that
-       prologue runs against a frame the compile has just described, which is
-       exactly the situation eager compilation creates. mk11 in
-       jit-fclosure-return.js is the case: it compiles or not depending on
-       subtle state and, when eager runs it on the compiling call, faults.
+       Reading and writing captured cells is safe on the compiling call: the
+       generated code addresses them through the function object's closure
+       environment (p->u.func.var_refs, handed to the entry as var_refs), which
+       is filled in before the first call - for a module body by
+       js_create_module_bytecode_function, for a closure by js_closure2. The
+       prologue's JS_WhaleVarRefPval calls therefore see live cells. var_ref_count
+       is the count of this function's own locals its children capture: the frame
+       reserves those slots (alloca_size above), so a non-zero count is not a
+       reason to refuse either.
 
-       Without closure state the generated core touches only An[], the frame
-       slots and the object slots, all of which the reservation covers. */
-    if (b->closure_var_count != 0 || b->var_ref_count != 0)
-        return 0;
+       What is not safe is building a closure during that same call. The JIT
+       helpers that do it (JS_WhaleCpoolClosure, JS_WhaleDefineClass) pass
+       sf->var_refs - the frame's own-captured array, whose entries are NULL
+       until a child captures them - as cur_var_refs. js_closure2's
+       JS_CLOSURE_REF branch then does JS_REF_COUNT(cur_var_refs[cv->var_idx])
+       on a NULL slot and faults. mk11 in jit-fclosure-return.js is that case.
+       So the scan below refuses the opcodes that create a closure. */
     if (b->byte_code_len < WHALE_EAGER_MIN_LEN)
         return 0;                       /* too small: the compile would cost more */
     /* A function that throws or catches is excluded.
@@ -5638,6 +5641,10 @@ static int whale_eager_compile(JSFunctionBytecode *b)
                 return 0;
             if (o == OP_throw || o == OP_throw_error || o == OP_catch ||
                 o == OP_nip_catch || o == OP_gosub || o == OP_ret)
+                return 0;
+            /* Creates a closure on this call: see the note above. */
+            if (o == OP_fclosure || o == OP_fclosure8 ||
+                o == OP_define_class || o == OP_define_class_computed)
                 return 0;
             q += sz;
         }
@@ -23609,8 +23616,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* The eager reservation above sized this frame for the code the compile is
        about to produce, so unlike the ordinary first-compile case this call can
        run the native entry. That is the entire point: a module body gets one
-       call. */
-    if (whale_eager_here && b->whale_jit_entry && !b->whale_needs_obj)
+       call. The test is whale_obj_n, not whale_needs_obj: the compile that just
+       ran sets whale_needs_obj when its code parks objects, and those are the
+       very frames this reservation exists for. */
+    if (whale_eager_here && b->whale_jit_entry && whale_obj_n > 0)
         whale_jit_ready = 1;
 
     /* WhaleJS: native entry ready -> run it. The frame stays current while

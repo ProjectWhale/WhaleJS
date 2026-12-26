@@ -58,9 +58,17 @@ typedef struct JSWhaleContext {
 
    The floor is bytecode length because the iteration count is not known at the
    call. Below it the ~1 ms compile costs more than the loop saves: a 30-byte
-   `for` invoked once finishes in microseconds. */
+   `for` invoked once finishes in microseconds.
+
+   16 rather than 32: a function with a loop and a body of a few statements is
+   already worth compiling. `function work(n){var acc=0;for(var i=0;i<n;i++){
+   acc=(acc+(i&7))|0;}return acc;}` is 22 bytes and ran 2M iterations in 87 ms
+   interpreted against 19 ms compiled; at 32 it was refused and its single call
+   stayed interpreted. The loop requirement (whale_loop_count >= 1) is what
+   keeps tiny non-looping functions out; this floor only rejects the smallest
+   loops, where the compile would dominate. */
 #ifndef WHALE_EAGER_MIN_LEN
-#define WHALE_EAGER_MIN_LEN 32
+#define WHALE_EAGER_MIN_LEN 16
 #endif
 
 /* Profiling window. A function is interpreted WHALE_JIT_HOT_THRESHOLD times before

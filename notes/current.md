@@ -9991,3 +9991,120 @@ perftest 26 例 0 mismatch（sieve 68 / bitops 121 / objshape 128 / realistic 24
 
 **遗留**：`{ flag: a === b }` 对象字面量字段仍把布尔当 double 写（`JS_WhaleObjDefineNum`
 路径，既有缺陷）；deopt 仍从 pc 0 重放（本轮修的是触发它的读路径，不是重放本身）。
+
+## <272> aipaint 三连：`()` 空表达式 / 被吞的 join label / IAT 毒化
+
+**报告**：WhaleNode aipaint JIT 报 `[tokerr] ... 2952: ')' ... JS_WhaleObjSlotNum`（语法错误）和
+`undefined symbol 'IAT.JS_WhaleObjSlotAtom'`（链接错误）。
+
+### 根因 1：三元汇合后的 UNKNOWN 槽被装箱成 `( )`
+
+`function s3(c){ var o={x:1}; return (c ? o : 1) + 2; }` 生成：
+
+```c
+JS_WhaleObjSlotNum ( ctx , 1 , ( ) ) ;   /* fold_inline 对空表达式发 ( ) */
+JS_WhaleObjSlotNum ( ctx , 2 , ( C0 ) ) ;
+if ( ! JS_WhaleBinopVal ( ctx , 156 , 1 , 2 , 3 ) ) { ... }
+```
+
+链路：三元两臂 OBJ vs NUM → 合并处（`whale_jit.c:10232` 附近）把槽降级 `WHALE_T_UNKNOWN`，
+但 `whale_vexpr[]` 不恢复、`fold_materialize_live` 又跳过 `len==0` → `OP_add` 不透明分支
+（`15232`）→ `WHALE_EMIT_BINOP_VAL` 里 `_va = WHALE_IS_VAL(UNKNOWN) = 0` → `WHALE_BOX_OPERAND`
+走 `JS_WhaleObjSlotNum(ctx, k, fold_inline(k))` → `fold_inline` 发 `(` `)`。
+
+修法：`_va/_vb` 改 `WHALE_IS_SLOT`（OBJ/ARR/VAL 都编码槽号，对象/数组正该走引擎慢路径），
+加 `_okt = (is_num || is_slot) && (vmat || vexpr.len>0)`，不满足 `ok=0` → 调用方
+`WHALE_STEP_INSTEAD_OF_BAILING()`。顺带修 `_need`（原 2，else 分支实际取 3 槽）。
+
+### 根因 2：join label 被常量折叠吞掉
+
+`function s4(c){ var o={x:1}; var v = c ? o : 1; return v + 2; }` → `label 'L15' used but not defined`。
+三元 join label 落在第二个操作数上，peephole 1 常量折叠把 `push_1; push_2; add` 吞成 `3`
+并 `pos = p4+l4; continue`，**没调 `whale_fuse_span_clear`**（同类 peephole 10379/10599 都有）。
+
+修法：dst/l4 判定提到 `opid>=0` 之后，先 `whale_fuse_span_clear(targets, pos+l1, p4+l4)`，
+不通过 `opid=-1` 退回逐条发射。
+
+### 根因 3：失败单元残留 `IAT.*` 毒化后续编译
+
+`pe_check_symbols` 先 append 后回滚（`symtab_section->data_offset = iat_mark`），但 helper
+已进符号 hash、thunk 已有 reloc；且 `tccelf_rollback_file` 的 `unit_open` 在 longjmp 路径上
+非 `volatile`（寄存器里仍是 0，unwind 从不执行）。
+
+修法：`pe_check_symbols` 改**两遍**（第一遍只验证，失败一个字节都不改；第二遍才建 helper/thunk），
+`unit_open` 加 `volatile`；同一 import 的第二个符号复用已有 thunk，`import_symbol` 加 `dup_syms`
+让 `pe_build_imports` 一起 patch。`whale_tcc_error_sink` 在 `WHALE_JIT_VERBOSE` 下逐条打印
+`[tcc-err]`。
+
+### 顺带：`fold_materialize_live` 不检查 canonical 名（静默算错）
+
+`q1(1,o)`（`(c ? 1 : o.s) + 1`）答 1 而不是 2：`vmat==1` 时直接跳过，但字段读物化到 fresh
+serial 名，join 只读 canonical（`WHALE_CANON_BASE+k`）。修法：`vmat==1 && vname!=canon` 时
+发 `canon = vname;` 再改 `vname[k]=canon`。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-ternary-merge.js`（新增，19 checks） | ok |
+| `tests/whale/*.js` 14 个（`WHALE_JIT_HOT=1`） | 全过 |
+| 压测 69 例 | `cases=69 ok=69 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch（sieve 72 / bitops 125 / objshape 129 / realistic 26） |
+| 4 个 C 测试 | 全 ok |
+| `xmake check_exports` | 105 registered / 407 exported ok |
+
+遗留：`bad`（`(c?o.s:1)+1`）的 `add` 仍退回 step（答案正确，该函数不编译）。
+
+## <273> 顶层循环进 JIT + 三处静默算错 + 内联缓冲区越界
+
+### 1. 顶层模块体的 for 循环现在真的跑编译代码
+
+`whale_eager_compile` 原来拒绝 `closure_var_count != 0 || var_ref_count != 0`，而顶层模块体的
+变量全是 var_ref（`push_0; put_var_ref0; ... goto8`），于是「首调用即编译」永远轮不到它：
+`whale_note_backedge` 的回边编译发生在循环跑完之后，编译产物从未执行。
+
+- 允许两个计数非零（保留 throw/catch 与 `OP_fclosure`/`OP_define_class` 扫描：首调用上创建
+  闭包会读 NULL 的 own-captured 数组，`jit-fclosure-return.js` 的 mk11 就是这个形状）
+- `quickjs.c:23622` 判据 `!b->whale_needs_obj` → `whale_obj_n > 0`（帧已按 `whale_eager_here` 预留）
+- 新增 `tests/whale/jit-toplevel-loop.js`（8 checks）
+
+### 2. `whale_inline_body` 没切 `whale_out_cap`/`whale_out_owner`
+
+内联体写进静态数组 `whale_inline_tok`；一旦超过外层容量，`whale_out_reserve` 对静态数组
+`realloc` 并把 `go_tok` 指过去，整个 preamble 被复制进循环体
+（`if ( _wsc . typedef union { ...`）。改为堆分配 + 按需增长，`whale_out_owner = -1`
+表示内联缓冲区，`whale_out_reserve` 增长时同步更新它。
+
+### 3. 内联体读字段时调用方没有 `_wsc`
+
+caller 自己没有任何 field site 时 prologue 不声明 field cache，而内联的 callee 里有
+`get_field` → `_wsc undeclared`。新增 `whale_gen_has_field`，内联体在字段读前检查，
+没有就拒绝内联（退回 fast-call）。
+
+### 4. 回边类型冲突未检测（静默算错）
+
+所有跳转写快照都带 `!seen[tgt]`，而循环头在入口边就 `seen` 了，回边的类型变化被丢弃。
+`for (...) s = "x"` 把 s 从 NUM 改成 VAL，循环头仍按 NUM 读 → 返回 0；`r = {v:i}` 返回 NaN。
+新增 `whale_backedge_type_conflict()`：回边到达已见过的循环头时比较类型，数字与引用之间
+冲突就拒绝编译（objlike 之间的差异是循环头合并本来就处理的形状，放行）。
+
+### 5. `whale_field_stable` 对 OBJ 无条件返回 1
+
+循环里每次迭代新建对象写进同一个槽时，`fv == fver+1` 的稳态缓存读的是第一个对象的字段
+指针（内存已回收复用）→ obj_literal_many 答 61714 而不是 58392。改为
+`whale_loop_shape_dirty` 也门控 OBJ 分支。
+
+### 6. `OP_call_constructor` 没进 `whale_call_pos`
+
+`new A(...)` 不算「调用」，于是 `whale_shape_stable`/`whale_loop_has_call` 都认为循环里
+没有调用，字段读走稳态缓存 → 后续迭代新建的实例读旧指针（`a.s` 恒为首个实例的值）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch（sieve 69 / bitops 122 / objshape 128 / immutable_update 31 / realistic 26） |
+| 4 个 C 测试 | 全 ok |
+| `tests/whale/*.js` 15 个（`WHALE_JIT_HOT=1`） | 全过 |
+
