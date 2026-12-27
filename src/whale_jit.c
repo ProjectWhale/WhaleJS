@@ -6270,6 +6270,15 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
         return -1;                      /* locals would need slot remapping */
     if (callee->arg_count > 4)
         return -1;
+    /* A generator / async body is a suspension state machine: its bytecode jumps
+       into the middle of itself on resume and holds the state in the frame. The
+       entry path already refuses to compile such a function (see the is_normal
+       scan in whale_jit_gen), but the inliner had no such gate - so
+       `for (const v of gen())` inlined the generator body, took its `yield` as
+       an ordinary value and returned a number where the call returns an
+       iterator. The loop then iterated NaN. */
+    if (!callee->is_normal)
+        return -1;
     /* The body's temporaries live above the arguments, in the caller's stack. */
     if (sbase < 0 || sbase + callee->stack_size > stack_size + WHALE_INLINE_EXTRA)
         return -1;
@@ -7786,6 +7795,23 @@ static int whale_step_is_control(int op)
     }
 }
 
+/* The iterator protocol opcodes whose operands are all opaque JSValues by
+   definition. `for_of_next` pops [iter_obj, next, catch_offset] and pushes
+   [value, done]; `iterator_close` pops the same three and pushes nothing;
+   `for_of_start` pops the iterable and pushes the same three. None of these
+   is a number or an index, so the "operand 1+ must be a number" rule does not
+   apply to them. */
+static int whale_step_proto_op(int op)
+{
+    switch (op) {
+    case OP_for_of_start: case OP_for_of_next:
+    case OP_iterator_close: case OP_iterator_get_value_done:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_count,
                            int stack_size)
 {
@@ -7831,8 +7857,16 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
            first call has returned - no compile error at all. See
            notes/whale-step-repro.md. The rule stays default-on while that is being
            found; WHALE_VALUE_OBJ=1 turns it off, which is how the reproducer is
-           reached without editing this file. */
-        if (i > 0 && !whale_type_is_num(t) && !whale_dbg_env("WHALE_VALUE_OBJ")) {
+           reached without editing this file.
+
+           The iterator protocol is the one place where every operand is opaque by
+           definition: `for_of_next` pops `[iter_obj, next, catch_offset]` and
+           `iterator_close` the same three. None of them is a number, none of them
+           is an index, and all three travel through JS_WhaleStepPushSlot exactly
+           like operand 0 does. Refusing them here is what kept every `for (v of
+           arr)` loop interpreted. */
+        if (i > 0 && !whale_type_is_num(t) && !whale_dbg_env("WHALE_VALUE_OBJ") &&
+            !whale_step_proto_op(op)) {
             if (dbg)
                 fprintf(stderr, "[emit] pos=%d op=%d REFUSE object in value "
                         "position slot=%d t=%d\n", pos, op, sp - n_pop + i, t);
@@ -9661,6 +9695,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_DOUBLE); wt_id("num"); wt(',');
         wk(JS_WK_INT); wt_id("num_is_a"); wt(',');
         wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBinopValNumD"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
+        wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_DOUBLE); wt_id("num"); wt(',');
+        wk(JS_WK_INT); wt_id("num_is_a"); wt(',');
+        wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleConcatAtomInt"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
         wk(JS_WK_INT); wt_id("atom"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
@@ -10612,7 +10651,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 if (differ)
                     { whale_out_line = __LINE__; goto out; }
-            } else if (!seen[pos]) {
+            } else if (!seen[pos] && !dead_edge) {
                 seen[pos] = 1;
                 memcpy(snap + (size_t)pos * state_len, cur, state_len);
             }
@@ -14399,8 +14438,55 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     sp--;
                     break;
                 }
-                if (!whale_type_is_num(cur[idx]) || !whale_type_is_num(t))
-                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                if (!whale_type_is_num(cur[idx]) || !whale_type_is_num(t)) {
+                    /* One side is a parked value and the other is a double local.
+                       `for (const v of arr) s += v` is the shape: the iterator
+                       hands back a JSValue, `s` lives in the double domain.
+
+                       Storing the sum back as a parked value would turn `s` from
+                       NUM into VAL, and the loop head's snapshot says NUM - the
+                       back edge then conflicts and the whole function is refused.
+                       So the sum comes back as a double and nothing is parked; a
+                       result that is not a number (`s += "x"` with s a number)
+                       deopts, and the interpreter answers.
+
+                       Only add is handled here: that is what add_loc is, and the
+                       other compound operators have their own opcodes. */
+                    if ((WHALE_IS_VAL(cur[idx]) && whale_type_is_num(t)) ||
+                        (whale_type_is_num(cur[idx]) && WHALE_IS_VAL(t))) {
+                        int _va = WHALE_IS_VAL(cur[idx]);
+                        int _nm = whale_vserial++;
+
+                        /* The double side has to be a real variable before the
+                           call: fold_materialize emits a statement of its own,
+                           which cannot land inside an argument list. */
+                        if (_va)
+                            fold_materialize(sp - 1);
+                        else
+                            local_materialize(idx);
+                        fm = fold_mark();
+                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleBinopValNumD");
+                        wt('('); wt_id("ctx"); wt(','); wt_int(OP_add); wt(',');
+                        wt_int(_va ? WHALE_VAL_SLOT(cur[idx]) : WHALE_VAL_SLOT(t));
+                        wt(',');
+                        if (_va)
+                            fold_inline(sp - 1);
+                        else
+                            local_inline(idx);
+                        wt(','); wt_int(_va ? 0 : 1); wt(',');
+                        wt('&'); wt_arr("v", _nm); wt(')'); wt(')');
+                        wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                        fold_commit(fm);
+                        whale_vname[sp - 1] = _nm;
+                        whale_vmat[sp - 1] = 1;
+                        whale_vexpr[sp - 1].inv = 0;
+                        cur[var_count + sp - 1] = WHALE_T_NUM;
+                        t = WHALE_T_NUM;
+                    } else {
+                        WHALE_STEP_INSTEAD_OF_BAILING();
+                    }
+                }
                 /* Folds to one expression as well. The left operand is the
                    current value, which may itself still be pending, so that is
                    written out first - before the new range is marked. */
@@ -17455,6 +17541,7 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleObjDefineAtom),
     WHALE_HOST_SYM(JS_WhaleBinopVal),
     WHALE_HOST_SYM(JS_WhaleBinopValNum),
+    WHALE_HOST_SYM(JS_WhaleBinopValNumD),
     WHALE_HOST_SYM(JS_WhaleConcatAtomInt),
     WHALE_HOST_SYM(JS_WhaleCpoolSlot),
     WHALE_HOST_SYM(JS_WhaleCpoolClosure),

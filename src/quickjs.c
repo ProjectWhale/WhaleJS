@@ -21432,6 +21432,66 @@ int JS_WhaleBinopValNum(JSContext *ctx, int op, int a_slot, double num,
     return 1;
 }
 
+/* `s += v` where `s` is a double local and `v` is a parked value, answered as a
+   double.
+
+   The for-of loop is the shape: `for (const v of arr) s += v` reads `v` out of
+   the iterator, so it is a parked JSValue, while `s` lives in the double
+   domain. Storing the sum back as a parked value would turn `s` from NUM into
+   VAL, and the loop head's snapshot says NUM - the back edge then conflicts and
+   the whole function is refused.
+
+   The result is a number in every case the generator can represent, so it comes
+   back as a double and nothing is parked. When it is not a number (`s += "x"`
+   with s a number) there is no double to return and the caller deopts, which is
+   the honest answer: the interpreter runs the frame and gets it right. */
+int JS_WhaleBinopValNumD(JSContext *ctx, int op, int a_slot, double num,
+                         int num_is_a, double *out)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue v[4];
+    int rc;
+
+    if (!out)
+        return 0;
+    v[2] = js_dup(slots[a_slot]);
+    v[3] = JS_NewFloat64(ctx, num);
+    if (num_is_a) {
+        JSValue t = v[2];
+
+        v[2] = v[3];
+        v[3] = t;
+    }
+    switch (op) {
+    case OP_add:
+        rc = js_add_slow(ctx, v + 4);
+        break;
+    case OP_sub: case OP_mul: case OP_div: case OP_mod: case OP_pow:
+        rc = js_binary_arith_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    default:
+        JS_FreeValue(ctx, v[2]);
+        JS_FreeValue(ctx, v[3]);
+        return 0;
+    }
+    if (rc)
+        return 0;                       /* exception; the caller deopts */
+    {
+        int tag = JS_VALUE_GET_TAG(v[2]);
+
+        if (tag == JS_TAG_INT) {
+            *out = (double)JS_VALUE_GET_INT(v[2]);
+        } else if (JS_TAG_IS_FLOAT64(tag)) {
+            *out = (double)JS_VALUE_GET_FLOAT64(v[2]);
+        } else {
+            JS_FreeValue(ctx, v[2]);
+            return 0;                   /* not a number: deopt, do not guess */
+        }
+    }
+    JS_FreeValue(ctx, v[2]);
+    return 1;
+}
+
 /* Truthiness of whatever is parked in slot k, as a double 0/1.
 
    `if_false8` tests a JSValue, and a value that came out of a helper - the

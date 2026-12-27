@@ -362,6 +362,13 @@ JS_EXTERN int JS_WhaleBinopVal(JSContext *ctx, int op, int a_slot, int b_slot,
    otherwise take - the wall a function with ten parked values runs into. */
 JS_EXTERN int JS_WhaleBinopValNum(JSContext *ctx, int op, int a_slot, double num,
                                   int num_is_a, int out_slot);
+/* The same, answering as a double instead of parking the result. For a compound
+   store into a numeric local (`s += v` in a for-of loop): storing the sum back
+   as a parked value would turn `s` from NUM into VAL and the loop head's
+   snapshot - NUM - then conflicts on the back edge. 0 means deopt: the result
+   is not a number, or the operation threw. */
+JS_EXTERN int JS_WhaleBinopValNumD(JSContext *ctx, int op, int a_slot, double num,
+                                   int num_is_a, double *out);
 /* `"literal" + small int` with a bounded result cache, for the render-loop shape
    `"c" + (i % 3)`. `atom` is the left operand's atom (the generator emitted the
    push, so it knows it). Returns 0 when the operands are not that shape; the

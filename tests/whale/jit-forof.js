@@ -1,0 +1,102 @@
+'use strict';
+// `for (const v of arr)` used to be refused by the JIT: for_of_next pops
+// [iter_obj, next, catch_offset], all three opaque, and the step emitter's
+// "operand 1+ must be a number" rule turned it away. Then `s += v` had no arm
+// for one side parked and one side a double.
+//
+// Both are fixed, so every shape below must compile AND agree with the
+// interpreter. Each case is warmed past the hot threshold first, so the
+// assertion runs against the compiled body.
+
+var checks = 0;
+function eq(a, b, what) {
+  if (a !== b) throw new Error(what + ': got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b));
+  checks++;
+}
+
+// ---------------------------------------------------------------- shape 1
+// The plain accumulate: a numeric local plus a value from the iterator.
+function sumOf(arr, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) s += v;
+  }
+  return s;
+}
+var nums = [1, 2, 3, 4, 5];
+for (var i = 0; i < 200; i++) sumOf(nums, 2);
+eq(sumOf(nums, 3), 45, 'sum of a number array');
+eq(sumOf([10], 4), 40, 'single element array');
+eq(sumOf([], 5), 0, 'empty array');
+
+// ---------------------------------------------------------------- shape 2
+// `s = s + v` spelled out, which is a different opcode pair.
+function sumOf2(arr, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) { var t = s + v; s = t; }
+  }
+  return s;
+}
+for (var i = 0; i < 200; i++) sumOf2(nums, 2);
+eq(sumOf2(nums, 3), 45, 'explicit s = s + v');
+
+// ---------------------------------------------------------------- shape 3
+// A string accumulator: the sum is not a number, so the arm has to deopt
+// rather than guess. The answer must still be right.
+function concatOf(arr, n) {
+  var s = '';
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) s = s + v;
+  }
+  return s.length;
+}
+for (var i = 0; i < 200; i++) concatOf(nums, 2);
+eq(concatOf(nums, 2), 10, 'string accumulator length');
+
+// ---------------------------------------------------------------- shape 4
+// The iterator protocol on something that is not an array: a generator.
+function* gen() { yield 1; yield 2; yield 3; }
+function sumGen(n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of gen()) s += v;
+  }
+  return s;
+}
+for (var i = 0; i < 200; i++) sumGen(2);
+eq(sumGen(3), 18, 'generator iterator');
+
+// ---------------------------------------------------------------- shape 5
+// break out of the loop: iterator_close runs on the way out.
+function firstBig(arr, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) {
+      if (v > 3) break;
+      s += v;
+    }
+  }
+  return s;
+}
+for (var i = 0; i < 200; i++) firstBig(nums, 2);
+eq(firstBig(nums, 3), 18, 'break out of for-of');
+
+// ---------------------------------------------------------------- shape 6
+// A value that is an object, so the accumulate must deopt and the
+// interpreter must produce the string.
+function joinKeys(arr, n) {
+  var s = '';
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) s += v.k;
+  }
+  return s;
+}
+var objs = [{ k: 'a' }, { k: 'b' }];
+for (var i = 0; i < 200; i++) joinKeys(objs, 2);
+eq(joinKeys(objs, 3), 'ababab', 'object elements');
+
+if (checks !== 8)
+  throw new Error('expected 8 checks, ran ' + checks);
+
+console.log('jit-forof: ok (' + checks + ' checks)');
