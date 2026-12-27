@@ -10262,3 +10262,69 @@ static double whale_jit_core_6 (...) {
 （`put_var_ref`）、局部往返（`var t = a === b; { t: t }`，走融合构建）、
 直接返回、以及数字字段与布尔字段混在同一个 shape 上。
 断言用 `typeof` 和 `===`，不用真值——0/1 能通过任何 `if (x)`。
+
+## <276> int mirror 归 wwx64：类型决策在 JS2C，后端只执行
+
+### 现象
+
+`perftest/cases/bitops.js`：node 14ms、whalejs 123ms。`WHALE_WWX64=0`（TCC 路径）
+是 70ms。同一个函数、同一份字节码，两个后端差 1.8 倍。
+
+### 根因
+
+**wwx64 根本看不到生成器的类型决策。** `wwx64_walk` 自己遍历
+`info->byte_code` 建 WNode 图，自己算 is_int / is_u32 / loc_is_int。生成器在
+pass 2 里算出的 int mirror（`whale_int_mirror[]` / `whale_int_ok`，产出 C 的
+`int I<idx>`）只写进 **token 流**，而 wwx64 接管时那份 token 流被
+`JS_WhaleTokSinkTruncate(0)` 丢掉（`whale_jit.c:9725`）。
+
+所以 wwx64 把 `acc` 当普通 double 留在 xmm 池寄存器里：每个位运算操作数一次
+`cvttsd2si` + INT64_MIN canary，每个结果一次 `cvtsi2sd`。反汇编确认
+（`WHALE_WWX64_DUMP` + objdump）：循环体内 7 组 `cvttsd2si`/`cmp $0x8000...`/
+`call cold`/`cvtsi2sd`，每轮 14 条转换指令。
+
+顺带查清：wwx64 自己有一套 `loc_is_int`（把 int 局部放帧槽、读一次 mov），
+但被 `if (0)` 关着（`whale_wwx64.c:2358`）。**实测打开更慢**：bitops
+123 → 205ms。原因写在它自己的注释里——帧槽是每次使用一次内存读，而原来
+在 xmm 池寄存器里。所以"让 wwx64 自己推断"这条路是死的，不是没做，是做了更差。
+
+### 修法
+
+按「所有类型决策在 JS2C 生成器阶段完成，后端只忠实编译」：
+
+1. **接管点从 pass 1 之前挪到循环分析之后**（`whale_jit.c:9333`）。原来
+   `whale_wwx64_try` 在 8062 行、循环分析在 9268 行——接管发生时生成器还
+   没做出 int mirror 决策，无从判断。
+2. **加一个判据 `whale_int_worth`**：int mirror 覆盖了**非归纳变量**的局部
+   才值得为它换后端。归纳变量 `g` 在每个被识别的循环里都被 mirror，但那是
+   零价值的——发射器自己的循环 lowering 已经把 `g` 放寄存器。mirror 真正
+   要解决的是第二个局部（bitops 的 `acc`）。
+
+   只判 `whale_int_ok` 太宽：arith/branch/locals/mixed/floatlit 的
+   `mirrors`（非 g）都是 0，却都因此被踢出 wwx64，实测 arith 65→93、
+   branch 28→81、locals 26→94、mixed 55→180。加判据后只有 bitops 走 TCC。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| bitops | 123 → **72ms**（node 14-19ms，TCC 路径 70ms） |
+| arith / branch / locals / mixed / floatlit | 63 / 31 / 50 / 123 / 63ms，与改动前一致（仍走 wwx64） |
+| perftest 26 例 | 0 mismatch |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| `tests/whale/*.js` 17 个 | 全过 |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | ok |
+| `tools/check_exports.py` | ok |
+
+### 教训
+
+**"后端自己推断类型"和"前端已经决定了类型"是两件事，不能混。** wwx64 有
+完整的类型推断（is_int / is_u32 / loc_is_int / WN_TOI32），但它是从字节码
+重新推一遍，推不出生成器基于循环结构分析得出的结论（int mirror 需要
+`whale_loop_int_of` 那套三道证明）。两条路都试过：让 wwx64 自己推（`loc_is_int`
+打开，慢 1.7 倍）、让生成器决定但后端不认（现状，慢 1.8 倍）。正解是让决策
+参与后端选择。
+
+**"这个特性值不值得为它换后端"需要一个判据，不是"这个特性开了吗"。**
+`whale_int_ok` 是"int region 被识别了"，`whale_int_worth` 才是"它省下了
+发射器做不到的事"。前者让 5 个用例无谓地离开更快的后端。

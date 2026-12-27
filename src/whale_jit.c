@@ -1602,6 +1602,10 @@ static WhaleLocal *whale_lmem;
    state) because whale_load_analyze() below must refuse mirror reads. */
 static uint8_t whale_int_mirror[WHALE_JIT_MAX_SLOTS];
 static int whale_int_ok;
+/* Set when the int mirror covers a local the emitter's ordinary loop lowering
+   cannot keep in a register - an accumulator, not just the induction variable.
+   That is what makes the mirror worth a backend that honours it. */
+static int whale_int_worth;
 /* 1 while the emit position is inside the recognised int-region loop. The
    mirror is a function-level table, but it describes ONE loop: using it in any
    other loop of the same function reads a mirror that loop never wrote.
@@ -8059,15 +8063,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        those are fixed the emitter is only trusted for functions with no
        closure traffic at all, which is the shape it was written for and the
        shape every perftest case has. */
-    if (whale_wwx64_enabled() && !info->prefer_gcc
-        && !whale_generic_mode
-        && whale_wwx64_try(info, &whale_core_native)) {
-        whale_core_is_native = 1;
-        whale_core_native_id = whale_wwx64_last_id();
-        if (whale_dbg_env("WHALE_JIT_DUMP"))
-            fprintf(stderr, "[wwx64] core #%d taken over, wrapper stays TinyCC\n",
-                    whale_core_native_id);
-    }
     whale_selfjump_tgt = -1;
     whale_last_atom_slot = -1;  /* reset per compile: slots are reused */
     whale_last_atom = -1;
@@ -9272,6 +9267,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         whale_int_exit = -1;
         whale_int_g = -1;
         whale_int_need_guard = 0;
+        whale_int_worth = 0;
         whale_int_k_arg = -1;
         if (1) {
             int nh = 0, fh = -1, hh;
@@ -9292,8 +9288,56 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 whale_int_g = whale_loop_intreg[fh].g;
                 whale_int_need_guard = whale_loop_intreg[fh].need_guard;
                 whale_int_k_arg = whale_loop_intreg[fh].k_arg;
+                /* Does the mirror buy anything the emitter cannot do without?
+                   The induction variable `g` is mirrored in every recognised
+                   loop, and its mirror is worth nothing on its own: the
+                   emitter's own loop lowering already keeps `g` in a register.
+                   What the mirror is FOR is a second local - an accumulator
+                   that bitwise ops read and write (`acc` in bitops). A loop
+                   with only `g` mirrored is a plain numeric loop, and wwx64
+                   runs those faster than TCC (measured: arith 65 vs 93,
+                   branch 28 vs 81, locals 26 vs 94, mixed 55 vs 180).
+
+                   So the takeover is refused only when there is a mirrored
+                   local other than `g` - that is the case the emitter cannot
+                   honour and the one the mirror was written for. */
+                {
+                    int q, nm = 0;
+
+                    for (q = 0; q < var_count && q < WHALE_JIT_MAX_SLOTS; q++)
+                        if (whale_int_mirror[q] && q != whale_int_g)
+                            nm++;
+                    whale_int_worth = nm > 0;
+                }
+                if (whale_dbg_env("WHALE_JIT_DUMP"))
+                    fprintf(stderr, "[intreg] ok=1 g=%d worth=%d\n",
+                            whale_int_g, whale_int_worth);
             }
         }
+    }
+
+    /* The direct emitter gets first refusal on the numeric core, but only now:
+       the int-region decision above is the generator's, and the emitter cannot
+       honour it. wwx64_walk reads the bytecode itself and builds its own types,
+       so a `I<idx>` mirror the generator decided on is invisible to it - it
+       keeps the accumulator in an xmm pool register as a double. Measured on
+       `bitops`: the TCC path, which honours the mirror, is 70ms against 123ms.
+
+       So the rule is the one every other type decision follows: the generator
+       decides, the backend executes. When it decided on an int mirror, the
+       function goes to the backend that can run it.
+
+       This has to sit after the loop analysis and before the preamble: the
+       takeover truncates the token sink at core_out_save, and the preamble has
+       to be committed first either way. */
+    if (whale_wwx64_enabled() && !info->prefer_gcc
+        && !whale_generic_mode && !whale_int_worth
+        && whale_wwx64_try(info, &whale_core_native)) {
+        whale_core_is_native = 1;
+        whale_core_native_id = whale_wwx64_last_id();
+        if (whale_dbg_env("WHALE_JIT_DUMP"))
+            fprintf(stderr, "[wwx64] core #%d taken over, wrapper stays TinyCC\n",
+                    whale_core_native_id);
     }
 
     /* preamble: types only. JSValue must match quickjs.h exactly, because it is
