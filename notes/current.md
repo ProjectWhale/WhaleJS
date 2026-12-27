@@ -10580,3 +10580,59 @@ token 流的形态（裸 int），变量是固定的 C 类型（`double L<n>` / 
 （在 `5b2f903` 上复现），但它一直存在，因为没有一个用例把两个位运算放在
 同一个循环里。写用例时把形状铺开（or/xor/and 都试、字符串操作数也试），
 比只写「能过就行」更有价值。
+
+## <281> 被调用的值：按栈深度走，不是按 opcode 白名单
+
+### 现象
+
+`try { if (i & 3) throw new Error("e" + (i & 7)); ... } catch (e) {...}` 里的
+`run` 不编译：`[ctor] pos=34 argc=1 tc=1` → `gave up at op=33
+(call_constructor) bail=11547`。`tc=1` 是 `WHALE_T_NUM`：`new Error(...)` 的
+构造函数被当成了数字。
+
+### 根因
+
+`whale_feeds_call_as_callee` 判断「这个值后面是不是被调用」。原来的实现是
+**opcode 白名单**：只接受 `dup` / `push_atom_value` / `get_field2` / 各种
+`whale_is_push_op`，遇到别的就返回 0。
+
+`new Error("e" + (i & 7))` 的字节码是：
+
+```
+get_var Error; dup; push_atom_value "e"; get_loc i; push_7; and; add; call_constructor
+```
+
+`and` 不在白名单里，于是遍历在它那里停了，`get_var Error` 被定型为数字，
+`call_constructor` 看到 `tc=1` 就拒绝。
+
+### 修法
+
+**按栈深度走，不用白名单。** `above` 是值上方压了多少槽：
+
+- `n_pop > above` → 这个 opcode 会消费掉值本身（值被当操作数用了），返回 0。
+- `whale_ends_block` → 分支或调用，跟不下去，返回 0。
+- 否则 `above += n_push - n_pop`，继续。
+
+`dup` 要单独处理：它 `n_pop=1` 会"够到"值，但只是复制，值还在（深一格）。
+`new F(...)` 的第一个 opcode 就是 `dup`，所以这是遍历遇到的第一个东西。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `new Error("e" + (i & 7))` 的 try/catch | 编译，87 与 node 一致 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 18 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**「值后面是什么」这类问题，答案在栈的形态里，不在 opcode 列表里。**
+白名单每遇到一个新形状就要加一项，而栈深度是通用的：任何表达式
+（`and`、`add`、`get_field`、嵌套调用）都只是「压了一些槽又弹掉一些」。
+`dup` 是唯一需要特判的——它够到值但不消费它，这个区分正是白名单写法
+表达不了的。
+
+**被调用的值必须先定型成 VAL，否则整个函数被拒。** 这条规则本身是对的
+（数字不能当函数调用），错的是「怎么判断它被调用」。

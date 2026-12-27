@@ -1052,11 +1052,12 @@ static int whale_next_is_field_read(const uint8_t *pc, int len, int pos, int sz)
 static int whale_feeds_call_as_callee(const uint8_t *pc, int len, int pos, int sz)
 {
     int k = pos + sz;
+    int above = 0;      /* stack slots pushed above the value since the read */
     int n = 0;
 
-    while (k < len && n < 5) {
+    while (k < len && n < 16) {
         int o = (int)pc[k];
-        int s;
+        int s, n_pop = 0, n_push = 0;
 
         if (getenv("WHALE_FEEDS_DBG"))
             fprintf(stderr, "[feeds] pos=%d k=%d o=%d dup=%d push=%d call=%d\n",
@@ -1071,17 +1072,37 @@ static int whale_feeds_call_as_callee(const uint8_t *pc, int len, int pos, int s
            value a function", and a receiver is not. */
         if (o == OP_call_method || o == OP_tail_call_method)
             return 1;
-        /* Two opcodes carry the callee or its arguments rather than starting
-           something new, and neither is in whale_is_push_op:
-             - `dup`: a constructor call is `get_var F; dup; <args>; call_constructor`,
-               the bytecode needing F twice - as the function and as new.target;
-             - `push_atom_value`: a string argument, exactly the case in
-               `throw new Error("negative")`.
-           Stopping at either typed the callee as a number, and the whole function
-           was then refused. */
-        if (o != OP_dup && o != OP_push_atom_value &&
-            o != OP_get_field2 && !whale_is_push_op(o))
+        /* Walk by stack depth, not by an allow-list of opcodes. The old form
+           only accepted dup / push_atom_value / get_field2 / a push, so an
+           argument expression that computes anything stopped it: `new
+           Error("e" + (i & 7))` is `get_var; dup; push_atom_value; get_loc;
+           push_7; and; add; call_constructor`, and the `and` ended the walk.
+           The callee was then typed as a number and the whole function was
+           refused - the try/catch shape in real_try_catch.
+
+           `above` is how many slots sit above the value. An opcode that pops
+           more than that reaches down into the value's own slot, which means
+           the value is being consumed as an operand rather than called -
+           the answer is 0. Anything else leaves the value where it is. */
+        JS_WhaleOpArity(o, &n_pop, &n_push);
+        if (n_pop < 0 || n_push < 0)
             return 0;
+        /* `dup` reaches down into the value's slot but only duplicates it, so
+           the value is still there afterwards - one slot deeper. A constructor
+           call is `get_var F; dup; <args>; call_constructor`, the bytecode
+           needing F twice (as the function and as new.target), so this is the
+           first thing the walk meets. */
+        if (o == OP_dup) {
+            above += 1;
+            k += whale_op_size_of(o);
+            n++;
+            continue;
+        }
+        if (n_pop > above)
+            return 0;               /* this op consumes the value itself */
+        if (whale_ends_block(o))
+            return 0;               /* a branch or call we cannot follow */
+        above += n_push - n_pop;
         s = whale_op_size_of(o);
         if (s <= 0)
             return 0;
