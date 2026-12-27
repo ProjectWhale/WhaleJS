@@ -6090,6 +6090,12 @@ int whale_pool_next;
    literal build repeats every iteration), which is why the read needs no
    runtime branch. A numeric store to the same column clears it. */
 int whale_col_struct[WHALE_ATOM_MAX * 2];
+/* Per column, set when the value last stored into it was a comparison result.
+   The column is a C double, so it carries the boolean as 0/1; the flag is what
+   lets a later hand-off to the engine (`JS_WhaleObjBuild`, ObjDefineBool) box
+   it as a JS boolean instead of the number. Cleared on any non-boolean store,
+   because the column then really holds a number. */
+int whale_col_bool[WHALE_ATOM_MAX * 2];
 /* Per column, the object slot holding its value when the field is not a number
    (mode 2 in the sp[] flag), or -1. The slot is a real frame slot, so the
    collector sees the value; a JSValue on the C stack would not be scanned. */
@@ -6375,6 +6381,7 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
                         goto done;
                     if (whale_type_is_num(tb)) {
                         fm = fold_mark();
+                        whale_col_bool[col] = (tb == WHALE_T_BOOL);
                         wt_col(col); wt('='); fold_inline(sp - 1); wt(';');
                         wt_arr("sp", col); wt('='); wt_int(1); wt(';');
                         fold_commit(fm);
@@ -6968,6 +6975,34 @@ static void wt_col(int k)
         wt_slot("D", k - WHALE_ATOM_MAX);
 }
 
+/* The generator's double domain carries a boolean as 0/1, so every helper that
+   hands a value to the engine has to know whether it is boxing a number or a
+   boolean - through the numeric helper a comparison result becomes the number
+   1 and `typeof` says 'number'.
+
+   These two emit the choice instead of each store site spelling it out. The
+   per-site `if (type == WHALE_T_BOOL)` patches this replaced kept missing arms
+   (the plain define_field path, put_var_ref, ...): a boolean is a *number* to
+   whale_type_is_num, so any site that tests only that accepts it and then
+   boxes it as one. Naming the helper through wt_num_helper makes the choice
+   part of every numeric store by construction. */
+static void wt_num_helper(int type, const char *num, const char *boolsym)
+{
+    wt_id(type == WHALE_T_BOOL ? boolsym : num);
+}
+
+/* The value argument of such a helper: a boolean needs the int cast, a double
+   is passed as it stands. */
+static void wt_num_val(int type, int k)
+{
+    if (type == WHALE_T_BOOL) {
+        wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+        fold_inline(k); wt(')');
+    } else {
+        fold_inline(k);
+    }
+}
+
 static int whale_str_col(const int *atoms, int n, int atom)
 {
     int i;
@@ -7296,8 +7331,10 @@ static int whale_build_literal_ok(const int *counts, int ncounts,
 }
 
 /* Emit the single fused build call for the pending literal. `n` fields, all
-   doubles staged in _wb[0..n), atoms in _wsc.wa[0..n). */
-static void whale_emit_build(int slot, int n, const int *atoms)
+   doubles staged in _wb[0..n), atoms in _wsc.wa[0..n). `bool_mask` has bit k
+   set for a field whose value is a comparison result: the double domain carries
+   it as 0/1 and the helper has to box it as a JS boolean. */
+static void whale_emit_build(int slot, int n, const int *atoms, unsigned bool_mask)
 {
     int k, fm = fold_mark();
 
@@ -7308,7 +7345,8 @@ static void whale_emit_build(int slot, int n, const int *atoms)
     wt('('); wt_id("ctx"); wt(','); wt_int(slot); wt(',');
     wt_id("_wsc"); wt('.'); wt_id("wa"); wt(','); wt_int(n); wt(',');
     wt_id("_wb"); wt(','); wt_int(0); wt(',');
-    wt_int(n >= 32 ? -1 : (int)((1u << n) - 1u)); wt(','); wt_int(0);
+    wt_int(n >= 32 ? -1 : (int)((1u << n) - 1u)); wt(','); wt_int(0); wt(',');
+    wt_int((int)bool_mask);
     wt(')'); wt(')');
     wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
@@ -7319,7 +7357,7 @@ static void whale_emit_build(int slot, int n, const int *atoms)
    `a[i] = { x: <num>, ... }`. `idx_slot` is the `v<n>` temporary holding the
    index. */
 static void whale_emit_build_store(int arr_slot, int obj_slot, int n,
-                                   const int *atoms, int idx_slot)
+                                   const int *atoms, int idx_slot, unsigned bool_mask)
 {
     int k, fm = fold_mark();
 
@@ -7330,7 +7368,8 @@ static void whale_emit_build_store(int arr_slot, int obj_slot, int n,
     wt('('); wt_id("ctx"); wt(','); wt_int(arr_slot); wt(',');
     wt_arr("v", idx_slot); wt(','); wt_int(obj_slot); wt(',');
     wt_id("_wsc"); wt('.'); wt_id("wa"); wt(','); wt_int(n); wt(',');
-    wt_id("_wb"); wt(','); wt_int(n >= 32 ? -1 : (int)((1u << n) - 1u));
+    wt_id("_wb"); wt(','); wt_int(n >= 32 ? -1 : (int)((1u << n) - 1u)); wt(',');
+    wt_int((int)bool_mask);
     wt(')'); wt(')');
     wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
@@ -7347,7 +7386,7 @@ static void whale_emit_build_store(int arr_slot, int obj_slot, int n,
    cover it - and refusing to fuse after the first field had already been staged
    left the object never allocated, which is what made vnode_build's render loop
    write into a stale slot. */
-static void whale_abort_build(int slot, int n, const int *atoms)
+static void whale_abort_build(int slot, int n, const int *atoms, unsigned bool_mask)
 {
     int k, fm;
 
@@ -7366,9 +7405,18 @@ static void whale_abort_build(int slot, int n, const int *atoms)
     wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
     for (k = 0; k < n; k++) {
-        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+        int isb = (bool_mask >> k) & 1u;
+
+        wk(JS_WK_IF); wt('('); wt('!');
+        wt_id(isb ? "JS_WhaleObjDefineBool" : "JS_WhaleObjDefineNum");
         wt('('); wt_id("ctx"); wt(','); wt_int(slot); wt(',');
-        wt_int(atoms[k]); wt(','); wt_id("_wb"); wt('['); wt_int(k); wt(']');
+        wt_int(atoms[k]); wt(',');
+        if (isb) {
+            wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+            wt_id("_wb"); wt('['); wt_int(k); wt(']'); wt(')');
+        } else {
+            wt_id("_wb"); wt('['); wt_int(k); wt(']');
+        }
         wt(')'); wt(')');
         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
@@ -8179,6 +8227,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     int whale_build_expect = 0;        /* defines this literal has */
     int whale_build_n = 0;
     int whale_build_atoms[WHALE_ATOM_MAX];
+    /* Bit k set when staged field k is a comparison result - the helper has to
+       box it as a JS boolean rather than a number. */
+    unsigned whale_build_bool = 0;
     /* The layout of an unboxed struct: which atom sits in which column, plus the
        object slot index it was laid out for. Filled when OP_object creates one, read
        by every field access on that slot.
@@ -8339,8 +8390,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     whale_str_n = 0;
     whale_pool_next = 0;
     whale_col_overflow = 0;
-    for (i = 0; i < WHALE_ATOM_MAX * 2; i++)
+    for (i = 0; i < WHALE_ATOM_MAX * 2; i++) {
         whale_col_struct[i] = -1;
+        whale_col_bool[i] = 0;
+    }
     for (i = 0; i < WHALE_ATOM_MAX; i++)
         whale_str_vslot[i] = -1;
     for (i = 0; i < WHALE_LAYOUT_SLOTS; i++) {
@@ -9486,10 +9539,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_DOUBLE); wt('*'); wt_id("nums"); wt(',');
         wk(JS_WK_INT); wt('*'); wt_id("slots"); wt(',');
         wk(JS_WK_UNSIGNED); wt_id("num_mask"); wt(',');
-        wk(JS_WK_UNSIGNED); wt_id("val_mask"); wt(')'); wt(';');
+        wk(JS_WK_UNSIGNED); wt_id("val_mask"); wt(',');
+        wk(JS_WK_UNSIGNED); wt_id("bool_mask"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjDefineNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_INT); wt_id("atom"); wt(','); wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjDefineBool"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_INT); wt_id("atom"); wt(','); wk(JS_WK_INT); wt_id("b"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_VOID); wt('*'); wt_id("JS_WhaleObjShape"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wt_id("JSValue"); wt('*'); wt_id("JS_WhaleObjFieldPtr"); wt('(');
@@ -9526,6 +9583,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleStructSetNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_INT); wt_id("atom"); wt(','); wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleStructSetBool"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_INT); wt_id("atom"); wt(','); wk(JS_WK_INT); wt_id("b"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wt_id("JSValue"); wt('*'); wt_id("JS_WhaleStructDataPtr"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_DOUBLE); wt('*'); wt_id("len_out"); wt(')'); wt(';');
@@ -9565,6 +9625,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArrSetNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("idx"); wt(','); wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArrSetBool"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_DOUBLE); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("b"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleArrSetVal"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("idx"); wt(','); wk(JS_WK_INT); wt_id("val_slot"); wt(')'); wt(';');
@@ -12168,11 +12231,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 int atom = (int)whale_get_u32(pc + pos + 1);
 
                 if (whale_dbg_env("WHALE_JIT_DUMP"))
-                    fprintf(stderr, "[def] pos=%d ta=%d isobj=%d slot=%d plain=%d pending=%d\n",
-                            pos, ta, WHALE_IS_OBJ(ta),
+                    fprintf(stderr, "[def] pos=%d ta=%d tb=%d isobj=%d slot=%d plain=%d pending=%d retobj=%d\n",
+                            pos, ta, tb, WHALE_IS_OBJ(ta),
                             WHALE_IS_OBJ(ta) ? WHALE_OBJ_SLOT(ta) : -1,
                             WHALE_IS_OBJ(ta) ? (int)((whale_plain_slots >> WHALE_OBJ_SLOT(ta)) & 1u) : -1,
-                            whale_build_pending);
+                            whale_build_pending, whale_ret_obj_g);
 
                 /* A literal whose whole field set is being fused into one
                    JS_WhaleObjBuild call: stage this value and emit the call at
@@ -12196,12 +12259,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         wt_id("_wb"); wt('['); wt_int(bi); wt(']');
                         wt('='); fold_inline(sp - 1); wt(';');
                         whale_build_atoms[bi] = atom;
+                        if (tb == WHALE_T_BOOL)
+                            whale_build_bool |= 1u << bi;
                         fold_commit(fm);
                         if (whale_build_n == whale_build_expect) {
                             whale_emit_build(whale_build_pending, whale_build_n,
-                                             whale_build_atoms);
+                                             whale_build_atoms, whale_build_bool);
                             whale_build_pending = -1;
                             whale_build_n = 0;
+                            whale_build_bool = 0;
                         }
                         sp--;
                         break;
@@ -12212,9 +12278,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        field. Without the flush the object was never allocated
                        and the field write went to a stale slot. */
                     whale_abort_build(whale_build_pending, whale_build_n,
-                                      whale_build_atoms);
+                                      whale_build_atoms, whale_build_bool);
                     whale_build_pending = -1;
                     whale_build_n = 0;
+                    whale_build_bool = 0;
                 }
                 /* A real (C-struct) object keeps its fields in its own columns, so a
                    literal's initialiser is a store into a column. The helper finds the
@@ -12248,27 +12315,32 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         fold_materialize(sp - 1);
                         if (ridx >= 0) {
                             wk(JS_WK_IF); wt('('); wt('!'); wt_arr("ru", ridx); wt(')'); wt('{');
-                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+                            wk(JS_WK_IF); wt('('); wt('!');
+                            wt_num_helper(tb, "JS_WhaleObjDefineNum", "JS_WhaleObjDefineBool");
                             wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                            wt_int(atom); wt(','); fold_inline(sp - 1); wt(')'); wt(')');
+                            wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(')');
+                            wt(')');
                             wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                             wt('}'); wk(JS_WK_ELSE); wt('{');
                             /* steady state: shape unchanged, so the cached
                                pointer stores with no transition (frees nothing:
                                old value is numeric, GC-owned). */
-                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjStoreNum");
+                            wk(JS_WK_IF); wt('('); wt('!');
+                            wt_num_helper(tb, "JS_WhaleObjStoreNum", "JS_WhaleObjStoreBool");
                             wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                            wt_int(atom); wt(','); fold_inline(sp - 1); wt(',');
+                            wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(',');
                             wt('&'); wt_arr("fs", rfc); wt(','); wt('&'); wt_arr("fp", rfc);
                             wt(')'); wt(')');
                             wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                             wt('}');
                         } else {
-                            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+                            wk(JS_WK_IF); wt('('); wt('!');
+                            wt_num_helper(tb, "JS_WhaleObjDefineNum", "JS_WhaleObjDefineBool");
                             wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                            wt_int(atom); wt(','); fold_inline(sp - 1); wt(')'); wt(')');
+                            wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(')');
+                            wt(')');
                             wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         }
@@ -12289,10 +12361,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                             fold_materialize(sp - 1);
                             wt_id("_sdp"); wt('['); wt_int(col); wt(']');
-                            wt_op(JS_OP_DOT); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                            wt_op(JS_OP_DOT); wt_id("tag"); wt('=');
+                            wt_int(tb == WHALE_T_BOOL ? 1 : 8); wt(';');
                             wt_id("_sdp"); wt('['); wt_int(col); wt(']');
-                            wt_op(JS_OP_DOT); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64"); wt('=');
-                            fold_inline(sp - 1); wt(';');
+                            wt_op(JS_OP_DOT); wt_id("u"); wt_op(JS_OP_DOT);
+                            if (tb == WHALE_T_BOOL) {
+                                wt_id("int32"); wt('=');
+                                wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+                                fold_inline(sp - 1); wt(')'); wt(';');
+                            } else {
+                                wt_id("float64"); wt('=');
+                                fold_inline(sp - 1); wt(';');
+                            }
                             fold_commit(fm);
                             sp--;   /* the object stays on the stack */
                             break;
@@ -12302,9 +12382,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int fm = fold_mark();
 
                         fold_materialize(sp - 1);
-                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStructSetNum");
+                        wk(JS_WK_IF); wt('('); wt('!');
+                        wt_num_helper(tb, "JS_WhaleStructSetNum", "JS_WhaleStructSetBool");
                         wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                        wt_int(atom); wt(','); fold_inline(sp - 1); wt(')'); wt(')');
+                        wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(')');
+                        wt(')');
                         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);
@@ -12322,6 +12404,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int fm = fold_mark();
 
                         whale_col_struct[col] = -1;
+                        whale_col_bool[col] = (tb == WHALE_T_BOOL);
                         wt_col(whale_str_L[col]); wt('='); fold_inline(sp - 1); wt(';');
                         wt_arr("sp", col); wt('='); wt_int(1); wt(';');
                         fold_commit(fm);
@@ -12416,12 +12499,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             nfields++;
                         }
                         if (all_num && nfields > 0 && nfields <= 32) {
+                            unsigned bm = 0;
+
                             for (m = 0; m < nfields; m++) {
                                 wt_id("_wb"); wt('['); wt_int(m); wt(']');
                                 wt('='); wt_col(whale_str_L[m]); wt(';');
+                                if (whale_col_bool[whale_str_L[m]])
+                                    bm |= 1u << m;
                             }
                             fold_commit(fm);
-                            whale_emit_build(ms, nfields, whale_str_atoms);
+                            whale_emit_build(ms, nfields, whale_str_atoms, bm);
                         } else {
                             wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjNew"); wt('(');
                             wt_id("ctx"); wt(','); wt_int(ms); wt(')'); wt(')');
@@ -12508,9 +12595,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 {
                     int fm = fold_mark();
 
-                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum"); wt('(');
-                    wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ta)); wt(','); wt_int(atom); wt(',');
-                    fold_inline(sp - 1); wt(')'); wt(')');
+                    wk(JS_WK_IF); wt('('); wt('!');
+                    wt_num_helper(tb, "JS_WhaleObjDefineNum", "JS_WhaleObjDefineBool");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_SLOT(ta)); wt(','); wt_int(atom); wt(',');
+                    wt_num_val(tb, sp - 1); wt(')'); wt(')');
                     wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                     fold_commit(fm);
@@ -12538,9 +12626,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int fm = fold_mark();
 
                         fold_materialize(sp - 1);
-                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+                        wk(JS_WK_IF); wt('('); wt('!');
+                        wt_num_helper(tb, "JS_WhaleObjDefineNum", "JS_WhaleObjDefineBool");
                         wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                        wt_int(atom); wt(','); fold_inline(sp - 1); wt(')'); wt(')');
+                        wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(')'); wt(')');
                         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);
@@ -12555,10 +12644,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                             fold_materialize(sp - 1);
                             wt_id("_sdp"); wt('['); wt_int(col); wt(']');
-                            wt_op(JS_OP_DOT); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                            wt_op(JS_OP_DOT); wt_id("tag"); wt('=');
+                            wt_int(tb == WHALE_T_BOOL ? 1 : 8); wt(';');
                             wt_id("_sdp"); wt('['); wt_int(col); wt(']');
-                            wt_op(JS_OP_DOT); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64"); wt('=');
-                            fold_inline(sp - 1); wt(';');
+                            wt_op(JS_OP_DOT); wt_id("u"); wt_op(JS_OP_DOT);
+                            if (tb == WHALE_T_BOOL) {
+                                wt_id("int32"); wt('=');
+                                wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+                                fold_inline(sp - 1); wt(')'); wt(';');
+                            } else {
+                                wt_id("float64"); wt('=');
+                                fold_inline(sp - 1); wt(';');
+                            }
                             fold_commit(fm);
                             sp -= 2;
                             break;
@@ -12568,9 +12665,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int fm = fold_mark();
 
                         fold_materialize(sp - 1);
-                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleStructSetNum");
+                        wk(JS_WK_IF); wt('('); wt('!');
+                        wt_num_helper(tb, "JS_WhaleStructSetNum", "JS_WhaleStructSetBool");
                         wt('('); wt_id("ctx"); wt(','); wt_int(WHALE_OBJ_SLOT(ta)); wt(',');
-                        wt_int(atom); wt(','); fold_inline(sp - 1); wt(')'); wt(')');
+                        wt_int(atom); wt(','); wt_num_val(tb, sp - 1); wt(')'); wt(')');
                         wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);
@@ -12596,6 +12694,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         int colstable = whale_field_stable(ta, whale_shape_stable || whale_prof_one_shape((unsigned)(pos + 1)));
 
                         wt_col(whale_str_L[col]); wt('='); fold_inline(sp - 1); wt(';');
+                        whale_col_bool[col] = (tb == WHALE_T_BOOL);
                         if (!colstable) {
                             wt_arr("sp", col); wt('='); wt_int(1); wt(';');
                         }
@@ -13144,9 +13243,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                     wk(JS_WK_IF); wt('('); wt('!');
                     if (whale_type_is_num(tk)) {
-                        wt_id("JS_WhaleArrSetNum"); wt('('); wt_id("ctx"); wt(',');
+                        wt_num_helper(tk, "JS_WhaleArrSetNum", "JS_WhaleArrSetBool");
+                        wt('('); wt_id("ctx"); wt(',');
                         wt_int(os); wt(','); wt_int(k); wt(',');
-                        fold_inline(sp - argc + k); wt(')');
+                        wt_num_val(tk, sp - argc + k); wt(')');
                     } else {
                         wt_id("JS_WhaleArrSetVal"); wt('('); wt_id("ctx"); wt(',');
                         wt_int(os); wt(','); wt_int(k); wt(',');
@@ -13161,7 +13261,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 cur[var_count + sp] = WHALE_ARR_T(os);
                 sp++;
             }
-            break;
             break;
 
         /* obj -> length */
@@ -13271,6 +13370,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                    built once outside. */
                                 {
                                     int mm2, allnum = 1, nf = 0;
+                                    unsigned bm2 = 0;
 
                                     for (mm2 = 0; mm2 < whale_str_n; mm2++) {
                                         if (whale_str_vslot[mm2] >= 0 ||
@@ -13295,6 +13395,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                         for (mm2 = 0; mm2 < nf; mm2++) {
                                             wt_id("_wb"); wt('['); wt_int(mm2); wt(']');
                                             wt('='); wt_col(whale_str_L[mm2]); wt(';');
+                                            if (whale_col_bool[whale_str_L[mm2]])
+                                                bm2 |= 1u << mm2;
                                         }
                                         wt_arr("v", tk2); wt('=');
                                         fold_inline(sp - 2); wt(';');
@@ -13304,19 +13406,22 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                            trusted afterwards */
                                         wt_arr("ai", aslot); wt('='); wt_int(0); wt(';');
                                         whale_emit_build_store(aslot, mms, nf,
-                                                               whale_str_atoms, tk2);
+                                                               whale_str_atoms, tk2, bm2);
                                         sp -= 3;
                                         break;
                                     }
                                     if (allnum && nf > 0 && nf <= 32) {
                                         int cfm;
 
+                                        bm2 = 0;
                                         for (mm2 = 0; mm2 < nf; mm2++) {
                                             wt_id("_wb"); wt('['); wt_int(mm2); wt(']');
                                             wt('='); wt_col(whale_str_L[mm2]); wt(';');
+                                            if (whale_col_bool[whale_str_L[mm2]])
+                                                bm2 |= 1u << mm2;
                                         }
                                         fold_commit(mfm);
-                                        whale_emit_build(mms, nf, whale_str_atoms);
+                                        whale_emit_build(mms, nf, whale_str_atoms, bm2);
                                         /* The reuse close is a statement like any
                                            other and has to be committed on its
                                            own: whale_emit_build commits its range,
@@ -13391,10 +13496,18 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            Dropping the flag costs one re-resolve per store. */
                         wt_arr("ai", os); wt('='); wt_int(0); wt(';');
                         wt_arr("v", tk); wt('='); fold_inline(sp - 2); wt(';');
-                        wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArrSetNum"); wt('(');
-                        wt_id("ctx"); wt(','); wt_int(os); wt(','); wt_arr("v", tk); wt(',');
-                        fold_inline(sp - 1); wt(')'); wt(')');
-                        wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                        wk(JS_WK_IF); wt('('); wt('!');
+                        if (tc == WHALE_T_BOOL) {
+                            wt_id("JS_WhaleArrSetBool"); wt('('); wt_id("ctx"); wt(',');
+                            wt_int(os); wt(','); wt_arr("v", tk); wt(',');
+                            wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+                            fold_inline(sp - 1); wt(')'); wt(')');
+                        } else {
+                            wt_id("JS_WhaleArrSetNum"); wt('('); wt_id("ctx"); wt(',');
+                            wt_int(os); wt(','); wt_arr("v", tk); wt(',');
+                            fold_inline(sp - 1); wt(')');
+                        }
+                        wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                         fold_commit(fm);
                     }
@@ -14311,6 +14424,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     whale_vname[sp] = nm;
                     whale_vmat[sp] = 1;
                     whale_vexpr[sp].inv = 0;   /* captured state: not invariant */
+                    /* The read is a tag check, and a cell this program stored a
+                       comparison result into holds a JS boolean (tag 1). The
+                       check refuses it and the frame deopts to the interpreter,
+                       which reads the cell correctly - the same answer, at the
+                       price of one interpreted re-run. Typing the value here
+                       cannot be decided statically: the writer may be another
+                       function, so a reader has no way to know what the cell
+                       holds. */
                     cur[var_count + sp] = WHALE_T_NUM;
                     sp++;
                     break;
@@ -14567,16 +14688,32 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        number (anything else deopted on the read that produced
                        it, and the initial undefined deopts the first write
                        too), so overwriting it needs no JS_FreeValue. One
-                       tag-checked store, no helper call. */
+                       tag-checked store, no helper call.
+
+                       A comparison result is a boolean to JS, not the number
+                       0/1 the double domain carries: it is stored with the
+                       bool tag, and the read path's tag check has to accept
+                       that tag as well or the next read deopts. */
                     wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
                     wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(8);
                     wt_op(JS_OP_AND); wt_slot("_p", idx);
-                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0); wt(')'); wt('{');
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0);
+                    if (tv == WHALE_T_BOOL) {
+                        wt_op(JS_OP_AND); wt_slot("_p", idx);
+                        wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(1);
+                    }
+                    wt(')'); wt('{');
                     wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                     wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT);
-                    wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
-                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                    if (tv == WHALE_T_BOOL) {
+                        wt_id("int32"); wt('='); wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+                        fold_inline(sp - 1); wt(')'); wt(';');
+                        wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(1); wt(';');
+                    } else {
+                        wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
+                        wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                    }
                 } else {
                     /* A parked value: the cell takes a JSValue and the read
                        path tag-checks it, so a boxed number stored this way
@@ -14639,16 +14776,34 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_type_is_num(tv)) {
                     /* The number case stays a tag-checked store with no helper,
                        exactly like put_var_ref above: the old value is known to
-                       be a number, so overwriting it frees nothing. */
+                       be a number, so overwriting it frees nothing.
+
+                       A comparison result is a JS boolean, not the number the
+                       double domain carries: it is written with the bool tag,
+                       so the cell says `true`/`false` to JS. A reader's tag
+                       check refuses that tag and deopts to the interpreter,
+                       which reads it correctly - the alternative (storing 0/1
+                       as a float64) is a wrong answer visible to `typeof`. */
                     wk(JS_WK_IF); wt('('); wt_slot("_p", idx);
                     wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(8);
                     wt_op(JS_OP_AND); wt_slot("_p", idx);
-                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0); wt(')'); wt('{');
+                    wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(0);
+                    if (tv == WHALE_T_BOOL) {
+                        wt_op(JS_OP_AND); wt_slot("_p", idx);
+                        wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_NE); wt_int(1);
+                    }
+                    wt(')'); wt('{');
                     wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                     wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT);
-                    wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
-                    wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                    if (tv == WHALE_T_BOOL) {
+                        wt_id("int32"); wt('='); wt('('); wk(JS_WK_INT); wt(')'); wt('(');
+                        fold_inline(sp - 1); wt(')'); wt(';');
+                        wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(1); wt(';');
+                    } else {
+                        wt_id("float64"); wt('='); fold_inline(sp - 1); wt(';');
+                        wt_slot("_p", idx); wt_op(JS_OP_ARROW); wt_id("tag"); wt('='); wt_int(8); wt(';');
+                    }
                 } else if (WHALE_IS_SLOT(tv)) {
                     /* Anything else: the engine copies it out of its slot, so the
                        reference count is released where it lives. The stack entry
@@ -17044,10 +17199,12 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleObjShape),
     WHALE_HOST_SYM(JS_WhaleObjFieldPtr),
     WHALE_HOST_SYM(JS_WhaleObjDefineNum),
+    WHALE_HOST_SYM(JS_WhaleObjDefineBool),
     WHALE_HOST_SYM(JS_WhaleObjValueNum),
     WHALE_HOST_SYM(JS_WhaleArrPtr),
     WHALE_HOST_SYM(JS_WhaleArrNew),
     WHALE_HOST_SYM(JS_WhaleArrSetNum),
+    WHALE_HOST_SYM(JS_WhaleArrSetBool),
     WHALE_HOST_SYM(JS_WhaleArrSetVal),
     WHALE_HOST_SYM(JS_WhaleArrGetVal),
     WHALE_HOST_SYM(JS_WhaleObjFieldNum),
@@ -17056,10 +17213,12 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
 WHALE_HOST_SYM(JS_WhaleStructDataPtr),
     WHALE_HOST_SYM(JS_WhaleStructFieldNum),
     WHALE_HOST_SYM(JS_WhaleStructSetNum),
+    WHALE_HOST_SYM(JS_WhaleStructSetBool),
     WHALE_HOST_SYM(JS_WhaleNativeEnsureSlot),
     WHALE_HOST_SYM(JS_WhaleNativeSlotFieldNum),
     WHALE_HOST_SYM(JS_WhaleNativeSlotPutNum),
     WHALE_HOST_SYM(JS_WhaleObjStoreNum),
+    WHALE_HOST_SYM(JS_WhaleObjStoreBool),
     WHALE_HOST_SYM(JS_WhaleObjSlotNum),
     WHALE_HOST_SYM(JS_WhaleObjSlotBool),
     WHALE_HOST_SYM(JS_WhaleObjSlotCopy),

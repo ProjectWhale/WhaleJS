@@ -10199,3 +10199,66 @@ static double whale_jit_core_6 (...) {
 `special_object`）、以及之后的叶子函数仍能编译。
 
 遗留：`class_check` 首次编译（`assume_self=1`）仍失败一次后重试成功，与本条无关。
+
+## <275> 布尔装箱：`{ flag: a === b }` 被写成数字 1
+
+### 现象
+
+`typeof { flag: a === b }.flag` 在 JIT 编译后是 `'number'`，解释器是 `'boolean'`。
+`if (x)` 之类的真值判断看不出来——0/1 和 false/true 在条件里等价，只有 `typeof`
+和 `=== true` 能抓到。
+
+### 根因
+
+生成器的 double 域把布尔当 0/1 携带，`whale_type_is_num()` 把 `WHALE_T_BOOL`
+算作数字。于是**每一个**把值交给引擎的存储点都接受布尔、然后按 double 装箱：
+
+- `JS_WhaleObjDefineNum` / `JS_WhaleObjStoreNum`（对象字段）
+- `JS_WhaleArrSetNum`（数组元素）
+- `JS_WhaleStructSetNum`（struct 列）
+- `JS_WhaleObjBuild` / `JS_WhaleObjBuildStore`（融合字面量构建）
+- 闭包单元的 tag-checked 直写（`_p->u.float64 = ...; _p->tag = 8;`）
+
+上一轮只补了 `whale_ret_obj_g` 分支里的几处，属于逐点打补丁：`{ flag: a === b }`
+在 `retobj=0` 的**普通** `define_field` 路径上，根本没走到那些补丁。
+
+### 修法（通用，不逐点）
+
+1. `wt_num_helper(type, num, boolsym)` + `wt_num_val(type, k)`：把「按类型选
+   helper」变成每个数值存储点都必须经过的一个调用。新增存储点不会漏，因为
+   写 `JS_WhaleObjDefineNum` 的地方现在都得先过这两个函数。
+2. 六个 bool 孪生 helper：`JS_WhaleObjDefineBool` / `JS_WhaleObjStoreBool` /
+   `JS_WhaleArrSetBool` / `JS_WhaleStructSetBool` / `JS_WhaleObjSlotBool`（已有）/
+   `JS_WhaleObjBuild` 的 `bool_mask` 参数。
+3. `JS_WhaleObjBuild(..., unsigned bool_mask)`：融合构建一次定义多个字段，逐字段
+   的类型只有生成器知道，所以用一个掩码传进去。`whale_build_bool` 在
+   `define_field` 暂存字段时累积，`whale_emit_build` / `whale_abort_build` 传下去。
+4. `whale_col_bool[]`：frame-column 布局的列是 C double，布尔在列里就是 0/1；
+   这个标志记住「这一列上次存的是比较结果」，融合构建和 `ObjDefineBool` 靠它
+   决定装箱方式。任何非布尔存储都会把它清零。
+5. 闭包单元（`put_var_ref` / `set_var_ref`）：布尔用 tag 1 直写，读路径的 tag
+   检查不接受 tag 1 → deopt 到解释器读，答案正确。这是既有契约（闭包单元里存
+   字符串/对象时同样 deopt），不是新漏洞；把 0/1 当 float64 写才是错答案。
+
+### 为什么读路径选择 deopt 而不是静态定型
+
+写方可能是另一个函数（`mk()` 里的 `v = a === b` 与 `get()` 里的 `return v`
+是两次独立编译）。读方没有任何静态信息知道单元里装的是布尔还是数字，所以
+只能让 tag 检查拒绝它。要彻底消除这次 deopt，需要跨函数的值类型传播，那是
+另一个量级的工作。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-bool-box.js`（新增，7 形状 26 checks） | ok |
+| `tests/whale/*.js` 17 个 | 全过 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | ok |
+| `tools/check_exports.py` | 109 registered / 411 exported ok |
+
+新增用例覆盖：对象字面量字段、数组元素与数组字面量、`put_field`、闭包变量
+（`put_var_ref`）、局部往返（`var t = a === b; { t: t }`，走融合构建）、
+直接返回、以及数字字段与布尔字段混在同一个 shape 上。
+断言用 `typeof` 和 `===`，不用真值——0/1 能通过任何 `if (x)`。

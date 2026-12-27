@@ -372,16 +372,21 @@ JS_EXTERN int JS_WhaleObjDefineConcat(JSContext *ctx, int obj_slot,
                                       int str_slot, double v);
 /* Build a whole object literal in one call. `atoms[k]` names field k;
    `num_mask` bit k selects `nums[k]` (a double) over `slots[k]` (a JSValue).
-   Returns 0 to deopt. The field set is a compile-time constant, so the caller
-   fills the arrays once per call site rather than per iteration. */
+   `bool_mask` bit k marks a numeric field whose value is a comparison result:
+   the generator's double domain carries it as 0/1 and it has to be boxed as a
+   JS boolean, not the number. Returns 0 to deopt. The field set is a
+   compile-time constant, so the caller fills the arrays once per call site
+   rather than per iteration. */
 JS_EXTERN int JS_WhaleObjBuild(JSContext *ctx, int slot, const int *atoms, int n,
                                const double *nums, const int *slots,
-                               unsigned num_mask, unsigned val_mask);
+                               unsigned num_mask, unsigned val_mask,
+                               unsigned bool_mask);
 /* Build a numeric literal and store it into an array element in one call:
    `a[i] = { x: <num>, ... }`. Every field must be numeric. */
 JS_EXTERN int JS_WhaleObjBuildStore(JSContext *ctx, int arr_slot, double idx,
                                     int obj_slot, const int *atoms, int n,
-                                    const double *nums, unsigned num_mask);
+                                    const double *nums, unsigned num_mask,
+                                    unsigned bool_mask);
 /* `obj[field] = null` / `obj[field] = "literal"`: the value is a compile-time
    constant, so one call does both the value materialisation and the define.
    The general path needs two (park the value, then define from the slot). */
@@ -512,6 +517,9 @@ JS_EXTERN void *JS_WhaleObjShape(JSContext *ctx, int slot);
 JS_EXTERN JSValue *JS_WhaleObjFieldPtr(JSContext *ctx, int slot, int atom, void **shape_io);
 /* Define a numeric property, for an object literal's initialisers. */
 JS_EXTERN int JS_WhaleObjDefineNum(JSContext *ctx, int slot, int atom, double v);
+/* The boolean twin: the generator's double domain carries a boolean as 0/1, so
+   a field defined from a comparison has to be boxed as a JS boolean. */
+JS_EXTERN int JS_WhaleObjDefineBool(JSContext *ctx, int slot, int atom, int b);
 /* Define a property from a parked value instead of a double. */
 JS_EXTERN int JS_WhaleObjDefineValue(JSContext *ctx, int slot, int atom, int val_slot);
 
@@ -523,6 +531,7 @@ JS_EXTERN double JS_WhaleObjValueNum(JSContext *ctx, JSValue *v, int *deopt);
 JS_EXTERN JSValue *JS_WhaleArrPtr(JSContext *ctx, int slot, double *len_out);
 JS_EXTERN int JS_WhaleArrNew(JSContext *ctx, int slot);
 JS_EXTERN int JS_WhaleArrSetNum(JSContext *ctx, int slot, double idx, double v);
+JS_EXTERN int JS_WhaleArrSetBool(JSContext *ctx, int slot, double idx, int b);
 /* The same store, with the value parked in another slot - `out[i] = t` where t
    is an object or any opaque value. */
 JS_EXTERN int JS_WhaleArrSetVal(JSContext *ctx, int slot, double idx, int val_slot);
@@ -545,6 +554,8 @@ JS_EXTERN int JS_WhaleObjStoreValue(JSContext *ctx, int slot, int atom, int val_
                                     void **shape_cache, void **ptr_cache);
 JS_EXTERN int JS_WhaleObjStoreNum(JSContext *ctx, int slot, int atom, double v,
                         void **shape_cache, void **ptr_cache);
+JS_EXTERN int JS_WhaleObjStoreBool(JSContext *ctx, int slot, int atom, int b,
+                        void **shape_cache, void **ptr_cache);
 
 /* The native form of an object - a second view of the same thing, which travels with
    the object instead of being rebuilt at every boundary. See the definitions in
@@ -564,6 +575,7 @@ JS_EXTERN int JS_WhaleNativeSlotPutNum(JSContext *ctx, int slot, int col, int at
 JS_EXTERN int JS_WhaleStructNew(JSContext *ctx, const int *atoms, int nslots, int slot);
 JS_EXTERN int JS_WhaleStructFieldNum(JSContext *ctx, int slot, JSAtom atom, double *out);
 JS_EXTERN int JS_WhaleStructSetNum(JSContext *ctx, int slot, JSAtom atom, double v);
+JS_EXTERN int JS_WhaleStructSetBool(JSContext *ctx, int slot, JSAtom atom, int b);
 /* The struct's flat column array (see JS_WhaleStructNew). Valid for the
    struct's lifetime; a factory writes its columns through it directly. */
 JS_EXTERN JSValue *JS_WhaleStructDataPtr(JSContext *ctx, int slot, double *len_out);

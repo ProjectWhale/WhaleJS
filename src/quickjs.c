@@ -3450,6 +3450,27 @@ int JS_WhaleStructSetNum(JSContext *ctx, int slot, JSAtom name, double d)
     return 1;
 }
 
+/* The boolean twin of JS_WhaleStructSetNum. A class field or a literal
+   column initialised from a comparison (`{ flag: a === b }`) must hold a JS
+   boolean; the numeric helper stored a float64, so `typeof` reported number. */
+int JS_WhaleStructSetBool(JSContext *ctx, int slot, JSAtom name, int b)
+{
+    WhaleStruct *ws;
+    int col;
+
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS)
+        return 0;
+    ws = whale_struct_of(whale_frame_obj_slots(ctx)[slot]);
+    if (!ws)
+        return 0;
+    col = whale_struct_col(ctx, ws, name);
+    if (col < 0 || (uint32_t)col >= ws->nslots)
+        return 0;
+    JS_FreeValue(ctx, ws->data[col]);
+    ws->data[col] = JS_NewBool(ctx, b != 0);
+    return 1;
+}
+
 JSContext *JS_NewContextRaw(JSRuntime *rt)
 {
     JSContext *ctx;
@@ -10429,14 +10450,17 @@ int JS_WhaleObjNew(JSContext *ctx, int slot)
 
    `atoms[k]` names field k. `num_mask` has bit k set when field k is a double
    taken from `nums[k]`; otherwise it is the JSValue already parked in
-   `slots[k]` and is duplicated into the object. Returns 0 to deopt (a failed
-   allocation, or a define that threw).
+   `slots[k]` and is duplicated into the object. `bool_mask` has bit k set when
+   that double is a comparison result: the generator's double domain carries a
+   boolean as 0/1, so the field has to be boxed as a JS boolean - through the
+   numeric path it became the number 1 and `typeof` said 'number'. Returns 0 to
+   deopt (a failed allocation, or a define that threw).
 
    The field set is a compile-time constant, so the caller passes it as arrays
    the generated code fills once per call site - not per iteration. */
 int JS_WhaleObjBuild(JSContext *ctx, int slot, const int *atoms, int n,
                      const double *nums, const int *slots,
-                     unsigned num_mask, unsigned val_mask)
+                     unsigned num_mask, unsigned val_mask, unsigned bool_mask)
 {
     JSValue *frame;
     JSValue o;
@@ -10486,7 +10510,9 @@ int JS_WhaleObjBuild(JSContext *ctx, int slot, const int *atoms, int n,
 
                 if (JS_VALUE_HAS_REF_COUNT(old))
                     JS_FreeValue(ctx, old);
-                p->prop[k].u.value = JS_NewFloat64(ctx, nums[k]);
+                p->prop[k].u.value = (bool_mask & (1u << k))
+                    ? JS_NewBool(ctx, nums[k] != 0)
+                    : JS_NewFloat64(ctx, nums[k]);
             }
             if (whale_str_stat_on()) {
                 static long fh, fm;
@@ -10505,7 +10531,9 @@ int JS_WhaleObjBuild(JSContext *ctx, int slot, const int *atoms, int n,
            written as zero: the layout is the union of every field site in the
            function, so it reserves names this object never has. */
         if (num_mask & (1u << k)) {
-            v = JS_NewFloat64(ctx, nums[k]);
+            v = (bool_mask & (1u << k))
+                ? JS_NewBool(ctx, nums[k] != 0)
+                : JS_NewFloat64(ctx, nums[k]);
         } else if (val_mask & (1u << k)) {
             int s = slots[k];
 
@@ -10535,14 +10563,16 @@ int JS_WhaleObjBuild(JSContext *ctx, int slot, const int *atoms, int n,
    slots this signature has no room for. */
 int JS_WhaleObjBuildStore(JSContext *ctx, int arr_slot, double idx,
                           int obj_slot, const int *atoms, int n,
-                          const double *nums, unsigned num_mask)
+                          const double *nums, unsigned num_mask,
+                          unsigned bool_mask)
 {
     JSValue *frame;
     JSValue a, o;
     JSObject *p;
     uint32_t i;
 
-    if (!JS_WhaleObjBuild(ctx, obj_slot, atoms, n, nums, NULL, num_mask, 0))
+    if (!JS_WhaleObjBuild(ctx, obj_slot, atoms, n, nums, NULL, num_mask, 0,
+                          bool_mask))
         return 0;
     frame = whale_frame_obj_slots(ctx);
     a = frame[arr_slot];
@@ -10716,6 +10746,20 @@ int JS_WhaleObjDefineNum(JSContext *ctx, int slot, int atom, double v)
     return JS_DefinePropertyValue(ctx, o, atom, nv, JS_PROP_C_W_E) >= 0;
 }
 
+/* The boolean twin. The generator keeps booleans as 0/1 in its double domain
+   and its type byte says WHALE_T_BOOL, so a field defined from a comparison
+   (`{ flag: a === b }`) has to be boxed as a JS boolean - through the numeric
+   helper it became the number 1, which is visible to `typeof`. */
+int JS_WhaleObjDefineBool(JSContext *ctx, int slot, int atom, int b)
+{
+    JSValue o = whale_frame_obj_slots(ctx)[slot];
+
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
+        return 0;
+    return JS_DefinePropertyValue(ctx, o, atom, JS_NewBool(ctx, b != 0),
+                                  JS_PROP_C_W_E) >= 0;
+}
+
 /* Define a property whose value is an opaque parked value - a string, a null, an
    object. JS_WhaleObjDefineNum covers the numeric case and keeps the value inline;
    this one takes a slot, because the value may have come from a call or from an
@@ -10857,6 +10901,37 @@ int JS_WhaleArrSetNum(JSContext *ctx, int slot, double idx, double v)
     /* anything else: the general path, which grows the array properly.
        JS_SetPropertyInt64 takes over the value either way. */
     if (JS_SetPropertyInt64(ctx, a, (int64_t)i, JS_NewFloat64(ctx, v)) < 0)
+        return 0;
+    return 1;
+}
+
+/* The boolean twin of JS_WhaleArrSetNum: `[a === b]` and `arr[i] = a === b`
+   must store a JS boolean, not the number 0/1 the generator's double domain
+   carries. Same append / replace / general routes, only the boxed value
+   differs. */
+int JS_WhaleArrSetBool(JSContext *ctx, int slot, double idx, int b)
+{
+    JSValue a = whale_frame_obj_slots(ctx)[slot];
+    JSObject *p;
+    uint32_t i;
+
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT)
+        return 0;
+    if (!(idx >= 0 && idx <= 4294967294.0))
+        return 0;
+    i = (uint32_t)idx;
+    p = JS_VALUE_GET_OBJ(a);
+    if (p->fast_array && p->class_id == JS_CLASS_ARRAY) {
+        if (i == p->u.array.count)
+            return add_fast_array_element(ctx, p, JS_NewBool(ctx, b != 0),
+                                          JS_PROP_C_W_E) > 0;
+        if (i < p->u.array.count) {
+            JS_FreeValue(ctx, p->u.array.u.values[i]);
+            p->u.array.u.values[i] = JS_NewBool(ctx, b != 0);
+            return 1;
+        }
+    }
+    if (JS_SetPropertyInt64(ctx, a, (int64_t)i, JS_NewBool(ctx, b != 0)) < 0)
         return 0;
     return 1;
 }
@@ -11286,6 +11361,40 @@ int JS_WhaleObjStoreNum(JSContext *ctx, int slot, int atom, double v,
         *ptr_cache = dst;
     }
     *dst = JS_NewFloat64(ctx, v);
+    return 1;
+}
+
+/* The boolean twin of JS_WhaleObjStoreNum: the steady-state store of a field
+   whose value is a comparison result. Same shape/pointer cache, only the boxed
+   value differs. */
+int JS_WhaleObjStoreBool(JSContext *ctx, int slot, int atom, int b,
+                         void **shape_cache, void **ptr_cache)
+{
+    JSValue o = whale_frame_obj_slots(ctx)[slot];
+    JSObject *p;
+    JSValue *dst;
+
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(o);
+    if (p->shape == *shape_cache) {
+        dst = *ptr_cache;
+    } else {
+        JSProperty *pr;
+        JSShapeProperty *prs;
+
+        if (p->class_id != JS_CLASS_OBJECT)
+            return 0;
+        prs = find_own_property(&pr, p, atom);
+        if (!prs)
+            return 0;
+        if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            return 0;
+        dst = &pr->u.value;
+        *shape_cache = p->shape;
+        *ptr_cache = dst;
+    }
+    *dst = JS_NewBool(ctx, b != 0);
     return 1;
 }
 
