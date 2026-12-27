@@ -10694,3 +10694,71 @@ if (whale_feeds_call_as_callee(pc, len, pos, sz))
 **bail 数量涨了不一定是回归。** 修完 `<281>` 后 `call1` 从 30 涨到 50，
 我第一反应是回归——实际是更多函数走到了 `call1`，在那里暴露出这个既有缺口。
 计数要按「修前修后同一个用例」比，不能只看总数。
+## <283> get_field2 与嵌套调用不该结束「被调用」的遍历
+
+### 现象
+
+`jit-bool-box.js` 里 23 次 `[bail-step] op=245 (call1)`，`jit-ternary-value.js`
+20 次。都是 `eq(a, b, what)` 这个辅助函数被拒。
+
+### 根因
+
+`whale_feeds_call_as_callee`（`<281>` 改成按栈深度走）在 `whale_ends_block`
+处返回 0，而 `whale_ends_block` 对**所有** call opcode 都是真。于是：
+
+- `console.log(x)` = `get_var console; get_field2 log; <args>; call_method`
+  —— `get_field2` 是 n_pop 1 / n_push 2，它弹出接收者又把它连同字段值压回，
+  接收者还在栈上（深一格），跟 `dup` 同形。遍历在这里就断了。
+- `eq(a, b, JSON.stringify(x))` —— 内层 `call_method` 只是把结果压到值**上方**，
+  既不消费它也不移动它。遍历却在这里断了。
+
+### 修法
+
+1. `get_field2` / `get_array_el2` 与 `dup` 同处理：`above += 1` 继续走。
+2. `whale_ends_block` 为真时，若该 op 是 call 且 `n_pop <= above`（结果压在值
+   上方），跳过它继续；只有 `n_pop > above`（伸进值自己的槽）才是要找的那个
+   调用，而这一条循环顶部已经答过了。
+
+`call1` 拒绝：jit-bool-box 23→0，jit-ternary-value 20→2。
+
+## <284> 修一个 opcode 缺口会放出被它遮住的性能回归
+
+### 现象
+
+`<283>` 之后 sieve 从 79ms 变成 393ms。
+
+### 根因
+
+`new Uint8Array(n)` 的字节码是 `get_var Uint8Array; dup; push n;
+call_constructor`。`get_var` 的 arm 里有两个分支：
+
+1. `whale_feeds_call_as_callee` 为真 → 定型成 VAL（给通用调用路径用）；
+2. `JS_WhaleGlobalIsU8Ctor` 为真 → 定型成 OBJ 槽（给 `new Uint8Array` 的专用
+   lowering 用）。
+
+分支 1 在分支 2 **之前**。`<283>` 之前遍历在 `dup` 处返回 0，分支 1 进不去，
+分支 2 才命中。`<283>` 之后分支 1 命中，分支 2 变成死代码——函数照样编译，
+但走的是通用构造路径：每次分配一次 helper 调用加一次槽拷贝。
+
+### 修法
+
+U8 构造器检查提到前面，且仍以「遍历本来就会答 yes」为前提，这样
+`var C = Uint8Array` 这种普通读不受影响。
+
+## <285> 构建目录被配置成 build-jdbg，测的一直是旧二进制
+
+`xmake -y` 输出到 `build-jdbg`，而所有脚本读 `build/`。`build/whalejs.exe`
+的时间戳停在 01:27，源码是 02:20。整个 `<283>` 的验证过程里，我看到的
+`[bail-step]` 计数其实来自旧二进制。
+
+`xmake show` 的 `builddir` 是唯一能确认的地方。`xmake f --builddir=build`
+单独用还不够——不带 `-p mingw -a x86_64 -m release` 会报
+`target(whale_thread_test): toolchain not found!`。
+
+### 教训
+
+**「二进制是新的」要先确认。** 一次 `xmake -y` 花 0.4s 说明它什么都没编。
+改动后跑基准前，`ls -l` 一下 exe 和源文件的时间戳。
+
+**一个 arm 里的分支顺序是控制流，不是排版。** 两个分支都「能处理」同一个
+输入时，先命中的那个决定了走哪条路。专用 lowering 必须在通用路径之前。
