@@ -1098,10 +1098,44 @@ static int whale_feeds_call_as_callee(const uint8_t *pc, int len, int pos, int s
             n++;
             continue;
         }
+        /* `get_field2` is the same shape: n_pop 1, n_push 2 - it pops the
+           receiver and pushes it back with the field value above it. So the
+           value is still there, one slot deeper. `console.log(x)` is
+           `get_var console; get_field2 log; <args>; call_method`, and without
+           this the walk refused at the get_field2 and the global was typed as
+           a number - every function containing a console.log call. */
+        if (o == OP_get_field2 || o == OP_get_array_el2) {
+            above += 1;
+            k += whale_op_size_of(o);
+            n++;
+            continue;
+        }
         if (n_pop > above)
             return 0;               /* this op consumes the value itself */
-        if (whale_ends_block(o))
-            return 0;               /* a branch or call we cannot follow */
+        /* A *nested* call is an argument expression, not the call this value
+           feeds: `eq(a, b, JSON.stringify(x))` is `get_var eq; get_var
+           JSON; ...; call_method; call3`. The inner call sits above the
+           value, so it neither consumes it nor moves it - the walk can step
+           over it and keep counting. Only a call that reaches down INTO the
+           value's own slot (n_pop > above, handled above) is the one this
+           function is looking for, and that was already answered by the
+           whale_is_call_op test at the top of the loop. */
+        if (whale_ends_block(o)) {
+            int nxt = k + whale_op_size_of(o);
+
+            /* A call whose result is pushed above the value: skip it and
+               carry on. A branch, or a call that consumes the value, ends
+               the walk. */
+            if (!whale_is_call_op(o) && o != OP_call_method &&
+                o != OP_tail_call_method && o != OP_call_constructor)
+                return 0;
+            if (nxt >= len)
+                return 0;
+            above += n_push - n_pop;
+            k = nxt;
+            n++;
+            continue;
+        }
         above += n_push - n_pop;
         s = whale_op_size_of(o);
         if (s <= 0)
