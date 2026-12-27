@@ -6028,6 +6028,15 @@ static int whale_gen_has_wa;
    let the call site take the fast-call path. Emitting anyway made TinyCC reject
    the whole unit (`_wsc` undeclared). */
 static int whale_gen_has_field;
+/* Did this function's bytecode touch a closure cell (get_var_ref / put_var_ref
+   and friends)? The direct emitter's walk accepts closure-cell reads (WN_CREF),
+   but a function whose cells can hold anything other than the recursive
+   self-reference has failed under it: `jit-fclosure-return.js` returned
+   "function" where a number belonged, `jit-many-closures.js` faulted outright,
+   and `closure_two` SEGV'd once its outer function started compiling. Until
+   those are fixed the emitter is only trusted for functions with no closure
+   traffic at all - the shape it was written for. */
+static int whale_gen_has_closure;
 /* The generator's object-slot and field-cache cursors, shared with the inliner.
 
    These used to be *two* variables each: a file-scope one the inliner drew from
@@ -8400,6 +8409,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     whale_inline_str_n = 0;
     whale_gen_has_wa = 0;
     whale_gen_has_field = 0;
+    whale_gen_has_closure = 0;
     whale_sp_reset_all();
     for (i = 0; i < WHALE_VR_MAX; i++) {
         whale_vr_fn[i] = NULL;
@@ -8845,11 +8855,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                needs the parked slot as much as a call target does. */
             {
                 int a0 = op - OP_get_var_ref0;
+                int trusted_self = 0;
 
                 if (whale_var_ref_feeds_call(pc, len, pos, sz)) {
                     if (whale_assume_self) {
                         var_ref_used[a0] = 1;
                         whale_gen_self_ref = 1;
+                        trusted_self = 1;
                     } else {
                         var_ref_val[a0] = 1;
                     }
@@ -8859,6 +8871,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            whale_feeds_field_store(pc, len, pos, sz)) {
                     var_ref_val[a0] = 1;
                 }
+                /* The recursive self-reference is the one closure shape the
+                   direct emitter is trusted for - it is what fib is. Anything
+                   else in a cell (a captured value, a captured helper) is what
+                   made jit-fclosure-return.js and closure_two fail under it. */
+                if (!trusted_self)
+                    whale_gen_has_closure = 1;
             }
             /* Every value read or write gets the slot a pval: get_var_ref and
                put_var_ref become tag-checked loads and stores through the
@@ -8881,6 +8899,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         whale_gen_self_ref = 1;
                     } else {
                         var_ref_val[a] = 1;
+                        whale_gen_has_closure = 1;
                     }
                 } else if (whale_feeds_array_use(pc, len, pos, sz) ||
                            whale_feeds_method_call(pc, len, pos + sz) ||
@@ -8889,6 +8908,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     /* Same as the short form above: a slot read as a container
                        is a value, not a number. */
                     var_ref_val[a] = 1;
+                    whale_gen_has_closure = 1;
+                } else {
+                    whale_gen_has_closure = 1;
                 }
                 var_ref_rw[a] = 1;
             }
@@ -8903,10 +8925,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 var_ref_rw[w] = 1;
             if (w >= 0 && w < WHALE_VR_MAX)
                 var_ref_written[w] = 1;
+            whale_gen_has_closure = 1;
         } else if (op == OP_set_var_ref || (op >= OP_set_var_ref0 && op <= OP_set_var_ref3)) {
             int w = (op == OP_set_var_ref) ? (int)whale_get_u16(pc + pos + 1)
                                            : op - OP_set_var_ref0;
 
+            whale_gen_has_closure = 1;
             if (w >= 0 && w < WHALE_VR_MAX) {
                 var_ref_rw[w] = 1;
                 var_ref_written[w] = 1;
@@ -9332,12 +9356,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        to be committed first either way. */
     if (whale_wwx64_enabled() && !info->prefer_gcc
         && !whale_generic_mode && !whale_int_worth
+        && !whale_gen_has_closure
         && whale_wwx64_try(info, &whale_core_native)) {
         whale_core_is_native = 1;
         whale_core_native_id = whale_wwx64_last_id();
         if (whale_dbg_env("WHALE_JIT_DUMP"))
             fprintf(stderr, "[wwx64] core #%d taken over, wrapper stays TinyCC\n",
                     whale_core_native_id);
+    } else if (whale_dbg_env("WHALE_JIT_DUMP")) {
+        fprintf(stderr, "[wwx64] declined: enabled=%d closure=%d intworth=%d selfref=%d\n",
+                whale_wwx64_enabled(), whale_gen_has_closure, whale_int_worth,
+                whale_gen_self_ref);
     }
 
     /* preamble: types only. JSValue must match quickjs.h exactly, because it is

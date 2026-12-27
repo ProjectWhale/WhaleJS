@@ -10394,3 +10394,73 @@ function run(n) { var s = 0; for (var i = 0; i < n; i++) s = (s + c(i)) & 0xffff
 **bail 普查要按 opcode 聚合，而不是按用例。** 单看「哪些用例有 gave up」
 只看到 76 个用例里的一堆噪声；按 `op=NNN (name)` 统计才看出 `and` 有 15 例、
 `goto8` 有 23 例——而 `and` 只出现在一个模板里，修一处就消掉 15 条。
+
+## <278> 闭包闸门：wwx64 只信任自引用
+
+### 现象
+
+修完 `<277>`（位运算遇停放值）后，`closure_two` 从「正确但走解释器」变成
+**SEGV**：
+
+```js
+function mk(a, b) { return function (x) { return a + b + x; }; }
+function run(n) { var f = mk(1, 2); var s = 0; for (var i = 0; i < n; i++) s = (s + f(i)) & 0xffff; return s; }
+```
+
+`WHALE_WWX64=0`（TCC）正确，`WHALE_WWX64=1` 崩。崩的是内层闭包
+`function(x){return a+b+x;}`（len=6，读 3 个闭包单元）。
+
+### 根因
+
+`whale_jit.c` 8062 行那段注释**写着**这个闸门：
+
+> the emitter is only trusted for functions with no closure traffic at all
+
+但闸门**没有实现**——`whale_wwx64_try` 的调用条件里没有任何闭包检查。
+以前没暴露是因为 `run` 自己编译不了（`<277>` 的 and），闭包函数也就没被
+hot 到；`<277>` 让 `run` 编译后，闭包被 wwx64 接管，SEGV。
+
+### 修法
+
+加 `whale_gen_has_closure`，在 pass 1 扫字节码时置位。**但不能一刀切**：
+fib 的 `get_var_ref0` 是**自引用**（`assume_self` 下作为调用目标），
+那是唯一被信任的闭包形状。一刀切让 fib 从 32ms 掉到 94ms（走 TCC）。
+
+所以判据是「这次闭包读是不是自引用」：
+
+```c
+int trusted_self = 0;
+if (whale_var_ref_feeds_call(...)) {
+    if (whale_assume_self) { var_ref_used[a0]=1; whale_gen_self_ref=1; trusted_self=1; }
+    else var_ref_val[a0]=1;
+} else if (...) var_ref_val[a0]=1;
+if (!trusted_self) whale_gen_has_closure = 1;
+```
+
+`put_var_ref` / `set_var_ref` 无条件置位（写闭包单元从来不是自引用）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| closure_two | 38920（node 一致），不再 SEGV |
+| fib | 32ms（与改动前一致，仍走 wwx64） |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 17 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**注释里写着的闸门不等于实现了的闸门。** 8062 行那段注释把「只信任无闭包
+流量的函数」写得很清楚，读起来像是既有约束；实际条件里没有这一项。这类
+「文档 vs 代码」的偏差只有在被它保护的那个形状真的跑起来时才暴露——而它
+一直没跑起来，因为上游一个无关的 opcode 缺口挡着。
+
+**修「一个 opcode 缺口」会放出它下游的 bug，这是正常的。** 每修一处
+`gave up`，都要跑全量回归，而不是只看那个用例。`<277>` 的验证里我跑了
+压测才发现 closure_two 崩了——`call_chain` 本身是好的。
+
+**闸门要按「形状」而不是按「有没有」来判。** `whale_gen_has_closure` 一刀切
+是对的语义（有闭包就不信任），但错了粒度：fib 的闭包是自引用，wwx64 对它
+是安全的。判据必须是「这次闭包读是不是自引用」。
