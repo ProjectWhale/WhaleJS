@@ -10108,3 +10108,94 @@ caller 自己没有任何 field site 时 prologue 不声明 field cache，而内
 | 4 个 C 测试 | 全 ok |
 | `tests/whale/*.js` 15 个（`WHALE_JIT_HOT=1`） | 全过 |
 
+
+## <274> `class constructors must be invoked with 'new'`：`case OP_special_object` 缺 `break;`
+
+### 现象
+
+WhaleNode 跑 aipaint：正常路径没问题，但「用 node 跑过后再用 whalenode 跑」触发
+reoptimize 之后抛 `TypeError: class constructors must be invoked with 'new'`。
+
+本地复现（`temp/dbg/sf17.js`，最小形态）：
+
+```js
+class F { y = 7; constructor(x) { this.x = x; } }
+var s = 0;
+for (var i = 0; i < 150; i++) { var ff = new F(i); s += ff.x + ff.y; }
+print("S", s);
+```
+
+`WHALE_JIT_HOT=0` / `WHALE_JIT_ALLOW_FIRST=0` 都正常；`WHALE_JIT_ALLOW_FIRST=3` 就抛。
+`WHALE_JIT_DUMP=2` 显示编译顺序：
+
+```
+[compile-ord] 1 ? len=23   ; 类的构造函数 (check_ctor)
+[compile-ord] 2 ? len=15   ; class fields init  -> 0:special_object 2:put_loc1 ...
+```
+
+抛错的那个函数 `len=15 varc=2 op0=12 op1=4` 正是 class fields init
+（`0:special_object`, 参数 4 = `OP_SPECIAL_OBJECT_HOME_OBJECT`）。它是以**方法**身份
+被调用的（`this.class_fields_init()`），`sf->is_constructor` 自然是 0。
+
+### 根因
+
+`src/whale_jit.c` 的 `whale_jit_gen` 主 switch 里，`case OP_special_object:` 的块
+**没有 `break;`**，直接落到下一个 `case OP_check_ctor:` 上：
+
+```c
+        case OP_special_object:
+            {
+                ...
+                cur[var_count + sp] = WHALE_VAL_T(os);
+                sp++;
+            }
+            /* 没有 break; -> 贯穿进 check_ctor */
+        case OP_check_ctor:
+            {
+                ... JS_WhaleCheckCtor(ctx) ...
+```
+
+于是**任何 prologue 里带 `special_object` 的函数**（class fields init、`arguments`、
+home object、`this` 的某些形态）都被塞进一段 `JS_WhaleCheckCtor` 守卫，一旦热到被编译
+就必抛。解释器里 `OP_special_object` 和 `OP_check_ctor` 是两个独立 case，所以
+`WHALE_JIT_HOT=0` 的路径永远正常 —— 这正是「先正常、reoptimize 之后才炸」的形状。
+
+生成出来的 C（`WHALE_JIT_SRC_DUMP=<dir>` 新增的调试出口，见下）一眼可见：
+
+```c
+static double whale_jit_core_6 (...) {
+  ...
+  if ( ! JS_WhaleSpecialObject ( ctx , 4 , 0 ) ) { *deopt = 1 ; return 0 ; }
+  if ( ! JS_WhaleCheckCtor ( ctx ) ) { *deopt = 1 ; return 0 ; }   /* 字节码里没有 */
+```
+
+### 修法
+
+`case OP_special_object` 末尾补 `break;`。并用脚本把 `whale_jit_gen` 主 switch 的
+102 个 case 全扫了一遍（去掉注释后检查每个 case 到下一个 case 之间是否有
+`break|return|goto|continue`，空体视为堆叠标签）——**这是唯一一处真实贯穿**。
+
+### 顺带：`WHALE_JIT_SRC_DUMP=<dir>`
+
+`WHALE_JIT_SRC` 只在 `WHALE_DEBUG` 构建里有效（`whale_tcc_iface.c:785` 被
+`#ifdef WHALE_DEBUG` 包住），release 构建下拿不到生成的 C。新增
+`WHALE_JIT_SRC_DUMP=<dir>`：`whale_tcc_compile` 成功 relocate 后把
+`JS_WhaleRenderStream(go_tok, go_num, go_len)` 的文本写到 `<dir>/<entry>.c`。
+本轮就是靠它看到 `JS_WhaleCheckCtor` 出现在不该出现的函数里。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-class-field-ctor.js`（新增，7 checks） | ok |
+| `tests/whale/*.js` 16 个（`WHALE_JIT_HOT=1`） | 全过 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch（sieve 75 / bitops 124 / objshape 129 / realistic 35） |
+| 4 个 C 测试 | 全 ok |
+| `xmake check_exports` | 105 registered / 407 exported ok |
+
+新增用例覆盖：实例字段循环、每次调用新建类、static+instance 字段、派生类字段、
+「不带 new 调类构造函数仍必须抛」（守卫不能一起被删掉）、`arguments`（同样走
+`special_object`）、以及之后的叶子函数仍能编译。
+
+遗留：`class_check` 首次编译（`assume_self=1`）仍失败一次后重试成功，与本条无关。

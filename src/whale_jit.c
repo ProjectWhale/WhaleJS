@@ -11898,6 +11898,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 cur[var_count + sp] = WHALE_VAL_T(os);
                 sp++;
             }
+            break;
 
         /* `check_ctor`: the prologue of a class constructor, emitted before
            anything else, and it pops and pushes nothing - it only raises a
@@ -17485,6 +17486,24 @@ static int whale_tcc_compile(JSContext *ctx, const char *src, void **entry_out, 
 
     if (getenv("WHALE_JIT_DUMP"))
         fprintf(stderr, "whale jit: %s -> %p\n", whale_entry_name, fn);
+    if (getenv("WHALE_JIT_SRC_DUMP")) {
+        char *text = NULL;
+        int n = JS_WhaleRenderStream(go_tok, go_num, go_len, &text);
+
+        if (n > 0 && text) {
+            char path[512];
+            FILE *df;
+
+            snprintf(path, sizeof(path), "%s/%s.c", getenv("WHALE_JIT_SRC_DUMP"),
+                     whale_entry_name);
+            df = fopen(path, "wb");
+            if (df) {
+                fwrite(text, 1, (size_t)n, df);
+                fclose(df);
+            }
+            JS_WhaleRenderFree(text);
+        }
+    }
 
 
     *entry_out = fn;
