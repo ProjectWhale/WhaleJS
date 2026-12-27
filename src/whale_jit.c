@@ -14155,7 +14155,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 }
                 fold_inline(sp - 1);
                 local_set(idx, fm, whale_vexpr[sp - 1].inv);
-                cur[idx] = (uint8_t)t;
+                /* A local is a C double (`L<idx>`) or, in the int region, a
+                   C int (`I<idx>`). IBIT means "this expression is already a
+                   bare int", which is true of the pending expression but NOT
+                   of the variable it gets materialised into: storing it and
+                   reading it back gave `(double)((L0) ^ (int)(long long)(x))`
+                   - a double operand to `^`, which TinyCC rejects and gcc
+                   calls "invalid operands to binary ^". I32 is the honest
+                   type: it casts, and the cast is a no-op on an int
+                   expression. The mirror branch above keeps IBIT because
+                   there the variable really is an int. */
+                cur[idx] = (t == WHALE_T_IBIT) ? WHALE_T_I32 : (uint8_t)t;
                 whale_lo_c[idx] = 0;
                 sp--;
             }
@@ -14255,7 +14265,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 fm = fold_mark();
                 fold_inline(sp - 1);
                 local_set(idx, fm, whale_vexpr[sp - 1].inv);
-                cur[idx] = (uint8_t)t;
+                /* Same as put_loc above: the local is a C double, so an IBIT
+                   value stored into it is no longer a bare int. */
+                cur[idx] = (t == WHALE_T_IBIT) ? WHALE_T_I32 : (uint8_t)t;
                 whale_lo_c[idx] = 0;
                 /* A set_loc leaves the value on the stack *and* records it as
                    the local's pending expression. Both describe the same value,
@@ -14283,6 +14295,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                     wt_slot("L", idx);
                     fold_set(sp - 1, rm, 0);
+                    /* The slot now names the double variable, so it is no
+                       longer a bare int: leaving IBIT here emitted
+                       `(double)((L0) ^ (int)(long long)(x))` - a double
+                       operand to `^`, which TinyCompiler rejects and gcc
+                       calls "invalid operands to binary ^". */
+                    if (cur[var_count + sp - 1] == WHALE_T_IBIT)
+                        cur[var_count + sp - 1] = WHALE_T_I32;
                 }
                 /* sp unchanged */
             }

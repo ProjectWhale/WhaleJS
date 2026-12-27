@@ -10515,3 +10515,68 @@ goto16 / goto，带目标合法性检查，防止自环）。
 
 **这类拒绝不会给错答案，只会让函数退回解释器，所以只能靠 bail 普查发现。**
 它藏在 `add` 而不是 `get_field` 上——拒绝点在下游，根因在上游。
+
+## <280> IBIT 不是变量的类型
+
+### 现象
+
+新写的回归用例触发了 `[tokerr]`：
+
+```
+[tokerr] failed at token 2281 of 2498:
+  ... ')' ')' ')' '&' INT 255
+```
+
+gcc 对生成的 C 说：
+
+```
+error: invalid operands to binary ^ (have 'double' and 'int')
+  _wsv[3] = ((int)(((double)((L0) ^ (int)(long long)(_wsv[2]))) & 255));
+```
+
+`L0` 是 `double`，却被当裸 int 用在 `^` 左边。**这个 bug 在基线 `5b2f903` 上
+同样存在**——只是之前没有用例触发它（`s = (s | f(i)) & 255` 和
+`s = (s ^ f(i)) & 255` 在同一个循环里）。
+
+### 根因
+
+`WHALE_T_IBIT` 的语义是「**这个表达式**已经是裸 int，消费时不用转换」。
+`fold_toint32` 对 IBIT 直接 `fold_inline` 不加 cast。
+
+但两处把 IBIT 记成了**变量**的类型：
+
+1. `put_loc` / `set_loc` 的普通分支：`cur[idx] = t`，t 是 IBIT。局部是 C
+   `double L<idx>`，读回来 `cur[var_count+sp] = t` 也是 IBIT，于是
+   `fold_toint32` 不加 cast，生成 `(L0) ^ ...`。
+2. `set_loc` 的「把栈槽改写成 `L<idx>`」那段：`fold_set(sp-1, rm, 0)` 把
+   表达式换成 `L<idx>`，但 `cur[var_count+sp-1]` 还是 IBIT。
+
+### 修法
+
+两处都把 IBIT 降成 I32：I32 会 emit `(int)(...)`，对 int 表达式是 no-op，
+对 double 变量是必需的截断。**int mirror 分支保留 IBIT**——那里变量真的是
+C int（`I<idx>`）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `[tokerr]` | 消失 |
+| `tests/whale/jit-ternary-value.js`（新增，14 checks） | ok |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 18 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**「表达式的类型」和「变量的类型」不能共用一个枚举值。** IBIT 描述的是
+token 流的形态（裸 int），变量是固定的 C 类型（`double L<n>` / `int I<n>`）。
+把前者记到后者上，读回来就少了一次必需的转换。这类错误只在「IBIT 值被存进
+非 mirror 局部、之后又被位运算消费」这个组合下出现——所以要靠**新的测试
+形状**去撞，而不是靠读代码。
+
+**新写的回归用例会顺带挖出既有 bug。** 这个 `[tokerr]` 不是我本轮改动引入的
+（在 `5b2f903` 上复现），但它一直存在，因为没有一个用例把两个位运算放在
+同一个循环里。写用例时把形状铺开（or/xor/and 都试、字符串操作数也试），
+比只写「能过就行」更有价值。
