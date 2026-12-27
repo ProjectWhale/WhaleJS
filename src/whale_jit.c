@@ -912,6 +912,36 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
         sz = whale_op_size_of(op);
         if (sz <= 0 || k + sz > len)
             return 2;
+        /* An unconditional jump does not touch the stack, so the value is
+           still there at the target and the walk can follow it. Refusing here
+           is what made `c ? o.s : 1` read `o.s` as an opaque value: the ternary
+           compiles to `<a>; goto L; <b>; L:`, so the read was followed by a
+           goto, the walk gave up, get_field took the value arm, and at the join
+           VAL met ICONST and merged to UNKNOWN - the whole function then
+           refused at the `add`. `return c ? o.s : 1` failed the same way.
+
+           Only the unconditional forms: a conditional jump has two edges and
+           the value's fate differs between them, which is exactly the case
+           this function cannot answer. */
+        if (op == OP_goto8 || op == OP_goto16 || op == OP_goto) {
+            int tgt = -1;
+
+            if (op == OP_goto8 && k + 1 < len)
+                tgt = k + 1 + (int8_t)pc[k + 1];
+            else if (op == OP_goto16 && k + 2 < len)
+                tgt = k + 1 + (int16_t)((uint32_t)pc[k + 1]
+                                        | ((uint32_t)pc[k + 2] << 8));
+            else if (op == OP_goto && k + 4 < len)
+                tgt = k + 1 + (int32_t)((uint32_t)pc[k + 1]
+                                        | ((uint32_t)pc[k + 2] << 8)
+                                        | ((uint32_t)pc[k + 3] << 16)
+                                        | ((uint32_t)pc[k + 4] << 24));
+            if (tgt < 0 || tgt >= len || tgt == k)
+                return 2;
+            k = tgt;
+            hops++;
+            continue;
+        }
         switch (op) {
         case OP_dup: case OP_insert2: case OP_insert3: case OP_insert4:
         case OP_perm3: case OP_perm4: case OP_perm5:

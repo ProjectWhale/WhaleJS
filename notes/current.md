@@ -10464,3 +10464,54 @@ if (!trusted_self) whale_gen_has_closure = 1;
 **闸门要按「形状」而不是按「有没有」来判。** `whale_gen_has_closure` 一刀切
 是对的语义（有闭包就不信任），但错了粒度：fib 的闭包是自引用，wwx64 对它
 是安全的。判据必须是「这次闭包读是不是自引用」。
+
+## <279> 三元 join：无条件 goto 不改变栈
+
+### 现象
+
+```js
+function b(c, o) { return (c ? o.s : 1) + 1; }
+```
+
+`[bail-step] pos=13 op=156 (add)`。答案对（step 兜住），函数不编译。
+`return c ? o.s : 1` 也一样（`pos=11 op=40 (return)`）。
+
+### 根因
+
+三元编译成 `<a>; goto L; <b>; L:`。`get_field` 的 arm 先问
+`whale_consumes_value_at(pc, len, pos+sz)`：这个值后面是被当数字用还是当
+不透明值用？它遇到 `goto8` 就返回 2（「跟不下去」），于是 `get_field` 走
+step 路径，产出 `WHALE_T_VAL`。
+
+到了 join 点 `L:`，两条边分别是 `VAL`（o.s）和 `ICONST`（1），
+`[merge] prev=40 now=7 -> UNKNOWN`，`add` 看到 UNKNOWN 就拒绝。
+
+### 修法
+
+**无条件 goto 不碰栈**，值在目标处还在，追踪可以跟着跳过去继续走。只有
+条件跳转才有两条边、值在两边命运不同——那才是这个函数答不了的情况。
+
+在 `whale_consumes_value_at` 的循环开头加无条件 goto 的跟随（goto8 /
+goto16 / goto，带目标合法性检查，防止自环）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `(c ? o.s : 1) + 1` | 编译，6/2 与 node 一致 |
+| `return c ? o.s : 1` | 编译，5/1 一致 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 17 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**「跟不下去」和「跟下去也没用」是两件事。** `whale_ends_block` 把 goto 和
+条件跳转一起归为「块结束」，这是对的——对**控制流**而言。但
+`whale_consumes_value_at` 问的是**值**的用途，无条件 goto 对值没有影响。
+把一个函数的保守判据原样套到另一个语义不同的函数上，就会多出这种
+「明明能答却说不知道」的拒绝。
+
+**这类拒绝不会给错答案，只会让函数退回解释器，所以只能靠 bail 普查发现。**
+它藏在 `add` 而不是 `get_field` 上——拒绝点在下游，根因在上游。
