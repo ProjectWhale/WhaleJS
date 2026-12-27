@@ -15035,6 +15035,34 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_dbg_env("WHALE_JIT_DUMP"))
                     fprintf(stderr, "[getvar] pos=%d sz=%d atom=%d feeds_call=%d\n",
                             pos, sz, atom, whale_feeds_call_as_callee(pc, len, pos, sz));
+                /* The typed-array constructor has a dedicated lowering that needs
+                   the constructor parked as an OBJ slot, not as an opaque VAL:
+                   `new Uint8Array(n)` is `get_var Uint8Array; dup; push n;
+                   call_constructor`, so the callee walk answers 1 here and the
+                   VAL branch below would shadow the lowering entirely - the
+                   function still compiled, but through the general constructor
+                   path, which is a helper call plus a slot copy per allocation
+                   (sieve 79 -> 393ms). Checked first, and only when the walk
+                   would have said yes anyway. */
+                if (JS_WhaleGlobalIsU8Ctor(ctx, atom) &&
+                    whale_feeds_call_as_callee(pc, len, pos, sz)) {
+                    int slot = whale_objs++;
+                    int nm;
+
+                    if (slot >= WHALE_CALL_BASE)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    nm = whale_vserial++;
+                    wk(JS_WK_IF); wt('('); wt('!');
+                    wt_id("JS_WhaleGetGlobalObj"); wt('('); wt_id("ctx"); wt(','); wt_int(atom); wt(','); wt_int(slot); wt(')');
+                    wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(fm);
+                    whale_vname[sp] = nm;
+                    whale_vmat[sp] = 1;   /* marks the fold slot dead; unused for objects */
+                    whale_vexpr[sp].inv = 0;
+                    cur[var_count + sp] = WHALE_OBJ_T(slot);
+                    sp++;
+                    break;
+                }
                 if (whale_feeds_call_as_callee(pc, len, pos, sz)) {
                     /* The value is about to be called, so it has to travel as
                        the JSValue it is. A slot is the only way the generated
