@@ -8560,6 +8560,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                arithmetic keeps the double path. */
             if (whale_feeds_field_store(pc, len, pos, sz))
                 args_val[ai] = 1;
+            /* A parameter that is *called* - `function shape(name, fn) {
+               fn(part); }` - has to travel as a JSValue, exactly like a global
+               that is called: the numeric ABI has no room for a function, and
+               `call1` on a NUM callee refuses the whole function. The global
+               side has had this test for a while (whale_feeds_call_as_callee,
+               used by the get_var arm); the argument side never did. */
+            if (whale_feeds_call_as_callee(pc, len, pos, sz))
+                args_val[ai] = 1;
             if (whale_feeds_numeric(pc, len, pos, sz))
                 args_num[ai] = 1;
         } else if (op == OP_get_arg) {
@@ -8571,6 +8579,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_feeds_array_use(pc, len, pos, sz))
                     args_arr[a] = 1;
                 if (whale_feeds_field_store(pc, len, pos, sz))
+                    args_val[a] = 1;
+                if (whale_feeds_call_as_callee(pc, len, pos, sz))
                     args_val[a] = 1;
                 if (whale_feeds_numeric(pc, len, pos, sz))
                     args_num[a] = 1;

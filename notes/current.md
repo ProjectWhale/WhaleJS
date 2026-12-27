@@ -10636,3 +10636,61 @@ get_var Error; dup; push_atom_value "e"; get_loc i; push_7; and; add; call_const
 
 **被调用的值必须先定型成 VAL，否则整个函数被拒。** 这条规则本身是对的
 （数字不能当函数调用），错的是「怎么判断它被调用」。
+
+## <282> 参数被调用：全局侧有判据，参数侧没有
+
+### 现象
+
+`tests/whale/jit-ternary-value.js` 的 `shape(name, fn)` 里 `fn(part)` 被拒：
+
+```
+[call] pos=39 argc=1 tc=1 slot=0 callslots=13
+whale jit: gen gave up at pos=39 op=245 (call1)
+```
+
+`tc=1` 是 `WHALE_T_NUM`——参数 `fn` 被当成了数字。这个文件里 40 次 `call1`
+拒绝，全都是这一个原因。
+
+### 根因
+
+`whale_feeds_call_as_callee`（`<281>` 改成按栈深度走）判断「这个值后面是不是
+被调用」。它只用在 `get_var` 的 arm 上——全局被调用要定型成 VAL。
+
+**参数的 arm 从来没用过它。** `get_arg` 只看 `whale_next_is_field_read` /
+`whale_feeds_array_use` / `whale_feeds_field_store` / `whale_feeds_numeric`，
+没有「被调用」这一项。于是 `function shape(name, fn) { fn(part); }` 的参数
+走 `whale_jit_unbox_num`，`call1` 看到 NUM 就拒绝整个函数。
+
+### 修法
+
+`get_arg0..3` 和 `get_arg` 两个 arm 都加：
+
+```c
+if (whale_feeds_call_as_callee(pc, len, pos, sz))
+    args_val[ai] = 1;
+```
+
+`args_val` 让参数走 `JS_WhaleArgGetVal`（任意 tag 的 JSValue），而不是
+`whale_jit_unbox_num`。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `jit-ternary-value.js` 的 call1 拒绝 | 40 → 4 |
+| `jit-bool-box.js` 的 call1 拒绝 | 46 → 0 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 18 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**同一个判据在两个对称的地方只装了一边。** 全局被调用要定型成 VAL，参数被
+调用同样要——这是同一个语义，不是两个特例。`<281>` 把判据修对了，但只修了
+`get_var` 那一侧；参数侧的缺口一直都在，只是没有用例把「参数当函数调」写进
+热循环。
+
+**bail 数量涨了不一定是回归。** 修完 `<281>` 后 `call1` 从 30 涨到 50，
+我第一反应是回归——实际是更多函数走到了 `call1`，在那里暴露出这个既有缺口。
+计数要按「修前修后同一个用例」比，不能只看总数。
