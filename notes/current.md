@@ -10762,3 +10762,55 @@ U8 构造器检查提到前面，且仍以「遍历本来就会答 yes」为前�
 
 **一个 arm 里的分支顺序是控制流，不是排版。** 两个分支都「能处理」同一个
 输入时，先命中的那个决定了走哪条路。专用 lowering 必须在通用路径之前。
+## <286> for-of 循环编译：三处缺口 + 一处快照 bug
+
+### 现象
+
+`for (const v of arr) s += v` 不编译。`[bail-step] op=147 (add_loc)`，
+`[bail] op=129 (for_of_next)`。
+
+### 三处缺口
+
+**1. step 发射器的值位置规则拒绝了 for_of_next。**
+`for_of_next` 弹出 `[iter_obj, next, catch_offset]`，而规则说「operand 1+ 必须
+是数字」。这三个值**永远**不是数字，也不是索引，它们和 operand 0 一样走
+`JS_WhaleStepPushSlot`。新增谓词 `whale_step_proto_op` 豁免迭代器协议 opcode
+（`for_of_start` / `for_of_next` / `iterator_close` / `iterator_get_value_done`）。
+
+**2. `s += v` 没有「一侧停放值、一侧 double」的分支。**
+把和存回停放值会让 `s` 从 NUM 变成 VAL，而循环头的快照说 NUM —— 回边冲突，
+整个函数被拒。新增 `JS_WhaleBinopValNumD`，结果以 double 返回；结果不是数字
+（`s += 'x'` 且 s 是数字）时 deopt。
+
+**3. 生成器函数体被内联了。**
+入口路径拒绝挂起状态机（`is_normal` 扫描），但 `whale_inline_body` 没有这道
+闸门。于是 `for (const v of gen())` 把 `yield` 当普通值展开，调用本该返回
+迭代器，却返回了数字，循环迭代 NaN。
+
+### 顺带修的快照 bug
+
+L14（循环体入口）的快照来自 **goto8 之后的死代码路径**（`for_of_start` 的
+3 个输出），而不是真实边（`for_of_next` 的 5 个输出）。于是 `put_loc v` 读的
+是 catch_offset 而不是 value。
+
+`if (targets[pos]) { ... } else if (!seen[pos]) { 写 snap }` —— 死边也写了
+快照。改成 `!seen[pos] && !dead_edge`：死边不写快照，真实边到达时再写。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-forof.js`（新增，6 形状 8 checks） | ok（node 与 whalejs 一致） |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 19 个 | 全过 |
+| 3 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**「这个操作数不是数字」和「这个操作数必须是数字」是两件事。** 值位置规则是
+为 `out[i] = t` 那类下标/值位置设的，迭代器协议的三个槽位从来不在那个语义里。
+
+**死代码路径的状态不能成为快照。** 线性扫描先遇到 target 时，前一条边可能是
+死边（`goto` 之后的那段）。`dead_edge` 已经用来防止「合并死边的状态」，但
+「写入快照」这一半没挡住。
