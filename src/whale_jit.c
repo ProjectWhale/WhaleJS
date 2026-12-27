@@ -9524,6 +9524,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
         wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
         wk(JS_WK_INT); wt_id("out_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCmpValNum"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
+        wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
+        wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBitopVal"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
+        wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_INT); wt_id("b_slot"); wt(',');
+        wk(JS_WK_DOUBLE); wt('*'); wt_id("out"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleBinopValNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("op"); wt(',');
         wk(JS_WK_INT); wt_id("a_slot"); wt(','); wk(JS_WK_DOUBLE); wt_id("num"); wt(',');
@@ -15940,8 +15948,58 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         case OP_and: case OP_or: case OP_xor:
             ta = cur[var_count + sp - 2];
             tb = cur[var_count + sp - 1];
-            if (!whale_type_is_num(ta) || !whale_type_is_num(tb))
-                { WHALE_STEP_INSTEAD_OF_BAILING(); }
+            if (!whale_type_is_num(ta) || !whale_type_is_num(tb)) {
+                /* One side is opaque - `(s + f(i)) & 0xffff` where `s + f(i)`
+                   came back from JS_WhaleBinopVal as a parked JSValue. The
+                   engine owns the int32 coercion (`ToInt32` on a string is not
+                   a C cast), so hand it the one operation.
+
+                   The answer comes back as a double, not as a parked value:
+                   `& | ^` is int32 by definition, so the result is a number
+                   whatever the operands were. Returning a slot instead would
+                   make the loop-carried local a VAL, and the back edge then
+                   conflicts with the entry edge's NUM - which refused the
+                   whole function (`run` in call_chain: `s = (s + c(i)) & 0xffff`).
+
+                   A boolean is not opaque to JS and must not take this route:
+                   the generator's 0/1 is exactly what a bitwise op wants.
+                   Numbers on both sides keep the direct C emission below. */
+                int _okb = 0;
+
+                if ((WHALE_IS_VAL(ta) || WHALE_IS_VAL(tb)) &&
+                    (WHALE_IS_VAL(ta) || whale_type_is_num(ta)) &&
+                    (WHALE_IS_VAL(tb) || whale_type_is_num(tb)) &&
+                    whale_objs + (WHALE_IS_VAL(ta) ? 0 : 1) +
+                    (WHALE_IS_VAL(tb) ? 0 : 1) <= WHALE_CALL_BASE) {
+                    int _sa = WHALE_IS_VAL(ta) ? WHALE_VAL_SLOT(ta) : whale_objs++;
+                    int _sb = WHALE_IS_VAL(tb) ? WHALE_VAL_SLOT(tb) : whale_objs++;
+                    int _nm = whale_vserial++;
+                    int _fm = fold_mark();
+
+                    if (!WHALE_IS_VAL(ta)) {
+                        WHALE_BOX_OPERAND(_sa, ta, sp - 2); wt(';');
+                    }
+                    if (!WHALE_IS_VAL(tb)) {
+                        WHALE_BOX_OPERAND(_sb, tb, sp - 1); wt(';');
+                    }
+                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleBitopVal");
+                    wt('('); wt_id("ctx"); wt(','); wt_int(op); wt(',');
+                    wt_int(_sa); wt(','); wt_int(_sb); wt(',');
+                    wt('&'); wt_arr("v", _nm); wt(')'); wt(')');
+                    wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                    wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                    fold_commit(_fm);
+                    whale_vname[sp - 2] = _nm;
+                    whale_vmat[sp - 2] = 1;
+                    whale_vexpr[sp - 2].inv = 0;
+                    cur[var_count + sp - 2] = WHALE_T_NUM;
+                    _okb = 1;
+                }
+                if (!_okb)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                sp--;
+                break;
+            }
             /* Bare-int production: when both operands are int-clean the C
                operands are already ints (fold_toint32 of I32/ICONST is a cast,
                of IBIT nothing at all), so the `(double)` wrapper is pure
@@ -17183,6 +17241,7 @@ static const WhaleHostSym whale_host_syms[] = {
     WHALE_HOST_SYM(JS_WhaleArgSetVal),
     WHALE_HOST_SYM(JS_WhaleObjSlotIsNil),
     WHALE_HOST_SYM(JS_WhaleCmpValNum),
+    WHALE_HOST_SYM(JS_WhaleBitopVal),
     WHALE_HOST_SYM(JS_WhaleTypeofValue),
     WHALE_HOST_SYM(JS_WhaleVarRefSetNum),
     WHALE_HOST_SYM(JS_WhaleVarRefSetVal),

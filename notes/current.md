@@ -10328,3 +10328,69 @@ pass 2 里算出的 int mirror（`whale_int_mirror[]` / `whale_int_ok`，产出 
 **"这个特性值不值得为它换后端"需要一个判据，不是"这个特性开了吗"。**
 `whale_int_ok` 是"int region 被识别了"，`whale_int_worth` 才是"它省下了
 发射器做不到的事"。前者让 5 个用例无谓地离开更快的后端。
+
+## <277> 位运算遇到停放值：结果必须是数字，不能是 VAL
+
+### 现象
+
+`temp/stress/cases/call_chain.js` 的 `run` 函数不编译：
+
+```js
+function run(n) { var s = 0; for (var i = 0; i < n; i++) s = (s + c(i)) & 0xffff; return s; }
+```
+
+`[bail-step] pos=19 op=161 (and)`。答案是对的（step 路径兜住了），但整个函数
+留在解释器。
+
+### 根因有两层，第一层掩盖了第二层
+
+**第一层**：`OP_and/or/xor` 的 arm 要求两侧都是数字，`s + c(i)` 的结果是
+`JS_WhaleBinopVal` 返回的**停放值**（`WHALE_T_VAL`），于是直接
+`WHALE_STEP_INSTEAD_OF_BAILING`。位运算本身没有「一侧不透明」的分支——
+`OP_add/sub/mul/div` 都有（`WHALE_EMIT_BINOP_VAL`），位运算没有。
+
+**第二层**（修完第一层才暴露）：如果照搬 `JS_WhaleBinopVal` 把结果存进一个新
+槽、类型记为 VAL，`goto8` 回边检查会拒绝整个函数：
+
+```
+[backedge-refuse] tgt=4 slot=0 prev=1 now=56
+```
+
+`prev=1` 是入口边的 NUM，`now=56` 是回边的 VAL。`whale_backedge_type_conflict`
+只允许「两侧都是数字」或「两侧都是对象类」——数字与 VAL 混在一处是它专门
+禁止的形状（生成器按旧类型发射的代码会读到另一种表示）。
+
+而这里**根本不需要**是新值：`& | ^` 的结果按定义一定是 int32，不可能是不透明
+值。所以正确的做法不是「给位运算补一个 VAL 分支」，而是「位运算的不透明操作数
+走引擎，结果按数字回来」。
+
+### 修法
+
+新增 `JS_WhaleBitopVal(ctx, op, a_slot, b_slot, double *out)`，是
+`JS_WhaleCmpValNum` 的同构体：dup 两个操作数，调 `js_binary_logic_slow`，
+`*out = (double)JS_VALUE_GET_INT(v[2])`。生成器侧照 `JS_WhaleCmpValNum` 的
+写法（15563 行那个 arm）发射，`cur[...] = WHALE_T_NUM`。
+
+效果：call_chain 的 `run` 编译了，`gave up` 从 23 处降到 0（该文件）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| call_chain `run` | 编译，check=14960 与 node 一致 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 17 个 | 全过 |
+| `whale_test` / `whale_wasm_test` / `whale_promise_test` | ok |
+| `tools/check_exports.py` | 110 registered / 412 exported ok |
+
+### 教训
+
+**「操作数不透明」和「结果不透明」是两件独立的事。** 照搬 `BinopVal` 的形态
+只看了前者，忽略了后者——位运算的结果类型由运算符决定，不由操作数决定。
+这个错误不会给出错答案（回边检查把它挡住了），只会让函数退回解释器，
+所以只能靠 bail 普查发现。
+
+**bail 普查要按 opcode 聚合，而不是按用例。** 单看「哪些用例有 gave up」
+只看到 76 个用例里的一堆噪声；按 `op=NNN (name)` 统计才看出 `and` 有 15 例、
+`goto8` 有 23 例——而 `and` 只出现在一个模板里，修一处就消掉 15 条。

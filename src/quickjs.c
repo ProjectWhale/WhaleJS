@@ -21278,6 +21278,44 @@ int JS_WhaleBinopVal(JSContext *ctx, int op, int a_slot, int b_slot, int out_slo
     return 1;
 }
 
+/* A bitwise operation whose operands are parked values, answered as a number in
+   the double domain.
+
+   `(s + f(i)) & 0xffff` is the shape: the sum came back from JS_WhaleBinopVal as
+   a parked JSValue, so the `&` has no C operands. JS_WhaleBinopVal would answer
+   in a slot, and that is what made the loop-carried local a VAL: the back edge
+   then conflicts with the entry edge's NUM and the whole function is refused
+   (`run` in call_chain). `& | ^` is int32 by definition, so the result is a
+   number whatever the operands were - no slot, no conflict.
+
+   The coercion is the engine's, not a C cast: ToInt32 of a string or a boolean
+   is not what `(int)x` does. */
+int JS_WhaleBitopVal(JSContext *ctx, int op, int a_slot, int b_slot, double *out)
+{
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue v[4];
+    int rc;
+
+    if (!out)
+        return 0;
+    v[2] = js_dup(slots[a_slot]);
+    v[3] = js_dup(slots[b_slot]);
+    switch (op) {
+    case OP_and: case OP_or: case OP_xor:
+        rc = js_binary_logic_slow(ctx, v + 4, (OPCodeEnum)op);
+        break;
+    default:
+        JS_FreeValue(ctx, v[2]);
+        JS_FreeValue(ctx, v[3]);
+        return 0;
+    }
+    if (rc)
+        return 0;                       /* exception; the caller deopts */
+    *out = (double)JS_VALUE_GET_INT(v[2]);
+    JS_FreeValue(ctx, v[2]);
+    return 1;
+}
+
 /* A comparison whose operands are parked values, answered as 0/1 in the double
    domain instead of as a JSValue.
 

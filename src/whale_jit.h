@@ -286,6 +286,11 @@ JS_EXTERN int JS_WhaleObjSlotIsNil(JSContext *ctx, int slot, int mode);
    result value to park at all. 0 = exception or unsupported operator, so the
    caller deopts. */
 JS_EXTERN int JS_WhaleCmpValNum(JSContext *ctx, int op, int a_slot, int b_slot, double *out);
+/* A bitwise op (`& | ^`) whose operands are parked values, answered as a number
+   in the double domain. The result is int32 by definition, so it needs no
+   result slot - returning one would make the loop-carried local a VAL and the
+   back edge would conflict with the entry edge's NUM. */
+JS_EXTERN int JS_WhaleBitopVal(JSContext *ctx, int op, int a_slot, int b_slot, double *out);
 /* Park whatever closure slot idx holds in object slot `slot`, whatever kind of
    value it is. Used when the slot feeds a call: the value is either this
    function (self-recursion) or an enclosing closure's function. */
