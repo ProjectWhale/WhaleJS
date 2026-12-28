@@ -10871,3 +10871,69 @@ L14（循环体入口）的快照来自 **goto8 之后的死代码路径**（`fo
 **一个 arm 里新加的分支要检查它前面有没有为旧形状写的代码。**
 `JS_WhaleCpoolSlot(-1)` 是给 `WHALE_T_FN` 准备的，SELF 分支加进去之后它
 还在那儿发，于是每次调用都 deopt —— 编译通过了，但等于没编译。
+## <288> 没有局部变量的函数继承了上一个函数的 loop count
+
+### 现象
+
+一个顶层脚本（两个函数 + 一个 `P[q][1](n, r)` 分派循环）编译失败：
+
+```
+[tokerr] failed at token 3782 of 6417:
+whale jit: whale_jit_core_3 failed: whale_jit.c:1: error: '_wv0' undeclared
+```
+
+生成的代码里 `_wv0 = ` 后面直接跟了下一个函数的 `typedef union {...}` extern
+块 —— token sink 的边界被越过了。
+
+### 根因
+
+`whale_emit_loop_count` 同时管两件事：
+
+- `fold_materialize` 在它为 1 时给临时量起名 `_wv<n>`（pin slot）；
+- prologue 在它为 1 时声明 `_wv0..7`。
+
+赋值在 `if (var_count > 0)` 块里。**没有局部变量的函数**（顶层脚本 —— 一切都在
+`var_refs` 里）跳过这个块，于是**继承上一个函数的值**。上一个函数有 1 个循环、
+这个脚本有 2 个循环 —— 于是脚本走了 pin 分支，在一个没声明 `_wv0` 的 prologue
+里起了这个名字。
+
+### 修法
+
+`whale_emit_loop_count = info->loop_count;` 提到 `if` 外面，无条件赋值。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 复现脚本（2 函数 + 分派循环） | 编译失败 75ms → **10ms** |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 20 个 | 全过 |
+
+### 教训
+
+**「这个变量在哪赋值」和「这个变量在哪用」必须覆盖同一组路径。**
+`whale_emit_loop_count` 的两处使用都在 `var_count > 0` 之外，赋值却在里面。
+一个 `if` 把赋值挡在门外，就变成了「继承上一个函数的状态」。
+
+**生成代码编译失败时，先看生成的 C。** `_wv0 undeclared` 是 gcc 的诊断，
+但根因在生成器：它在一个没声明该变量的 prologue 里用了它。`WHALE_JIT_SRC`
+导出后一眼就能看到 `_wv0 = ` 后面跟着下一个函数的 extern 块。
+
+## <289> objshape 的差距主要在 escaped 阶段
+
+拆开四个阶段单独测：
+
+| 阶段 | node | whalejs |
+|---|---|---|
+| twoShapes | 21ms | 17ms |
+| growsShape | 9ms | 21ms |
+| writeOrder | 5ms | 15ms |
+| **escaped** | **22ms** | **93ms** |
+
+`escaped` 是「每轮新建一个对象并放进数组」。生成代码是每轮
+`ObjNew` + `ObjDefineNum` × 2 + `ObjSlotCopy` + 字段缓存解析 + `ArrSetVal`。
+对象逃逸进数组，frame-column 路径用不上，所以每轮一次堆分配。
+
+要消除得让数组元素也能持有布局（或复用对象），是另一个量级的工作 ——
+记在这里，本轮不动。
