@@ -9316,6 +9316,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        the hottest numeric locals. */
     whale_loop_written = NULL;
     whale_loop_wn = 0;
+    /* Set unconditionally: it gates the _wv pin pool, and a function with no
+       locals (a top-level script - everything lives in var_refs) skipped the
+       block below and inherited the previous function's count. A script with
+       two loops then took the pin branch and named `_wv0` in a prologue that
+       had not declared it - `'_wv0' undeclared`, and the whole unit was
+       dropped. */
+    whale_emit_loop_count = info->loop_count;
     if (var_count > 0) {
         int h;
 
@@ -9324,7 +9331,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             { whale_out_line = __LINE__; goto out; }
         whale_loop_wn = var_count;
         memset(whale_loop_heat, 0, sizeof(whale_loop_heat));
-        whale_emit_loop_count = info->loop_count;
         for (h = 0; h <= len; h++) {
             if (loop_back[h] >= 0) {
                 int q = h, qsz;
