@@ -10494,11 +10494,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        So the continuation is emitted first and the body is emitted when the
        back edge that reaches it is emitted, then the scan resumes after that
        back edge. One entry per nesting level. */
-    int whale_rot_body[8], whale_rot_cont[8], whale_rot_n = 0;
-    int whale_rot_in_body = 0;
-    int whale_rot_resume_pos = 0, whale_rot_resume_sp = 0;
-    int whale_rot_resume_unreach = 0, whale_rot_resume_sj = -1;
-    whale_rot_saved = calloc(1, state_len);
+    int whale_rot_body[8], whale_rot_cont[8], whale_rot_inbody[8];
+    int whale_rot_n = 0;
+    int whale_rot_resume_pos[8], whale_rot_resume_sp[8];
+    int whale_rot_resume_unreach[8], whale_rot_resume_sj[8];
+    whale_rot_saved = calloc(8, state_len);
 
     if (!whale_rot_saved)
         { whale_out_line = __LINE__; goto out; }
@@ -10509,8 +10509,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         /* The rotated body has run into the continuation it falls through to in
            bytecode order: jump there instead, and resume the scan where the
            back edge interrupted it. */
-        if (whale_rot_in_body && whale_rot_n > 0 &&
+        if (whale_rot_n > 0 && whale_rot_inbody[whale_rot_n - 1] &&
             pos >= whale_rot_cont[whale_rot_n - 1]) {
+            int lvl = whale_rot_n - 1;
+
             if (!unreachable) {
                 int rfm;
 
@@ -10523,16 +10525,16 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 local_flush_all(var_count);
                 whale_comma_close();
                 rfm = fold_mark();
-                wk(JS_WK_GOTO); wt_slot("L", whale_rot_cont[whale_rot_n - 1]); wt(';');
+                wk(JS_WK_GOTO); wt_slot("L", whale_rot_cont[lvl]); wt(';');
                 fold_commit(rfm);
             }
-            whale_rot_in_body = 0;
+            whale_rot_inbody[lvl] = 0;
             whale_rot_n--;
-            pos = whale_rot_resume_pos;
-            sp = whale_rot_resume_sp;
-            unreachable = whale_rot_resume_unreach;
-            whale_selfjump_tgt = whale_rot_resume_sj;
-            memcpy(cur, whale_rot_saved, state_len);
+            pos = whale_rot_resume_pos[lvl];
+            sp = whale_rot_resume_sp[lvl];
+            unreachable = whale_rot_resume_unreach[lvl];
+            whale_selfjump_tgt = whale_rot_resume_sj[lvl];
+            memcpy(cur, whale_rot_saved + (size_t)lvl * state_len, state_len);
             continue;
         }
         if (pos >= len)
@@ -16839,21 +16841,21 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    afterwards (see the top of this loop). The fall-through of the
                    branch has to skip the body, so it jumps to a label the resume
                    position will define. */
-                if (whale_rot_n > 0 && !whale_rot_in_body &&
-                    whale_rot_body[whale_rot_n - 1] == tgt && seen[tgt]) {
-                    int rfm;
+                if (whale_rot_n > 0 && whale_rot_body[whale_rot_n - 1] == tgt &&
+                    seen[tgt] && !whale_rot_inbody[whale_rot_n - 1]) {
+                    int rfm, lvl = whale_rot_n - 1;
 
-                    whale_rot_resume_pos = pos + sz;
-                    whale_rot_resume_sp = sp;
-                    whale_rot_resume_unreach = unreachable;
-                    whale_rot_resume_sj = whale_selfjump_tgt;
-                    memcpy(whale_rot_saved, cur, state_len);
-                    whale_rot_in_body = 1;
-                    targets[whale_rot_resume_pos] = 1;
+                    whale_rot_resume_pos[lvl] = pos + sz;
+                    whale_rot_resume_sp[lvl] = sp;
+                    whale_rot_resume_unreach[lvl] = unreachable;
+                    whale_rot_resume_sj[lvl] = whale_selfjump_tgt;
+                    memcpy(whale_rot_saved + (size_t)lvl * state_len, cur, state_len);
+                    whale_rot_inbody[lvl] = 1;
+                    targets[whale_rot_resume_pos[lvl]] = 1;
                     whale_selfjump_tgt = -1;
                     whale_comma_close();
                     rfm = fold_mark();
-                    wk(JS_WK_GOTO); wt_slot("L", whale_rot_resume_pos); wt(';');
+                    wk(JS_WK_GOTO); wt_slot("L", whale_rot_resume_pos[lvl]); wt(';');
                     fold_commit(rfm);
                     unreachable = 0;
                     pos = tgt;
@@ -16894,12 +16896,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                    Emit the continuation first, and the body when the back edge
                    that reaches it is emitted (see the top of this loop). */
-                if (tgt > pos + sz && tgt <= len && !whale_rot_in_body &&
-                    whale_rot_n < 8 &&
+                if (tgt > pos + sz && tgt <= len && whale_rot_n < 8 &&
                     loop_back[pos + sz] >= 0 && loop_back[pos + sz] >= tgt &&
                     !seen[pos + sz]) {
                     whale_rot_body[whale_rot_n] = pos + sz;
                     whale_rot_cont[whale_rot_n] = tgt;
+                    whale_rot_inbody[whale_rot_n] = 0;
                     whale_rot_n++;
                     /* The goto's own edge into tgt is a live one: write its
                        snapshot and clear `unreachable`, or the target would be
