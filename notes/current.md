@@ -10937,3 +10937,105 @@ whale jit: whale_jit_core_3 failed: whale_jit.c:1: error: '_wv0' undeclared
 
 要消除得让数组元素也能持有布局（或复用对象），是另一个量级的工作 ——
 记在这里，本轮不动。
+
+## <290> for-of 的循环体只能从回边到达（循环旋转）
+
+### 现象
+
+`for (var v of arr) s += v` 编译失败，报的是第一个 `put_loc`：
+
+```
+[bail-step] pos=13 op=209 (put_loc2) sp=4 objs=0 line=14130
+```
+
+`sp` 是对的（4），所以不是栈下溢 —— 是 `cur[var_count + sp - 1]` 是
+`WHALE_T_UNKNOWN`，`put_loc` 在 `t == WHALE_T_UNKNOWN` 处拒绝。
+
+### 根因
+
+字节码的形状是：
+
+```
+11: for_of_start     (push 3: iter_obj, next, catch_offset)
+12: goto8  -> 18
+14: put_loc2         <- 循环体入口
+15: get_loc2
+16: add_loc
+18: for_of_next      (push 5)
+20: if_false8 -> 14  <- 唯一的入边
+22: drop
+23: iterator_close
+```
+
+`for_of_start` 之后紧跟一个**前向 goto 跳过循环体**，`if_false` 从 20 跳回 14。
+线性扫描第一次走到 14 时，`unreachable` 还是 1（goto 之后），所以
+`dead_edge` 为真，`snap[14]` 不写。等到 20 的回边把 `snap[14]` 写好时，
+14 已经走过了 —— 于是 `cur[]` 里是死路径留下的东西。
+
+`whale_stack_level[]`（<3270823> 加的）能修 `sp`，但修不了类型：快照里
+除了 `sp` 还有每个槽的类型，而类型只能从真实入边来。
+
+### 修法：循环旋转
+
+`OP_goto` 里识别这个形状 —— 前向 goto 跨过一段字节码，而那段字节码的
+入口 `loop_back[body]` 存在且 ≥ `tgt`（即它的唯一入边是回边），且
+`!seen[body]`：
+
+1. 记下 `(body, cont)`；
+2. goto 自己的边是活的：写 `snap[tgt]`、`seen[tgt] = 1`、`unreachable = 0`；
+3. 跳到 `cont` 继续发射（续块先发）。
+
+到 `if_false8` 那一步，它写 `snap[body]` 之后发现 `body` 是待旋转的，
+于是：
+
+4. 保存扫描器状态（`pos/sp/unreachable/selfjump_tgt` + `cur[]`）；
+5. 发一条 `goto L<resume>`（`if_false` 的 fall-through 必须跳过 body）；
+6. `targets[resume] = 1`，跳到 `body` 开始发射循环体。
+
+循环体发到 `cont` 时（`pos >= cont`）：
+
+7. 发 `goto L<cont>`（字节码顺序里 body 是 fall-through 到 cont 的）；
+8. 恢复扫描器状态，从 `resume` 继续。
+
+旋转完的代码顺序是 `cont` → `if_false body` → body → `goto cont`，
+和字节码顺序的差别只有一条显式跳转。
+
+### 三个连带 bug（都是「顺序变了」暴露的）
+
+- **`goto L<cont>` 前必须 `local_flush_all`**。延迟的局部变量表达式
+  不在任何地方存着，这条边跳过了本该存它的代码。而且 flush 必须在
+  `fold_mark()` **之前** —— flush 通过 fold sink 物化，先取 mark 再 flush
+  会让 commit 把那段 range 复制两遍（实测 `L0 = (L0 + _wsv[2]);` 出现两次，
+  答案翻倍）。
+- **`if_false` 的 fall-through 要显式跳过 body**，否则 done 分支直接落进
+  循环体，`for-of` 变成死循环（`timeout` 才暴露）。
+- **body 必须在包围它的循环缓冲区还开着的时候发**。第一版把 body 留到
+  扫描结束后再发，结果它被追加到 `L28: return (0);` 后面 —— 外层循环的
+  `L1 = L1 + 1; goto L4;` 就在 body 之前，`L0` 永远是 0。这就是为什么
+  旋转要**在回边处立刻发**，而不是攒到最后。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-forof.js` | 8 → **11 checks**，`WHALE_JIT_DUMP=1` 下 **0 bail**（原 18） |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 20 个 | 全过 |
+| 4 个 C 测试 + `check_exports` | ok（112 registered / 414 exported） |
+
+新增三个用例：旋转后 body 仍在外层循环里（`nested`）、循环里有调用的
+旋转（`nestedCall`）、`for-in` 同形状（`countKeys`）。
+
+### 教训
+
+**「一个 target 的第一次访问是死代码」不只是 `sp` 的问题。** 快照里除了
+栈深还有每个槽的类型，而类型只能从真实入边来。`whale_stack_level` 能补
+栈深，补不了类型 —— 要让真实入边先被走到。
+
+**「把代码挪到后面发」和「挪到循环外面发」是两件事。** 旋转必须发生在
+回边处（循环缓冲区还开着），不能攒到扫描结束 —— 否则循环体落在
+`loop_end()` 之后，外层循环的收尾代码跑到它前面去了。
+
+**flush 和 fold_mark 的顺序是语义，不是风格。** 先 mark 再 flush，
+commit 会把 flush 写进 sink 的那段 range 再复制一次。

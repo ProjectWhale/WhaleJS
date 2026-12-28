@@ -8321,6 +8321,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     int *arg_obj_slot = NULL;   /* per argument: the slot it travels in, or -1 */
     int *loc_slot = NULL;       /* per local: its own slot when it is reassigned */
     int *loop_back = NULL;      /* per position: the backward jump that closes it */
+    /* Loop rotation: the scanner state of the interrupted scan, one row per
+       nesting level (see the top of the main loop). */
+    uint8_t *whale_rot_saved = NULL;
     uint8_t var_ref_used[WHALE_VR_MAX] = { 0 };
     uint8_t var_ref_val[WHALE_VR_MAX] = { 0 };   /* closure reading: the slot is read as a value */
     uint8_t var_ref_rw[WHALE_VR_MAX] = { 0 };    /* any value read or write: the slot gets a pval */
@@ -10478,10 +10481,64 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 fprintf(stderr, " %d", k);
         fprintf(stderr, "\n");
     }
-    for (pos = 0; pos < len; ) {
-        int op = pc[pos];
-        int sz = whale_op_size_of(op);
-        int ta, tb, t;
+    /* Loop rotation: a loop the bytecode opens with a forward goto over its own
+       body has its body reachable only from the back edge. Emitting it where it
+       sits means its first visit happens on the dead path after the goto, where
+       dead_edge suppresses the snapshot write - so put_loc has no type for its
+       operand and refuses the whole function. `for (v of arr)` is exactly that
+       shape:
+
+           for_of_start; goto cont; body: put_loc; ...;
+           cont: for_of_next; if_false body
+
+       So the continuation is emitted first and the body is emitted when the
+       back edge that reaches it is emitted, then the scan resumes after that
+       back edge. One entry per nesting level. */
+    int whale_rot_body[8], whale_rot_cont[8], whale_rot_n = 0;
+    int whale_rot_in_body = 0;
+    int whale_rot_resume_pos = 0, whale_rot_resume_sp = 0;
+    int whale_rot_resume_unreach = 0, whale_rot_resume_sj = -1;
+    whale_rot_saved = calloc(1, state_len);
+
+    if (!whale_rot_saved)
+        { whale_out_line = __LINE__; goto out; }
+
+    for (pos = 0; ; ) {
+        int op, sz, ta, tb, t;
+
+        /* The rotated body has run into the continuation it falls through to in
+           bytecode order: jump there instead, and resume the scan where the
+           back edge interrupted it. */
+        if (whale_rot_in_body && whale_rot_n > 0 &&
+            pos >= whale_rot_cont[whale_rot_n - 1]) {
+            if (!unreachable) {
+                int rfm;
+
+                /* Same rule as any other jump: a pending local expression is
+                   not stored anywhere at run time, and this edge skips the
+                   code that would have stored it. The flush runs before the
+                   mark - it materialises through the fold sink, and a mark
+                   taken earlier makes the commit copy that range a second time
+                   (measured: `L0 = (L0 + _wsv[2]);` emitted twice). */
+                local_flush_all(var_count);
+                whale_comma_close();
+                rfm = fold_mark();
+                wk(JS_WK_GOTO); wt_slot("L", whale_rot_cont[whale_rot_n - 1]); wt(';');
+                fold_commit(rfm);
+            }
+            whale_rot_in_body = 0;
+            whale_rot_n--;
+            pos = whale_rot_resume_pos;
+            sp = whale_rot_resume_sp;
+            unreachable = whale_rot_resume_unreach;
+            whale_selfjump_tgt = whale_rot_resume_sj;
+            memcpy(cur, whale_rot_saved, state_len);
+            continue;
+        }
+        if (pos >= len)
+            break;
+        op = pc[pos];
+        sz = whale_op_size_of(op);
 
         if (getenv("WHALE_SP_DBG")) {
             int q;
@@ -16777,6 +16834,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     seen[tgt] = 1;
                     memcpy(snap + (size_t)tgt * state_len, cur, state_len);
                 }
+                /* This edge is the only one that reaches a rotated loop body:
+                   its snapshot exists now, so emit the body and come back here
+                   afterwards (see the top of this loop). The fall-through of the
+                   branch has to skip the body, so it jumps to a label the resume
+                   position will define. */
+                if (whale_rot_n > 0 && !whale_rot_in_body &&
+                    whale_rot_body[whale_rot_n - 1] == tgt && seen[tgt]) {
+                    int rfm;
+
+                    whale_rot_resume_pos = pos + sz;
+                    whale_rot_resume_sp = sp;
+                    whale_rot_resume_unreach = unreachable;
+                    whale_rot_resume_sj = whale_selfjump_tgt;
+                    memcpy(whale_rot_saved, cur, state_len);
+                    whale_rot_in_body = 1;
+                    targets[whale_rot_resume_pos] = 1;
+                    whale_selfjump_tgt = -1;
+                    whale_comma_close();
+                    rfm = fold_mark();
+                    wk(JS_WK_GOTO); wt_slot("L", whale_rot_resume_pos); wt(';');
+                    fold_commit(rfm);
+                    unreachable = 0;
+                    pos = tgt;
+                    continue;
+                }
             }
             break;
         case OP_goto8: case OP_goto: case OP_goto16:
@@ -16797,6 +16879,39 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                 fold_commit(fm);
                 unreachable = 1;
+                /* A loop the bytecode opens with a forward goto over its own body
+                   cannot be emitted in bytecode order. `for (v of arr)` is exactly
+                   that shape:
+
+                       for_of_start; goto cont; body: put_loc; ...;
+                       cont: for_of_next; if_false body
+
+                   The body's only incoming edge is the back edge, which the scan
+                   has not reached yet - so at the body's first visit the state is
+                   the dead code after the goto, dead_edge suppresses the snapshot
+                   write, and put_loc then has no type for its operand and refuses
+                   the whole function.
+
+                   Emit the continuation first, and the body when the back edge
+                   that reaches it is emitted (see the top of this loop). */
+                if (tgt > pos + sz && tgt <= len && !whale_rot_in_body &&
+                    whale_rot_n < 8 &&
+                    loop_back[pos + sz] >= 0 && loop_back[pos + sz] >= tgt &&
+                    !seen[pos + sz]) {
+                    whale_rot_body[whale_rot_n] = pos + sz;
+                    whale_rot_cont[whale_rot_n] = tgt;
+                    whale_rot_n++;
+                    /* The goto's own edge into tgt is a live one: write its
+                       snapshot and clear `unreachable`, or the target would be
+                       read as dead code and its state restored from the zeroed
+                       snapshot instead of from this edge. */
+                    cur[state_len - 1] = (uint8_t)sp;
+                    seen[tgt] = 1;
+                    memcpy(snap + (size_t)tgt * state_len, cur, state_len);
+                    unreachable = 0;
+                    pos = tgt;
+                    continue;
+                }
                 if ((tgt >= 0) && (tgt <= len) && (!seen[tgt])) {
                     cur[state_len - 1] = (uint8_t)sp;
                     seen[tgt] = 1;
@@ -17456,6 +17571,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         free(snap);
     if (cur)
         free(cur);
+    if (whale_rot_saved)
+        free(whale_rot_saved);
     if (args_used)
         free(args_used);
     if (args_obj)

@@ -96,7 +96,51 @@ var objs = [{ k: 'a' }, { k: 'b' }];
 for (var i = 0; i < 200; i++) joinKeys(objs, 2);
 eq(joinKeys(objs, 3), 'ababab', 'object elements');
 
-if (checks !== 8)
-  throw new Error('expected 8 checks, ran ' + checks);
+// ---------------------------------------------------------------- shape 7
+// The loop body is emitted out of bytecode order: `for (v of arr)` opens with
+// `for_of_start; goto cont; body: put_loc; ...; cont: for_of_next; if_false
+// body`, so the body's only incoming edge is the back edge. It has to be
+// rotated behind the continuation - and it has to stay inside the enclosing
+// loop, or the outer loop's counter is never incremented and the function
+// never returns.
+function nested(arr, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of arr) s += v;
+  }
+  return s;
+}
+for (var i = 0; i < 200; i++) nested(nums, 2);
+eq(nested(nums, 3), 45, 'rotated body stays in the outer loop');
+
+// ---------------------------------------------------------------- shape 8
+// The rotated body is reached through a call, so the enclosing loop has a
+// call site as well as the rotation.
+function mkArr() { return nums; }
+function nestedCall(n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    for (var v of mkArr()) s += v;
+  }
+  return s;
+}
+for (var i = 0; i < 200; i++) nestedCall(2);
+eq(nestedCall(3), 45, 'rotated body with a call in the loop');
+
+// ---------------------------------------------------------------- shape 9
+// A for-in loop has the same shape (`for_in_start; goto cont; put_loc; ...`).
+function countKeys(o, n) {
+  var c = 0;
+  for (var i = 0; i < n; i++) {
+    for (var k in o) c += 1;
+  }
+  return c;
+}
+var obj = { x: 1, y: 2, z: 3 };
+for (var i = 0; i < 200; i++) countKeys(obj, 2);
+eq(countKeys(obj, 4), 12, 'for-in count');
+
+if (checks !== 11)
+  throw new Error('expected 11 checks, ran ' + checks);
 
 console.log('jit-forof: ok (' + checks + ' checks)');
