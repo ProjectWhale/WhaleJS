@@ -10814,3 +10814,60 @@ L14（循环体入口）的快照来自 **goto8 之后的死代码路径**（`fo
 **死代码路径的状态不能成为快照。** 线性扫描先遇到 target 时，前一条边可能是
 死边（`goto` 之后的那段）。`dead_edge` 已经用来防止「合并死边的状态」，但
 「写入快照」这一半没挡住。
+## <287> 计算属性名与私有字段：五个 opcode 缺口 + 三处连带
+
+### 现象
+
+`class C { [k]() {} }`、`class P { #x = 1; }`、`{ [k]() {} }` 都不编译：
+
+```
+[bail] pos=30 op=84 (define_method_computed) sp=4
+[bail] pos=22 op=5 (private_symbol) sp=2
+[bail] pos=12 op=69 (define_private_field) sp=3
+```
+
+### 五个 opcode 缺口
+
+`define_method_computed` / `define_class_computed` / `set_name_computed` /
+`add_brand` / `check_brand` / `private_symbol` / `define_private_field` /
+`get_private_field` / `put_private_field` —— 都没有 arm，也不在
+`WHALE_STEP_COVERED` 里。
+
+这些指令**每次类/对象定义只跑一次**，不在热循环里，所以把整条指令交给引擎
+没有任何可测代价 —— 重要的是它们**周围**的函数还能编译。走 step 路径（最小
+改动），每个 arm 照抄解释器的实现，所有权规则相同：arm 消费什么就当场写
+`JS_UNDEFINED`，这样生成器的清理扫是幂等的。
+
+### 三处连带
+
+**1. step 发射器的操作数检查不认 STRUCT。**
+对象字面量被布局成 frame columns，所以 `{ [k]() {} }` 的字面量是个 struct
+操作数。`whale_step_emit` 现在先把它物化进一个 object slot
+（`whale_str_obj_slot` 提升成文件级，主循环和 step 路径共用这一个槽）。
+
+**2. `new C()` 且 C 是当前函数。**
+`WHALE_T_SELF` 不是槽，通用构造路径查不到它。一个脚本里定义并构造一个类
+正是这个形状。新增 `JS_WhaleConstructSelfValue`，从帧里取构造器 —— 和
+`JS_WhaleCallSelfValue` 对调用做的一样。
+
+**3. 构造 arm 在 SELF 情形下还发了 `JS_WhaleCpoolSlot(-1)`**
+（`whale_slot_fn[fslot]` 在那里是 -1），于是每次调用都 deopt。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/whale/jit-computed.js`（新增，6 形状 6 checks） | ok，node 与 whalejs 一致，0 bail |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| `tests/whale/*.js` 20 个 | 全过 |
+| 3 个 C 测试 + `check_exports` | ok |
+
+### 教训
+
+**「这个 opcode 只跑一次」是走 step 路径的充分理由。** 专用 arm 只有在
+**性能**上有优势（省一次槽往返），而这些指令在类定义处只执行一次。
+
+**一个 arm 里新加的分支要检查它前面有没有为旧形状写的代码。**
+`JS_WhaleCpoolSlot(-1)` 是给 `WHALE_T_FN` 准备的，SELF 分支加进去之后它
+还在那儿发，于是每次调用都 deopt —— 编译通过了，但等于没编译。
