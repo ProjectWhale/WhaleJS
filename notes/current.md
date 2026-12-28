@@ -11039,3 +11039,17 @@ whale jit: whale_jit_core_3 failed: whale_jit.c:1: error: '_wv0' undeclared
 
 **flush 和 fold_mark 的顺序是语义，不是风格。** 先 mark 再 flush，
 commit 会把 flush 写进 sink 的那段 range 再复制一次。
+
+## <291> 嵌套 for-of 需要栈式旋转
+
+第一版旋转用的是单个 `(body, cont, resume)` 三元组，所以内层循环覆盖了外层
+的。改成栈：每层一条记录，各有自己的 `cur[]` 保存行。
+
+`for (x of a) for (y of b)` 现在越过了 `put_loc3`（bail 从 `put_loc3` 推进到
+`for_of_next`），剩下的失败是两个活迭代器把 15 个可编码对象槽用完 —— 是另一
+个限制，不是旋转的问题。
+
+### 教训
+
+**「一个机制用一次」和「用多次」的实现差一个栈。** 单层版本能过测试只是因为
+测试里没有嵌套；`for (x of a) for (y of b)` 一进来就暴露了。
