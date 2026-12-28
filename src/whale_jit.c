@@ -6146,6 +6146,14 @@ static int whale_uses_arguments;
    loop's. Reset at the top of the emit pass. */
 int whale_str_atoms[WHALE_ATOM_MAX];
 int whale_str_n = 0;
+/* The one object slot a laid-out struct is materialised into when it has to
+   become a real JSValue - as a call argument, or as an operand of an
+   instruction handed to the step path. One slot, not one per materialisation
+   site: two sites reaching the same jump target would otherwise carry
+   different slot numbers, meet as different types and merge to UNKNOWN, which
+   throws the whole function away. File scope because whale_step_emit needs it
+   too. */
+int whale_str_obj_slot = -1;
 /* The layout of EACH laid-out object, not one for the whole function.
 
    Every object on the frame-column path takes its own range of the column pool:
@@ -7758,6 +7766,13 @@ static int whale_step_out_kind(int op)
     case OP_for_of_next:
     case OP_iterator_get_value_done:
     case OP_iterator_close:
+    case OP_define_method_computed:
+    case OP_define_class_computed:
+    case OP_set_name_computed:
+    case OP_check_brand:
+    case OP_private_symbol:
+    case OP_define_private_field:
+    case OP_get_private_field:
         return 2;
     case OP_is_undefined:
     case OP_is_null:
@@ -7806,6 +7821,18 @@ static int whale_step_proto_op(int op)
     switch (op) {
     case OP_for_of_start: case OP_for_of_next:
     case OP_iterator_close: case OP_iterator_get_value_done:
+    /* Class / object construction: every operand is an object, a symbol or a
+       function - never a number or an index. `define_method_computed` pops
+       [obj, key, value], `define_class_computed` [field_name, parent, ctor],
+       `add_brand` [this_obj, home_obj], `define_private_field`
+       [obj, prop, value]. The same rule that exempts the iterator protocol
+       applies: operand 1+ is not a value position. */
+    case OP_define_method_computed:
+    case OP_define_class_computed:
+    case OP_set_name_computed:
+    case OP_add_brand: case OP_check_brand:
+    case OP_define_private_field:
+    case OP_get_private_field: case OP_put_private_field:
         return 1;
     default:
         return 0;
@@ -7872,12 +7899,59 @@ static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_co
                         "position slot=%d t=%d\n", pos, op, sp - n_pop + i, t);
             goto whale_step_refuse;
         }
-        if (!whale_type_is_num(t) && !WHALE_IS_SLOT(t)) {
+        if (!whale_type_is_num(t) && !WHALE_IS_SLOT(t) && !WHALE_IS_STRUCT(t)) {
             if (dbg)
                 fprintf(stderr, "[emit] pos=%d op=%d REFUSE type slot=%d t=%d\n",
                         pos, op, sp - n_pop + i, t);
             goto whale_step_refuse;
         }
+    }
+    /* A struct operand is not a JSValue yet: it is frame columns. The step path
+       hands the operand to the engine through JS_WhaleStepPushSlot, which needs
+       a real object in an object slot - so the columns have to be materialised
+       first. `{ [k]() {} }` is the shape: the object literal is laid out as a
+       struct, then define_method_computed wants it as a JSValue.
+
+       Materialising into one slot per operand, reusing a slot the function
+       already allocated for this purpose when there is one. */
+    for (i = 0; i < n_pop; i++) {
+        int k = sp - n_pop + i;
+        int t = cur[var_count + k];
+        int ms, m, ncol;
+
+        if (!WHALE_IS_STRUCT(t))
+            continue;
+        if (whale_str_obj_slot < 0) {
+            if (whale_objs >= WHALE_CALL_BASE)
+                goto whale_step_refuse;
+            whale_str_obj_slot = whale_objs++;
+        }
+        ms = whale_str_obj_slot;
+        ncol = whale_slot_n[WHALE_STRUCT_SLOT(t)];
+        if (ncol <= 0 || ncol > WHALE_ATOM_MAX)
+            goto whale_step_refuse;
+        {
+            int mfm = fold_mark();
+
+            wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjNew"); wt('(');
+            wt_id("ctx"); wt(','); wt_int(ms); wt(')'); wt(')');
+            wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+            wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+            for (m = 0; m < ncol; m++) {
+                int col = whale_slot_base[WHALE_STRUCT_SLOT(t)] + m;
+                int atom = whale_slot_atoms[WHALE_STRUCT_SLOT(t)][m];
+
+                wk(JS_WK_IF); wt('('); wt_arr("sp", col); wt(')'); wt('{');
+                wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleObjDefineNum");
+                wt('('); wt_id("ctx"); wt(','); wt_int(ms); wt(',');
+                wt_int(atom); wt(','); wt_col(col); wt(')'); wt(')');
+                wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+                wt('}');
+            }
+            fold_commit(mfm);
+        }
+        cur[var_count + k] = WHALE_OBJ_T(ms);
     }
     /* room for the variables this names: one per operand that still needs a
        materialisation, one per result. The canonical tail (WHALE_VSER_MAX + k)
@@ -8386,7 +8460,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        site: two sites reaching the same jump target would otherwise carry different
        slot numbers, meet as different types and merge to UNKNOWN, which throws the
        whole function away. That is exactly what happened to immutable_update. */
-    int whale_str_obj_slot = -1;
+    /* (whale_str_obj_slot is file scope - see its declaration.) */
 
     /* The is_normal gate used to be absolute, which cost every top-level
        module script: a module's `<eval>` is `func_kind = JS_FUNC_ASYNC`
@@ -8525,6 +8599,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     }
     whale_str_fresh = -1;
     whale_str_fresh_n = 0;
+    whale_str_obj_slot = -1;
     whale_inline_str_n = 0;
     whale_gen_has_wa = 0;
     whale_gen_has_field = 0;
@@ -9879,6 +9954,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         wk(JS_WK_INT); wt_id("argc"); wt(','); wk(JS_WK_INT); wt_id("arg_base"); wt(',');
         wk(JS_WK_INT); wt_id("ret_slot"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleCallSelfValue"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
+        wk(JS_WK_INT); wt_id("argc"); wt(','); wk(JS_WK_INT); wt_id("arg_base"); wt(',');
+        wk(JS_WK_INT); wt_id("ret_slot"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleConstructSelfValue"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(',');
         wk(JS_WK_INT); wt_id("argc"); wt(','); wk(JS_WK_INT); wt_id("arg_base"); wt(',');
         wk(JS_WK_INT); wt_id("ret_slot"); wt(')'); wt(';');
@@ -11647,7 +11726,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                 pos, argc, tc, fslot, sp);
                     if (WHALE_IS_VAL(tc) || WHALE_IS_OBJ(tc))
                         cc = WHALE_IS_VAL(tc) ? WHALE_VAL_SLOT(tc) : WHALE_OBJ_SLOT(tc);
-                    else if (tc != WHALE_T_FN)
+                    else if (tc != WHALE_T_FN && tc != WHALE_T_SELF)
                         { WHALE_STEP_INSTEAD_OF_BAILING(); }
                     for (k = 0; k < argc; k++) {
                         int tk = cur[var_count + sp - argc + k];
@@ -11666,7 +11745,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         ret_slot = whale_objs++;
                     }
                     fm = fold_mark();
-                    if (cc < 0) {
+                    if (cc < 0 && tc != WHALE_T_SELF) {
                         if (whale_objs >= WHALE_CALL_BASE)
                             { WHALE_STEP_INSTEAD_OF_BAILING(); }
                         cc = whale_objs++;
@@ -11698,8 +11777,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                         wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                     }
-                    wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleConstructValue"); wt('(');
-                    wt_id("ctx"); wt(','); wt_int(cc); wt(','); wt_int(argc); wt(',');
+                    wk(JS_WK_IF); wt('('); wt('!');
+                    if (tc == WHALE_T_SELF) {
+                        /* WHALE_T_SELF is not a slot: the helper takes the
+                           constructor from the running frame. `class C {...};
+                           new C()` in one script is this shape. */
+                        wt_id("JS_WhaleConstructSelfValue"); wt('('); wt_id("ctx"); wt(',');
+                    } else {
+                        wt_id("JS_WhaleConstructValue"); wt('(');
+                        wt_id("ctx"); wt(','); wt_int(cc); wt(',');
+                    }
+                    wt_int(argc); wt(',');
                     wt_int(WHALE_CALL_BASE); wt(','); wt_int(ret_slot); wt(')'); wt(')');
                     wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                     wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
@@ -17589,6 +17677,7 @@ WHALE_HOST_SYM(JS_WhaleArrBind),
     WHALE_HOST_SYM(JS_WhaleCallValue),
 WHALE_HOST_SYM(JS_WhaleCallMethodValue),
     WHALE_HOST_SYM(JS_WhaleCallSelfValue),
+    WHALE_HOST_SYM(JS_WhaleConstructSelfValue),
     WHALE_HOST_SYM(JS_WhaleConstructValue),
     WHALE_HOST_SYM(JS_WhaleExceptionValue),
     WHALE_HOST_SYM(JS_WhaleStepPushNum),

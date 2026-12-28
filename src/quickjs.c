@@ -4942,6 +4942,35 @@ int JS_WhaleCallSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot)
     return 1;
 }
 
+/* `new C(...)` where C is this function itself. The general constructor path
+   takes the callee from an object slot, and WHALE_T_SELF is not a slot - it is
+   the running function. `class C { ... }; new C()` at top level is exactly
+   this shape: the class is defined in the same script, so its constructor is
+   the frame's own cur_func.
+
+   Same contract as JS_WhaleConstructValue: arguments in arg_base..arg_base+argc-1,
+   result parked in ret_slot or dropped when negative. */
+int JS_WhaleConstructSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue *slots = whale_frame_obj_slots(ctx);
+    JSValue r;
+
+    if (!sf)
+        return 0;
+    if (argc < 0 || arg_base < 0 || arg_base + argc > WHALE_OBJ_SLOTS)
+        return 0;
+    r = JS_CallConstructorInternal(ctx, sf->cur_func, sf->cur_func,
+                                   argc, slots + arg_base, 0);
+    if (JS_IsException(r))
+        return 0;
+    if (ret_slot >= 0 && ret_slot < WHALE_OBJ_SLOTS)
+        JS_WhaleObjSlot(ctx, ret_slot, r);   /* takes over the reference */
+    else
+        JS_FreeValue(ctx, r);
+    return 1;
+}
+
 /* The pending exception as a value the generated code can return. JS_EXCEPTION
    is a macro with no linkable address, so it cannot appear in emitted code; this
    gives it one. */
@@ -70988,6 +71017,17 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
      (op) == OP_for_of_next ||                          \
      (op) == OP_iterator_close ||                       \
      (op) == OP_to_object ||                            \
+     (op) == OP_define_method ||                        \
+     (op) == OP_define_method_computed ||               \
+     (op) == OP_define_class ||                         \
+     (op) == OP_define_class_computed ||                \
+     (op) == OP_set_name_computed ||                    \
+     (op) == OP_add_brand ||                            \
+     (op) == OP_check_brand ||                          \
+     (op) == OP_private_symbol ||                       \
+     (op) == OP_define_private_field ||                 \
+     (op) == OP_get_private_field ||                    \
+     (op) == OP_put_private_field ||                    \
      (op) == OP_put_var_ref ||                          \
      (op) >= OP_put_var_ref0 && (op) <= OP_put_var_ref3 || \
      (op) >= OP_set_var_ref0 && (op) <= OP_set_var_ref3)
@@ -71511,6 +71551,158 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
                 return 0;
             JS_FreeValue(ctx, stack[0]);
             stack[0] = ret;
+        }
+        break;
+    /* ---- class / object construction --------------------------------------
+       These run once per class or object definition, never in a hot loop, so
+       handing the whole instruction to the engine costs nothing measurable -
+       what matters is that the function around them still compiles. Each arm
+       mirrors the interpreter's own (quickjs.c:25589 / 25612 / 25672 / 24453 /
+       25510) with the same ownership rules: whatever the arm consumes is
+       written to undefined at that point, so the generator's cleanup sweep is
+       idempotent. */
+    case OP_set_name_computed:
+        {
+            int ret;
+
+            ret = JS_DefineObjectNameComputed(ctx, stack[1], stack[0],
+                                              JS_PROP_CONFIGURABLE);
+            if (ret < 0)
+                return 0;
+        }
+        break;
+    case OP_define_method_computed:
+        {
+            JSAtom atom;
+            JSValue obj, value, getter = JS_UNDEFINED, setter = JS_UNDEFINED;
+            int flags, ret, op_flags;
+
+            atom = JS_ValueToAtom(ctx, stack[1]);
+            if (atom == JS_ATOM_NULL)
+                return 0;
+            op_flags = (int)pc[0];
+            obj = stack[0];
+            flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE |
+                JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
+            if (op_flags & 4)
+                flags |= JS_PROP_ENUMERABLE;
+            op_flags &= 3;
+            value = JS_UNDEFINED;
+            if (op_flags == 0) {
+                value = stack[2];
+                flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
+            } else if (op_flags == 1) {
+                getter = stack[2];
+                flags |= JS_PROP_HAS_GET;
+            } else {
+                setter = stack[2];
+                flags |= JS_PROP_HAS_SET;
+            }
+            ret = js_method_set_properties(ctx, stack[2], atom, flags, obj);
+            if (ret >= 0)
+                ret = JS_DefineProperty(ctx, obj, atom, value, getter, setter, flags);
+            JS_FreeValue(ctx, stack[2]);
+            JS_FreeAtom(ctx, atom);
+            JS_FreeValue(ctx, stack[1]);
+            whale_step_took(stack, 2);
+            whale_step_took(stack, 1);
+            /* the object stays in cell 0 - it is the one result */
+            if (ret < 0)
+                return 0;
+        }
+        break;
+    case OP_define_class_computed:
+        {
+            int class_flags = (int)pc[4];
+
+            sf->cur_pc = pc;
+            /* `field_name parent ctor -> field_name ctor proto`: sp points at
+               the last operand, so the frame's view of the three is
+               stack + 0..2 and js_op_define_class wants sp[-2]/sp[-1] to be
+               parent/ctor - that is stack + 2. */
+            if (js_op_define_class(ctx, stack + 3, get_u32(pc), class_flags,
+                                   sf->var_refs, sf, true) < 0)
+                return 0;
+            /* cell 0 keeps field_name (the class name expression); cells 1 and
+               2 now hold ctor and proto */
+        }
+        break;
+    case OP_add_brand:
+        if (JS_AddBrand(ctx, stack[0], stack[1]) < 0) {
+            JS_FreeValue(ctx, stack[0]);
+            JS_FreeValue(ctx, stack[1]);
+            whale_step_took(stack, 0);
+            whale_step_took(stack, 1);
+            return 0;
+        }
+        JS_FreeValue(ctx, stack[0]);
+        JS_FreeValue(ctx, stack[1]);
+        whale_step_took(stack, 0);
+        whale_step_took(stack, 1);
+        break;
+    case OP_check_brand:
+        {
+            int ret = JS_CheckBrand(ctx, stack[0], stack[1]);
+
+            if (ret < 0)
+                return 0;
+            if (!ret) {
+                JS_ThrowTypeError(ctx, "invalid brand on object");
+                return 0;
+            }
+            /* both operands stay on the stack (n_pop == n_push == 2) */
+        }
+        break;
+    case OP_private_symbol:
+        {
+            JSValue val = JS_NewSymbolFromAtom(ctx, get_u32(pc),
+                                               JS_ATOM_TYPE_PRIVATE);
+
+            if (JS_IsException(val))
+                return 0;
+            stack[0] = val;
+        }
+        break;
+    case OP_define_private_field:
+        {
+            int ret;
+
+            ret = JS_DefinePrivateField(ctx, stack[0], stack[1], stack[2]);
+            JS_FreeValue(ctx, stack[1]);
+            whale_step_took(stack, 1);
+            /* `obj prop value -> obj`: the object stays in cell 0 */
+            if (ret < 0)
+                return 0;
+        }
+        break;
+    case OP_get_private_field:
+        {
+            JSValue val;
+
+            sf->cur_pc = pc;
+            val = JS_GetPrivateField(ctx, stack[0], stack[1]);
+            JS_FreeValue(ctx, stack[0]);
+            JS_FreeValue(ctx, stack[1]);
+            whale_step_took(stack, 0);
+            whale_step_took(stack, 1);
+            if (JS_IsException(val))
+                return 0;
+            stack[0] = val;
+        }
+        break;
+    case OP_put_private_field:
+        {
+            int ret;
+
+            sf->cur_pc = pc;
+            ret = JS_SetPrivateField(ctx, stack[0], stack[2], stack[1]);
+            JS_FreeValue(ctx, stack[0]);
+            JS_FreeValue(ctx, stack[2]);
+            whale_step_took(stack, 0);
+            whale_step_took(stack, 1);
+            whale_step_took(stack, 2);
+            if (ret < 0)
+                return 0;
         }
         break;
     case OP_put_var_ref0:

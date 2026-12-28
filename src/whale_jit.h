@@ -489,6 +489,9 @@ JS_EXTERN int JS_WhaleConstructValue(JSContext *ctx, int func_slot, int argc, in
    self-call that passes a parked object has to come through here instead. The
    function itself comes from the running frame - see the definition. */
 JS_EXTERN int JS_WhaleCallSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot);
+/* `new F(...)` where F is the running function itself - WHALE_T_SELF is not a
+   slot, so the general constructor path cannot look it up. */
+JS_EXTERN int JS_WhaleConstructSelfValue(JSContext *ctx, int argc, int arg_base, int ret_slot);
 /* Duplicate slot src into slot dst (moving an already-parked value into the
    contiguous scratch area a call needs). */
 JS_EXTERN int JS_WhaleObjSlotCopy(JSContext *ctx, int src, int dst);
