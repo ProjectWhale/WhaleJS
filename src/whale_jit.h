@@ -78,6 +78,13 @@ typedef struct JSWhaleFuncInfo {
        from the opcode stream. */
     const WhaleLoopInfo *loops;
     int loop_count;
+    /* Per-position operand-stack depth, from the engine's own stack-size pass.
+       This is the authoritative answer to "what is sp at this bytecode offset";
+       the generator otherwise infers sp by walking linearly, which is wrong at a
+       target whose only incoming edge is a backward jump the scan has not
+       reached yet. NULL when the engine did not record one. */
+    const uint16_t *stack_level;
+    int stack_level_len;
     /* Prefer the gcc backend for this function (set from the bytecode flag the
        embedder raised with JS_WhaleSetJitCcForFunction). The gcc backend only
        runs when a driver was named with JS_WhaleSetJitCc; otherwise, and for

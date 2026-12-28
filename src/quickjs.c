@@ -1049,6 +1049,11 @@ int whale_deopt_count;     /* refusals seen before the entry was retired */
        and out of the clone path. */
     uint16_t whale_loop_count;
     WhaleLoopInfo whale_loops[WHALE_LOOP_TABLE_MAX];
+    /* Per-position operand-stack depth, from compute_stack_size. The generator
+       needs it to restore `sp` at a jump target whose first visit is dead code.
+       Owned by the function; freed with it. */
+    uint16_t *whale_stack_level;
+    int whale_stack_level_len;
     /* Compile this function with the gcc backend instead of TinyCC (raised by
        the embedder through JS_WhaleSetJitCcForFunction; needs a driver named
        with JS_WhaleSetJitCc, otherwise it has no effect). Off by default. */
@@ -4805,6 +4810,8 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     out->cpool = b->cpool;
     out->loops = b->whale_loops;
     out->loop_count = b->whale_loop_count;
+    out->stack_level = b->whale_stack_level;
+    out->stack_level_len = b->whale_stack_level_len;
     out->prefer_gcc = b->whale_jit_gcc;
     if (fn_out)
         *fn_out = JS_VALUE_GET_PTR(v);
@@ -6062,6 +6069,8 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
     info.cpool = b->cpool;
     info.loops = b->whale_loops;
     info.loop_count = b->whale_loop_count;
+    info.stack_level = b->whale_stack_level;
+    info.stack_level_len = b->whale_stack_level_len;
     info.prefer_gcc = b->whale_jit_gcc;
     info.generic = 0;
     if (!JS_WhaleJitCompileFunction(ctx, &info, &entry, &handle))
@@ -6250,6 +6259,8 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
            which only reads head/back/exit/kind through the struct it shares. */
         info.loops = b->whale_loops;
         info.loop_count = b->whale_loop_count;
+        info.stack_level = b->whale_stack_level;
+        info.stack_level_len = b->whale_stack_level_len;
         info.prefer_gcc = b->whale_jit_gcc;
         /* A closure slot that feeds a call is either this very function
            (self-recursion) or an enclosing closure's value, and the bytecode
@@ -28244,6 +28255,10 @@ typedef struct JSFunctionDef {
        pass is where the graph is walked and a backward jump is recognised. */
     uint16_t whale_loop_count;
     WhaleLoopInfo whale_loops[WHALE_LOOP_TABLE_MAX];
+    /* Per-position stack depth from compute_stack_size, handed to the bytecode
+       so the generator can read it. */
+    uint16_t *whale_stack_level;
+    int whale_stack_level_len;
 } JSFunctionDef;
 
 typedef struct JSToken {
@@ -42824,7 +42839,16 @@ static __exception int compute_stack_size(JSContext *ctx,
     }
     js_free(ctx, s->pc_stack);
     js_free(ctx, s->catch_pos_tab);
-    js_free(ctx, s->stack_level_tab);
+    /* The per-position stack depth this pass computed is the authoritative
+       answer to "what is sp at this bytecode offset" - the generator had no
+       way to know it and inferred sp by walking linearly, which is wrong at a
+       target whose only incoming edge is a backward jump the scan has not
+       reached yet: `for (v of arr)` opens with for_of_start; goto L; L_body:
+       put_loc, and L_body's first visit comes from the dead code after the
+       goto, so sp was restored from a zeroed snapshot and put_loc reported a
+       stack underflow. Keep the table on the function instead of freeing it. */
+    fd->whale_stack_level = s->stack_level_tab;
+    fd->whale_stack_level_len = s->bc_len;
     *pstack_size = s->stack_len_max;
     return 0;
  fail:
@@ -42995,6 +43019,12 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* The loops compute_stack_size found while walking the bytecode. Carried over
        here so the generator can read them off the function later. */
     b->whale_loop_count = fd->whale_loop_count;
+    /* The per-position stack depth, same reason: the generator restores `sp` at
+       a jump target from it. Ownership moves to the bytecode. */
+    b->whale_stack_level = fd->whale_stack_level;
+    b->whale_stack_level_len = fd->whale_stack_level_len;
+    fd->whale_stack_level = NULL;
+    fd->whale_stack_level_len = 0;
     if (fd->whale_loop_count > 0) {
         memcpy(b->whale_loops, fd->whale_loops,
                sizeof(WhaleLoopInfo) * fd->whale_loop_count);
@@ -43124,6 +43154,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
+    js_free_rt(rt, b->whale_stack_level);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {

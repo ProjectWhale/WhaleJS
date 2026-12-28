@@ -10742,9 +10742,25 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             }
             /* A jump target's state comes from the edges that reach it, not from the
                linear scan: restoring the snapshot is what puts `sp` back after dead
-               code was skipped (e.g. an else-branch sitting right after the goto). */
-            memcpy(cur, snap + (size_t)pos * state_len, state_len);
-            sp = cur[state_len - 1];
+               code was skipped (e.g. an else-branch sitting right after the goto).
+
+               The snapshot may be empty: a target whose only incoming edge is a
+               backward jump the scan has not reached yet (`for (v of arr)` opens
+               with for_of_start; goto L; L_body: put_loc) is first visited from
+               the dead code after the goto, and dead_edge suppresses the write.
+               The engine's own stack-size pass knows the answer - use it instead
+               of the zeroed snapshot, which set sp to 0 and made put_loc report
+               a stack underflow. */
+            if (seen[pos] ||
+                (info->stack_level && pos < info->stack_level_len &&
+                 info->stack_level[pos] != 0xffff)) {
+                memcpy(cur, snap + (size_t)pos * state_len, state_len);
+                sp = cur[state_len - 1];
+            }
+            if (!seen[pos] && info->stack_level &&
+                pos < info->stack_level_len &&
+                info->stack_level[pos] != 0xffff)
+                sp = info->stack_level[pos];
             /* A basic-block boundary: every live stack slot has to become a real
                variable again, because the expressions that produced them belong
                to the block that just ended - and it has to be the *canonical*
