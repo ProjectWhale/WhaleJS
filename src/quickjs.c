@@ -4689,7 +4689,8 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
     if (unlikely(whale_deopt)) {
         /* Same re-arm policy as JS_CallInternal, then a fresh JS_Call re-runs
            the frame from the top in the interpreter. */
-        if ((whale_deopt == 1 || whale_deopt == 3) && ++b->whale_deopt_count < 8) {
+        if ((whale_deopt == 1 || whale_deopt == 3 || whale_deopt == 4) &&
+            ++b->whale_deopt_count < 8) {
             b->whale_jit_entry2 = NULL;
         } else if (b->whale_tier == 2 && b->whale_jit_entry_tier1) {
             b->whale_jit_entry = b->whale_jit_entry_tier1;
@@ -23989,8 +23990,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                the entry for good: every later call went to the interpreter.
                Re-arm on those flags and retire only when they will not stop.
                Any other flag may already have run a host call, so those keep
-               the give-up behaviour. */
-            if ((whale_deopt == 1 || whale_deopt == 3) && ++b->whale_deopt_count < 8) {
+               the give-up behaviour.
+
+               4 is the entry guard on the argument types (the wrapper's unbox /
+               array-bind / object-bind checks). It is the one flag that says
+               "the body has not run and nothing is pending", so it is the one a
+               caller may re-run on another version of this function instead of
+               interpreting the frame. */
+            if ((whale_deopt == 1 || whale_deopt == 3 || whale_deopt == 4) &&
+                ++b->whale_deopt_count < 8) {
                 b->whale_jit_entry2 = NULL;
             } else if (b->whale_tier == 2 && b->whale_jit_entry_tier1) {
                 /* Tier 2 stepped out: back down to the tier-1 floor instead of

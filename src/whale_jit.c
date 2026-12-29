@@ -17512,7 +17512,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     /* On any failure set *deopt and return 0: the caller checks the flag first
        and interprets the frame itself, so the returned JSValue is discarded.
        That keeps JS_EXCEPTION (a macro with no linkable address) out of the
-       generated code entirely. */
+       generated code entirely.
+
+       The argument guards write 4, not 1: they run before the body has touched
+       anything, so a caller may re-run this very frame on another version of
+       the function (the conservative one) instead of interpreting it. 1 stays
+       for everything that may already have committed a side effect. */
     wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleCheckStack"); wt('('); wt_id("ctx"); wt(')'); wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_id("whale_jit_box_num"); wt('('); wt_id("ctx"); wt(','); wt_int(0); wt(')'); wt(';'); wt('}');
 #ifdef WHALE_DEBUG
     {
@@ -17551,11 +17556,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 wk(JS_WK_IF); wt('('); wt('!'); wt_id("JS_WhaleArgGetObj"); wt('('); wt_id("ctx"); wt(',');
                 wt_id("args"); wt('['); wt_int(i); wt(']'); wt(','); wt_int(arg_obj_slot[i]); wt(')'); wt(')');
             }
-            wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+            wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(4); wt(';');
             wk(JS_WK_RETURN); wt_id("whale_jit_box_num"); wt('('); wt_id("ctx"); wt(','); wt_int(0); wt(')'); wt(';'); wt('}');
             continue;
         }
-        wk(JS_WK_IF); wt('('); wt('!'); wt_id("whale_jit_unbox_num"); wt('('); wt_id("ctx"); wt(','); wt_id("args"); wt('['); wt_int(i); wt(']'); wt(','); wt('&'); wt_id("An"); wt('['); wt_int(i); wt(']'); wt(')'); wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_id("whale_jit_box_num"); wt('('); wt_id("ctx"); wt(','); wt_int(0); wt(')'); wt(';'); wt('}');
+        wk(JS_WK_IF); wt('('); wt('!'); wt_id("whale_jit_unbox_num"); wt('('); wt_id("ctx"); wt(','); wt_id("args"); wt('['); wt_int(i); wt(']'); wt(','); wt('&'); wt_id("An"); wt('['); wt_int(i); wt(']'); wt(')'); wt(')'); wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(4); wt(';'); wk(JS_WK_RETURN); wt_id("whale_jit_box_num"); wt('('); wt_id("ctx"); wt(','); wt_int(0); wt(')'); wt(';'); wt('}');
     }
     /* closure slots we rely on must be this very function (once per entry;
        the closure cannot change during the call, so recursion need not re-check) */
