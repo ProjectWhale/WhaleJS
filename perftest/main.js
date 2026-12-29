@@ -74,13 +74,16 @@ function buildCNative() {
 }
 
 function parseArgs(argv) {
-    const opts = { cases: [], engines: ALL_ENGINES, repeat: 1, timeout: DEFAULT_TIMEOUT, json: false, list: false, c: false };
+    const opts = { cases: [], engines: ALL_ENGINES, repeat: 1, timeout: DEFAULT_TIMEOUT, json: false, list: false, c: false, enginesExplicit: false };
 
     for (const a of argv) {
         if (a === '--list') opts.list = true;
         else if (a === '--json') opts.json = true;
         else if (a === '--c') opts.c = true;
-        else if (a.startsWith('--engines=')) opts.engines = a.slice(10).split(',').map(s => s.trim()).filter(Boolean);
+        else if (a.startsWith('--engines=')) {
+            opts.engines = a.slice(10).split(',').map(s => s.trim()).filter(Boolean);
+            opts.enginesExplicit = true;
+        }
         else if (a.startsWith('--repeat=')) opts.repeat = Math.max(1, parseInt(a.slice(9), 10) || 1);
         else if (a.startsWith('--timeout=')) opts.timeout = Math.max(1, parseFloat(a.slice(10)) || DEFAULT_TIMEOUT);
         else if (a.startsWith('-')) throw new Error(`unknown option: ${a}`);
@@ -169,6 +172,13 @@ function main() {
         if (cnative.has(e)) return true;      /* a built C baseline */
         if (probe(e)) return true;
         process.stderr.write(`engine '${e}' not found on PATH - skipped\n`);
+        /* An engine named on the command line is a requirement, not a wish:
+           `--engines=node,whalejs` in CI must fail when whalejs is missing
+           instead of quietly grading node against itself. Engines that came
+           from the default list are still skipped - qjs is not installed
+           everywhere. */
+        if (opts.enginesExplicit)
+            process.exitCode = 4;
         return false;
     });
     /* A C baseline belongs to one case only, so it is added to that case's column
@@ -236,16 +246,27 @@ function main() {
         }
     }
 
-    /* correctness gate: the checksum must agree across engines */
-    let mismatch = false;
+    /* correctness gate: every case must produce a result under every engine that
+       ran it, and the checksums must agree across engines. A cell that errored
+       (timeout, no result line, non-zero exit) used to be dropped by the
+       `.filter(v => v !== undefined)` below, so a case that only failed under
+       one engine passed the gate with nothing to compare - which is exactly the
+       failure a gate is supposed to catch. */
+    let failed = false;
     for (const c of wanted) {
+        const errs = engines.filter(e => results[c][e] && results[c][e].error)
+            .map(e => `${e}: ${results[c][e].error}`);
+        if (errs.length) {
+            process.stderr.write(`CASE ERROR ${c}: ${errs.join('; ')}\n`);
+            failed = true;
+        }
         const vals = engines.map(e => (results[c][e] || {}).check).filter(v => v !== undefined);
         if (vals.length > 1 && new Set(vals).size > 1) {
             process.stderr.write(`CHECK MISMATCH ${c}: ` + engines.map(e => `${e}=${(results[c][e] || {}).check ?? '-'}`).join(' ') + '\n');
-            mismatch = true;
+            failed = true;
         }
     }
-    if (mismatch) process.exitCode = 1;
+    if (failed) process.exitCode = 1;
 }
 
 try {

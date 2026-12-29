@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           export PATH="$PWD/build/${{ matrix.plat }}/${{ matrix.arch }}/release:$PATH"
-          node perftest/main.js --engines=node,whalejs || true
+          node perftest/main.js --engines=node,whalejs
 
       - name: Pack
         run: xmake whale_pack

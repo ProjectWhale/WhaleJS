@@ -337,13 +337,26 @@ static void set_pages_executable(void *ptr, unsigned long length)
 # endif
 #else
 # ifndef HAVE_SELINUX
-    addr_t start, end;
-#  ifndef PAGESIZE
-#   define PAGESIZE 4096
+    addr_t start, end, pagesize;
+
+    /* mprotect needs page-aligned addresses, and the page size is not 4096
+       everywhere: arm64 hosts run 16 KiB pages (and some 64 KiB). Rounding to
+       a hardcoded 4096 leaves the tail of the range still protected, so code
+       past the first page faults on execution. */
+    pagesize = 0;
+#  ifdef _SC_PAGESIZE
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+
+        if (ps > 0)
+            pagesize = (addr_t)ps;
+    }
 #  endif
-    start = (addr_t)ptr & ~(PAGESIZE - 1);
+    if (pagesize == 0)
+        pagesize = 4096;
+    start = (addr_t)ptr & ~(pagesize - 1);
     end = (addr_t)ptr + length;
-    end = (end + PAGESIZE - 1) & ~(PAGESIZE - 1);
+    end = (end + pagesize - 1) & ~(pagesize - 1);
     if (mprotect((void *)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC))
         tcc_error("mprotect failed: did you mean to configure --with-selinux?");
 # endif
