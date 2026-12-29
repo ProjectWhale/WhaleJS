@@ -11178,3 +11178,59 @@ step 路径看不到。所以 `JSStackFrame` 加 `whale_new_target`，`JS_CallIn
 （`[merge] pos=63 slot=0 prev=24 now=120 -> UNKNOWN`：两个 VAL 槽合并被降级成
 UNKNOWN，随后 `to_propkey` 拒绝 UNKNOWN）。这是 merge 的既有行为，不是本轮引入的
 回归，留给下一轮。
+
+## <294> wwx64 的资源管理：两处泄漏 + 发布顺序
+
+外部审查（`temp/gptcheck.md`）指出 x64 后端两类资源管理缺陷，两条都属实。
+
+### 1. 编译期内存泄漏
+
+`wwan_init()`（`src/whale_wwx64.c:2247`）里 `a->site_local = malloc((nsite+1)*4)`，
+但 **`nsite` 此时还是 0**（要等 `wwx64_collect` 之后才由 site 编号算出），
+所以它分配的是 4 字节；随后 `whale_wwx64_try` 在 site 编号后**又**分配一次
+（`an.site_local = malloc((an.nsite+1)*4)`）并覆盖指针 —— 第一次分配永久泄漏。
+`a->site_loc` 也是同一处分配的，同样没被释放。
+
+修法：
+- 删掉 `wwan_init` 里的 `site_local` 分配和它的 `-1` 初始化（那里 `nsite==0`，
+  这个循环本来也只跑一次）。
+- `wwx64_free_cache` 补 `free(a->site_local); free(a->site_loc);`。
+
+### 2. 可执行映射失败路径泄漏 + 发布顺序
+
+- `image` 用 `VirtualAlloc(PAGE_EXECUTE_READWRITE)` / `mmap(PROT_EXEC)` 拿到后，
+  若后续 `wwx64_publish` 失败（`goto fail`），`fail:` 只调 `wwx64_free_cache`，
+  **映射没释放**。修法：`fail:` 里 `if (image)` 就
+  `VirtualFree(image, 0, MEM_RELEASE)` / `munmap(image, image_len)`。
+  成功路径上 `image` 已经进了 `wwx64_pages`，不会走到 `fail:`。
+- `FlushInstructionCache` / `__builtin___clear_cache` 原来在
+  `wwx64_lock_release()` **之后**（即 entry 已经可被别的线程拿到之后）才做。
+  发布一个还没同步指令缓存的入口，别的核可能跳进数据缓存里的旧字节。
+  修法：把同步挪到 `wwx64_lock_acquire()` **之前** —— 字节写完、同步完、再发布。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 构建 | ok，`whale_wwx64.c` 无警告 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch（whalejs 列全跑） |
+| tests/whale 22 个 | 全过 |
+| 4 个 C 测试 | whale_test / whale_wasm_test / whale_promise_test / whale_thread_test 全 ok |
+| `WHALE_WWX64_STATS=1` | 正常出 `[wwx64] #1 nodes=28 stmts=21 sites=7 ...` |
+
+### 教训
+
+**「分配点」和「知道尺寸的点」不是同一个地方。** `site_local` 的尺寸取决于
+site 数，而 site 数在 `wwx64_collect` 之后才定；在 `wwan_init` 里按 `nsite+1`
+分配，等于按 0+1 分配 —— 而且它被后面的正确分配覆盖，编译器不会警告，
+运行时也不会崩（因为后面那次是对的），只有泄漏审计能看到。
+
+**资源所有权要在唯一的出口上归还。** `fail:` 是 `whale_wwx64_try` 里所有失败
+路径的汇合点，但只有 `wwx64_free_cache` 在那儿 —— 映射的释放只写在成功路径
+（进 `wwx64_pages`）上，失败路径就漏了。凡是「成功才登记进全局链表」的资源，
+失败出口必须自己释放。
+
+**发布顺序 = 可见性的顺序。** 指令缓存同步必须在「入口可被读到」之前完成，
+否则别的线程看到一个能跳到还没同步的字节的 entry。锁的 acquire/release 只保证
+表指针的可见性，不保证代码字节的可见性。

@@ -2245,20 +2245,21 @@ static int wwan_init(WWAn *a, WWT *w)
     if (a->nstmt <= 0 || a->nstmt > 8192 || a->nlocal > 1024)
         return 0;
     a->loc = (WWLocal *)calloc((size_t)a->nlocal, sizeof(WWLocal));
-    a->site_local = (int *)malloc((size_t)(a->nsite + 1) * sizeof(int));
+    /* site_local and site_loc are sized by the site count, which is only known
+       after wwx64_collect: see the allocation beside the site numbering. An
+       allocation here was both the wrong size (nsite is still 0) and a leak,
+       since that same pointer was replaced before anything freed it. */
     a->node_reg = (int *)malloc((size_t)(w->nn + 1) * sizeof(int));
     a->node_group = (int *)malloc((size_t)(w->nn + 1) * sizeof(int));
     a->store_group = (int *)malloc((size_t)a->nstmt * sizeof(int));
     a->loc_is_int = (uint8_t *)calloc((size_t)a->nlocal, 1);
-    if (!a->loc || !a->site_local || !a->node_reg || !a->node_group
+    if (!a->loc || !a->node_reg || !a->node_group
         || !a->store_group || !a->loc_is_int)
         return 0;
     memset(a->node_reg, -1, (size_t)(w->nn + 1) * sizeof(int));
     {
         int i;
 
-        for (i = 0; i < a->nsite + 1; i++)
-            a->site_local[i] = -1;
         for (i = 0; i < w->nn; i++)
             a->node_group[i] = -1;
         for (i = 0; i < a->nstmt; i++)
@@ -4772,6 +4773,8 @@ static void wwx64_free_cache(WWT *w, WWAn *a, WWC *c)
         free(a->reach);
         free(a->kill);
         free(a->gen);
+        free(a->site_local);
+        free(a->site_loc);
     }
     if (c) {
         free(c->b.buf);
@@ -4960,6 +4963,15 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
             ok = 0;
             goto fail;
         }
+        /* Sync the instruction cache before the entry becomes reachable: a
+           caller that sees the id must not be able to jump into an image whose
+           bytes are still in the data cache. Publishing first left that window
+           open on every other core. */
+#ifdef _WIN32
+        FlushInstructionCache(GetCurrentProcess(), image, image_len);
+#else
+        __builtin___clear_cache((char *)image, (char *)image + image_len);
+#endif
         wwx64_lock_acquire();
         id = WW_LOAD_U(&wwx64_seq) + 1;
         if (!wwx64_publish(id, (WWEntry)image)) {
@@ -4977,11 +4989,6 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
         WW_STORE_U(&wwx64_seq, id);
         wwx64_lock_release();
     }
-#ifdef _WIN32
-    FlushInstructionCache(GetCurrentProcess(), image, image_len);
-#else
-    __builtin___clear_cache((char *)image, (char *)image + image_len);
-#endif
 
     if (wwx64_dbg_env("WHALE_WWX64_STATS")) {
         int ngroups = 0;
@@ -5013,6 +5020,15 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
     *core_out = image;
     return 1;
 fail:
+    /* The mapping is not in wwx64_pages unless the publish block reached the
+       link, so the only owner on every other exit is this function. */
+    if (image) {
+#ifdef _WIN32
+        VirtualFree(image, 0, MEM_RELEASE);
+#else
+        munmap(image, image_len);
+#endif
+    }
     wwx64_free_cache(&w, &an, &c);
     return 0;
 }
