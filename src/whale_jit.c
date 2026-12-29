@@ -950,7 +950,7 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
         default:
             break;
         }
-        JS_WhaleOpArity(op, &n_pop, &n_push);
+        JS_WhaleOpArityAt(pc, len, k, &n_pop, &n_push);
         if (n_pop < 0 || n_push < 0)
             return 2;
         if (above < n_pop)
@@ -1084,7 +1084,7 @@ static int whale_feeds_call_as_callee(const uint8_t *pc, int len, int pos, int s
            more than that reaches down into the value's own slot, which means
            the value is being consumed as an operand rather than called -
            the answer is 0. Anything else leaves the value where it is. */
-        JS_WhaleOpArity(o, &n_pop, &n_push);
+        JS_WhaleOpArityAt(pc, len, k, &n_pop, &n_push);
         if (n_pop < 0 || n_push < 0)
             return 0;
         /* `dup` reaches down into the value's slot but only duplicates it, so
@@ -1188,7 +1188,7 @@ static int whale_feeds_method_call(const uint8_t *pc, int len, int pos_after)
         default:
             break;
         }
-        JS_WhaleOpArity(o, &n_pop, &n_push);
+        JS_WhaleOpArityAt(pc, len, k, &n_pop, &n_push);
         if (n_pop < 0 || n_push < 0)
             return 0;
         if (n_pop > above)
@@ -1274,7 +1274,7 @@ static int whale_feeds_array_use(const uint8_t *pc, int len, int pos, int sz)
             n++;
             continue;
         }
-        JS_WhaleOpArity(o, &np, &npu);
+        JS_WhaleOpArityAt(pc, len, k, &np, &npu);
         if (np < 0 || npu < 0)
             return 0;
         /* An opcode that reaches BELOW our value consumes it as an ordinary
@@ -1458,7 +1458,7 @@ static int whale_feeds_obj_element(const uint8_t *pc, int len, int pos, int sz)
         store = whale_store_local(pc, len, k, s);
         if (store >= 0 && above == 0)
             return whale_loc_is_record_only(pc, len, store, k);
-        JS_WhaleOpArity(o, &np, &npu);
+        JS_WhaleOpArityAt(pc, len, k, &np, &npu);
         if (np < 0 || npu < 0)
             return 0;
         /* Reaching our entry means it is consumed here - as an arithmetic or
@@ -1525,7 +1525,7 @@ static int whale_var_ref_feeds_call(const uint8_t *pc, int len, int pos, int sz)
             n++;
             continue;
         }
-        JS_WhaleOpArity(o, &np, &npu);
+        JS_WhaleOpArityAt(pc, len, k, &np, &npu);
         if (np < 0 || npu < 0)
             return 0;
         if (npu < np && np > above)
@@ -11256,7 +11256,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         {
             int n_pop = 0, n_push = 0;
 
-            JS_WhaleOpArity(op, &n_pop, &n_push);
+            JS_WhaleOpArityAt(pc, len, pos, &n_pop, &n_push);
             if (n_pop > sp) {
                 if (getenv("WHALE_JIT_DUMP"))
                     fprintf(stderr, "[bail] pos=%d op=%d (%s) stack underflow "

@@ -71020,6 +71020,67 @@ void JS_WhaleOpArity(int op, int *n_pop, int *n_push)
         *n_push = oi->n_push;
 }
 
+/* The same, with the instruction's own bytes at hand so the variable part of
+   an `npop` opcode is counted. `JS_WhaleOpArity` reports the table's fixed
+   n_pop, which for `call_method` is 2 (method + receiver) and does NOT include
+   the arguments - the interpreter adds them itself:
+
+       if (oi->fmt == OP_FMT_npop || oi->fmt == OP_FMT_npop_u16)
+           n_pop += get_u16(bc_buf + pos + 1);
+       else if (oi->fmt == OP_FMT_npopx)
+           n_pop += op - OP_call0;
+
+   A caller that walks the bytecode to track stack depth therefore drifted by
+   argc at every method call: `eq(a, b, JSON.stringify(x))` is `get_var eq;
+   ...; call_method; call3`, and after the inner call_method the walk believed
+   the stack was argc slots deeper than it was, so the closure slot `eq` no
+   longer sat where a callee sits and was typed as a number. The call site then
+   refused the function (bail 15856, the largest class in the census).
+
+   `pc` points at the opcode itself and `len` is the byte length of the whole
+   body, so a truncated instruction answers -1 rather than reading past it. */
+void JS_WhaleOpArityAt(const uint8_t *pc, int len, int pos,
+                       int *n_pop, int *n_push)
+{
+    const JSOpCode *oi;
+    int op;
+
+    if (pos < 0 || pos >= len) {
+        if (n_pop)
+            *n_pop = -1;
+        if (n_push)
+            *n_push = -1;
+        return;
+    }
+    op = (int)pc[pos];
+    if (op < 0 || op >= OP_COUNT + (OP_TEMP_END - OP_TEMP_START)) {
+        if (n_pop)
+            *n_pop = -1;
+        if (n_push)
+            *n_push = -1;
+        return;
+    }
+    oi = &short_opcode_info(op);
+    if (pos + oi->size > len) {
+        if (n_pop)
+            *n_pop = -1;
+        if (n_push)
+            *n_push = -1;
+        return;
+    }
+    if (n_pop)
+        *n_pop = oi->n_pop;
+    if (n_push)
+        *n_push = oi->n_push;
+    if (oi->fmt == OP_FMT_npop || oi->fmt == OP_FMT_npop_u16) {
+        if (n_pop)
+            *n_pop += (int)get_u16(pc + pos + 1);
+    } else if (oi->fmt == OP_FMT_npopx) {
+        if (n_pop)
+            *n_pop += op - OP_call0;
+    }
+}
+
 /* Opcodes the single-instruction fallback can actually run, so the generator
    can tell at compile time whether handing this instruction over is an option.
    This list and the switch in JS_WhaleStepRun are the same set - keep them in

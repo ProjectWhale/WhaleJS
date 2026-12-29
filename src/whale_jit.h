@@ -328,6 +328,14 @@ int JS_WhaleOpSize(int op);   /* bytecode operand size, from the interpreter tab
 int JS_WhaleStepCovers(int op);
 /* how many values an opcode pops / pushes; -1 when op is not an opcode */
 void JS_WhaleOpArity(int op, int *n_pop, int *n_push);
+/* The same for the instruction at `pos` in `pc[0..len)`: the variable part of
+   an `npop` opcode (call_method's arguments, array_from's element count, eval's
+   argc) is included, which the table-driven form above cannot know. Any walk
+   that tracks stack depth has to use this one - the fixed n_pop is short by
+   argc at every method call, and the drift is what typed a closure slot callee
+   as a number (bail 15856). */
+void JS_WhaleOpArityAt(const uint8_t *pc, int len, int pos,
+                       int *n_pop, int *n_push);
 /* put generator-side value i on the operand stack: a number, or a parked object */
 JS_EXTERN int JS_WhaleStepPushNum(JSContext *ctx, int i, double v);
 JS_EXTERN int JS_WhaleStepPushSlot(JSContext *ctx, int i, int slot);
