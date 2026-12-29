@@ -11394,3 +11394,78 @@ sticky 的（一旦置上永不清），而「这次能不能选 generic」是�
 再下一步（让 generic 真正接受任意参数）：generic 模式下不拆箱参数，全部走
 `JS_WhaleArgGetVal` 绑定成 VAL 槽 —— 现在 generic 的入口守卫没有门控
 （参数拆箱/对象绑定照旧），所以保守版对同一参数仍会在同一守卫失败。
+
+## <298> 保守版接受任意参数（`23e813f`）
+
+### 做法
+
+`whale_generic_mode` 时把所有 `args_used[i]` 标成 `args_val[i] = 1`，
+wrapper 于是走 `JS_WhaleArgGetVal` 把参数停进对象槽，body 用通用 helper 读。
+
+**所有发 `A<i>` 的地方都要知道「停靠参数没有这个变量」**：
+
+| 位置 | 改动 |
+|---|---|
+| core 序言 `:10480` | `if (args_used[i] && !whale_arg_in_slot(i))` |
+| `whale_load_analyze` `:1848` | `get_arg*` 若 `whale_arg_in_slot(ai)` 就 `return 0`（peephole 放弃折叠） |
+| `whale_loop_int_of` `:2858` | 记下 `k_arg` 后若在槽里就 `return 0` |
+| `whale_loop_count_of` `:3176` | 同上 |
+| `whale_loop_memset_of` `:3725` | 同上 |
+
+判据是 `whale_arg_in_slot(i)`（文件作用域指针 `whale_arg_objs/arrs/vals`，
+在 `:9374` 那段循环之后赋值、`out:` 清 NULL）。**不能用 `arg_obj_slot[]`**：
+它在 `:10506` 才分配，晚于循环识别（`:9497`）。
+
+### 两个被这个改动暴露的 bug
+
+**1. `WHALE_EMIT_BINOP_VAL` 把结果写回停靠操作数自己的槽。**
+
+```c
+_sa = _va ? WHALE_VAL_SLOT(ta) : WHALE_VAL_SLOT(tb);
+_os = _sa;   /* 错 */
+```
+
+停靠参数会被读多次：`fib(n-1)+fib(n-2)` 的第一次减法把结果写进参数 `n` 自己的槽，
+第二次读到的是 `n-1`，于是算出 `(n-1)-2`，fib(20) 返回 **429** 而不是 6765。
+修法：结果永远拿自己的槽（`_os = whale_objs++`），`_need` 相应 +1。
+
+**2. 纯数值函数的帧没有对象槽，第一次失配切不过去。**
+
+帧是一块 alloca，在编译之前就按 `whale_needs_obj` 定好大小，中途长不出来。
+所以 `deopt == 4` 且 `whale_gen_needs_obj && whale_obj_n == 0` 时，置
+`b->whale_needs_obj = 1` 让**下一次**调用的帧带上那块槽，这一次落回解释器。
+代价是一次解释调用，之后每次失配都跑编译版。
+
+### 连续失配 → 保守版成为主入口
+
+`realistic` 的 `keyOf(r, "n")` 第二个参数永远是字符串：每次调用都要先跑一遍
+激进版、被入口守卫拒、再跑保守版。8 次连续失配后把 `whale_ver_gen_entry`
+提升成 `whale_jit_entry`（并清掉 gen 槽），之后直接跑保守版。
+
+一个成功的激进版运行会清掉这个计数（`whale_ran_gen == 0` 时
+`b->whale_gen_mismatch = 0`），所以「多数数值、偶尔字符串」的函数不会
+因为零星失配丢掉快路径。
+
+实测 `realistic` 86 → **45 ms**（基线 52）。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 核心 | `f("x")` 第一次 deopt 4（申请槽），第二次 `entry guard refused ... running the conservative version`，答案 `x1` / `[object Object]1` |
+| `WHALE_GENERIC=1` fib(20) | 6765（修 bug 前 429） |
+| 压测 76 例 | `wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| tests/whale 22 个 | 全过 |
+| 4 个 C 测试 | 全 ok |
+| 编译失败（124 用例） | 21（无回归） |
+
+### 教训
+
+**「停靠值」和「参数」的别名关系是隐含的。** 数值参数是 `A<i>`（只读副本），
+停靠参数是对象槽（可写）。把结果写回停靠操作数的槽，在「值来自表达式」时
+无害，在「值就是参数」时改掉了参数本身。同一个宏在两种表示下语义不同，
+而编译器不会警告。
+
+**帧大小是编译期决定的，运行期改不了。** 想让一个「帧里没有的东西」可用，
+只能让**下一次**的帧带上它。
