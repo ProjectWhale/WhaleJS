@@ -4691,6 +4691,25 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
             }
         }
     }
+    if (whale_deopt == 4 && b->whale_ver_gen_entry &&
+        (!b->whale_gen_needs_obj || whale_obj_n > 0)) {
+        /* Entry guard refused the argument types - see JS_CallInternal. The
+           frame here is the same one the specialised entry just refused, so the
+           conservative version can take it as it is. */
+        if (whale_dbg_env("WHALE_JIT_DUMP"))
+            fprintf(stderr, "whale jit: fast call runs the conservative version\n");
+        whale_deopt = 0;
+        whale_ret = ((JSValue (*)(JSContext *, JSValue *, JSValue *, int *, JSValue,
+                                  void *, void *))b->whale_ver_gen_entry)
+                        (callee_ctx, args, var_buf, &whale_deopt, func,
+                         b->whale_jit_entry, (void *)p->u.func.var_refs);
+        if (b->whale_needs_obj) {
+            for (pval = obj_slots; pval < obj_slots + WHALE_OBJ_SLOTS; pval++) {
+                JS_FreeValue(ctx, *pval);
+                *pval = JS_UNDEFINED;
+            }
+        }
+    }
     if (unlikely(whale_deopt)) {
         /* Same re-arm policy as JS_CallInternal, then a fresh JS_Call re-runs
            the frame from the top in the interpreter. */
@@ -23930,6 +23949,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     if (b->whale_jit_entry && whale_jit_ready) {
         int whale_deopt = 0;
         JSValue whale_ret;
+        /* Set once the entry guard has refused these argument types and the
+           conservative version has been asked to run the call instead. One
+           retry only: a second refusal means the conservative version cannot
+           take them either, and the frame goes to the interpreter. */
+        int whale_gen_tried = 0;
+        int whale_force_gen = 0;
         /* Loan the object slots to the JIT by extending the frame's live range
            over them. While the generated code runs, GC marks arg_buf .. cur_sp,
            so cur_sp has to sit past the slots or an object parked in one is
@@ -23957,8 +23982,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                    self-check argument stays the main entry: entry2 swapping
                    below is orthogonal (closure readings, not shapes). */
                 int ver_gen = 0;
-                void *ver_entry = whale_ver_pick(ctx, b, arg_buf, whale_argc, &ver_gen);
-                void *run_entry = ver_entry ? ver_entry : b->whale_jit_entry;
+                void *ver_entry;
+                void *run_entry;
+
+                if (whale_force_gen) {
+                    /* The entry guard refused this call's argument types and the
+                       conservative version was compiled for exactly this: run it
+                       for this call only. The main entry is left alone - the next
+                       call with numeric arguments still gets the specialised code. */
+                    whale_force_gen = 0;
+                    ver_entry = b->whale_ver_gen_entry;
+                } else {
+                    ver_entry = whale_ver_pick(ctx, b, arg_buf, whale_argc, &ver_gen);
+                }
+                run_entry = ver_entry ? ver_entry : b->whale_jit_entry;
 
                 whale_ret = ((JSValue (*)(JSContext *, JSValue *, JSValue *, int *, JSValue, void *, void *))run_entry)
                                 (ctx, arg_buf, var_buf, &whale_deopt, func_obj, (void *)b->whale_jit_entry, (void *)var_refs);
@@ -23981,6 +24018,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 b->whale_pure = 0;   /* this reading depends on captured state */
                 if (whale_dbg_env("WHALE_JIT_DUMP"))
                     fprintf(stderr, "whale jit: call target is not this function, using the other reading\n");
+                continue;
+            }
+            /* 4 is the entry guard on the argument types: the body has not run
+               and nothing is pending, so the same frame can be handed to the
+               conservative version. Only when the frame reserved the object
+               slots that version parks into - a frame sized for a numeric
+               function has no room for them (the helper walks back
+               WHALE_OBJ_SLOTS from var_refs). */
+            if (whale_deopt == 4 && !whale_gen_tried && b->whale_ver_gen_entry &&
+                (!b->whale_gen_needs_obj || whale_obj_n > 0)) {
+                whale_gen_tried = 1;
+                whale_force_gen = 1;
+                if (whale_dbg_env("WHALE_JIT_DUMP"))
+                    fprintf(stderr, "whale jit: entry guard refused the arguments, running the conservative version\n");
                 continue;
             }
             /* The reserved slots stay inside GC's range for the whole call
