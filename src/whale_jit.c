@@ -4290,6 +4290,51 @@ static void whale_emit_deopt_why(int code)
 {
     wt_id("JS_WhaleDeoptWhy"); wt('('); wt_id("ctx"); wt(','); wt_int(code); wt(')'); wt(';');
 }
+
+/* Convert local `k` from the type the back edge carries (`back`) into the one
+   the loop head was emitted against (`head`), or answer 0 when no conversion
+   exists and the caller has to refuse the function.
+
+   The head's snapshot comes from the entry edge, so the body was emitted
+   reading that local in the entry edge's domain: a double in `L<k>` when it
+   typed a number, a parked value in an object slot when it typed a slot. A
+   back edge carrying the other kind has to arrive in the same domain.
+
+   Number and parked value convert in both directions. The numeric direction
+   deopts when the parked value is not a number - the one case the emitted body
+   cannot have been built for, and the reason this is a guard and not a cast.
+   Anything else (a laid-out struct, whose storage is the frame columns and not
+   a value at all) has no conversion and still refuses. */
+static int whale_backedge_convert(int k, uint8_t head, uint8_t back)
+{
+    int fm;
+
+    if (k < 0 || k >= WHALE_JIT_MAX_SLOTS)
+        return 0;
+    if (whale_lo_c[k])
+        return 0;                       /* the head reads the constant, not L<k> */
+    if (whale_int_ok && whale_int_mirror[k] && whale_int_in)
+        return 0;                       /* the head reads I<k>, not L<k> */
+    if (whale_type_is_num(head) && WHALE_IS_SLOT(back)) {
+        fm = fold_mark();
+        wt_slot("L", k); wt('=');
+        wt_id("JS_WhaleSlotNum"); wt('('); wt_id("ctx"); wt(',');
+        wt_int(WHALE_SLOT(back)); wt(','); wt_id("deopt"); wt(')'); wt(';');
+        wk(JS_WK_IF); wt('('); wt('*'); wt_id("deopt"); wt(')'); wt('{');
+        whale_emit_deopt_why(2);
+        wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
+        fold_commit(fm);
+        return 1;
+    }
+    if (WHALE_IS_SLOT(head) && whale_type_is_num(back)) {
+        fm = fold_mark();
+        wt_id("JS_WhaleObjSlotNum"); wt('('); wt_id("ctx"); wt(',');
+        wt_int(WHALE_SLOT(head)); wt(','); wt_slot("L", k); wt(')'); wt(';');
+        fold_commit(fm);
+        return 1;
+    }
+    return 0;
+}
 static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
                                   int stable)
 {
@@ -9939,6 +9984,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjSlotNum"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_DOUBLE); wt_id("v"); wt(')'); wt(';');
+    wk(JS_WK_EXTERN); wk(JS_WK_DOUBLE); wt_id("JS_WhaleSlotNum"); wt('(');
+        wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
+        wk(JS_WK_INT); wt('*'); wt_id("deopt"); wt(')'); wt(';');
     wk(JS_WK_EXTERN); wk(JS_WK_INT); wt_id("JS_WhaleObjSlotBool"); wt('(');
         wk(JS_WK_VOID); wt('*'); wt_id("ctx"); wt(','); wk(JS_WK_INT); wt_id("slot"); wt(',');
         wk(JS_WK_INT); wt_id("b"); wt(')'); wt(';');
@@ -16877,6 +16925,38 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    a pending expression, and the label only materialised what the
                    other edge had left there. */
                 fold_materialize_live(sp, cur, var_count);
+                /* A back edge into a head the body was emitted against. The head's
+                   snapshot holds the entry edge's types, so the body reads each
+                   local in the domain that edge typed it with. A body that changes
+                   the domain (`s += g[r][c]` parks the sum as a value where the
+                   entry edge typed a number) has to bring the value back before
+                   the jump, or the head reads the wrong half of the slot. Convert
+                   where a conversion exists - the numeric one deopts on a value
+                   that is not a number, which is the case the emitted body cannot
+                   have been built for - and refuse only what has none (a laid-out
+                   struct lives in the frame columns, not in a value). */
+                if (tgt >= 0 && tgt <= len && seen[tgt] && loop_back[tgt] >= 0) {
+                    size_t base = (size_t)tgt * state_len;
+                    int k, bad = 0;
+
+                    for (k = 0; k < var_count; k++) {
+                        uint8_t hv = snap[base + k];
+                        uint8_t bv = cur[k];
+
+                        if (!whale_backedge_type_conflict(hv, bv))
+                            continue;
+                        if (whale_backedge_convert(k, hv, bv)) {
+                            cur[k] = hv;
+                            continue;
+                        }
+                        if (whale_dbg_env("WHALE_MERGE_DBG"))
+                            fprintf(stderr, "[backedge-refuse] tgt=%d slot=%d prev=%d now=%d\n",
+                                    tgt, k, hv, bv);
+                        bad = 1;
+                    }
+                    if (bad)
+                        { whale_out_line = __LINE__; goto out; }
+                }
                 fm = fold_mark();
                 wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                 fold_commit(fm);
@@ -16918,23 +16998,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     cur[state_len - 1] = (uint8_t)sp;
                     seen[tgt] = 1;
                     memcpy(snap + (size_t)tgt * state_len, cur, state_len);
-                } else if (tgt >= 0 && tgt <= len && loop_back[tgt] >= 0) {
-                    /* A back edge into a head the body was emitted against.
-                       The head's snapshot holds the entry edge's types; the
-                       body changed one of them (`s = "x"` NUM->VAL). The
-                       emitted code reads the head variable as the old type
-                       and answers 0. Refuse the function instead. */
-                    size_t base = (size_t)tgt * state_len;
-                    int k;
-
-                    for (k = 0; k < var_count; k++) {
-                        if (whale_backedge_type_conflict(snap[base + k], cur[k])) {
-                            if (whale_dbg_env("WHALE_MERGE_DBG"))
-                                fprintf(stderr, "[backedge-refuse] tgt=%d slot=%d prev=%d now=%d\n",
-                                        tgt, k, snap[base + k], cur[k]);
-                            { whale_out_line = __LINE__; goto out; }
-                        }
-                    }
                 }
             }
             break;
@@ -17810,6 +17873,7 @@ WHALE_HOST_SYM(JS_WhaleStructDataPtr),
     WHALE_HOST_SYM(JS_WhaleObjStoreNum),
     WHALE_HOST_SYM(JS_WhaleObjStoreBool),
     WHALE_HOST_SYM(JS_WhaleObjSlotNum),
+    WHALE_HOST_SYM(JS_WhaleSlotNum),
     WHALE_HOST_SYM(JS_WhaleObjSlotBool),
     WHALE_HOST_SYM(JS_WhaleObjSlotCopy),
     WHALE_HOST_SYM(JS_WhaleArgGetObj),

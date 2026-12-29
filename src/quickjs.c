@@ -4328,6 +4328,35 @@ int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v)
     return 1;
 }
 
+/* The value parked in `slot` as a number, or *deopt = 1 when it is not one.
+
+   A loop head is typed from its entry edge, so the body is emitted against that
+   type. A back edge that leaves the value in a slot instead - the shape
+   `s += g[r][c]`, where the element came back as a JSValue and the sum parks -
+   has to put the number back where the head reads it, and only a number
+   belongs there: anything else is a type the emitted body cannot have been
+   built for, so the frame deopts and is interpreted instead. */
+double JS_WhaleSlotNum(JSContext *ctx, int slot, int *deopt)
+{
+    JSValue v;
+    int tag;
+
+    if (slot < 0 || slot >= WHALE_OBJ_SLOTS) {
+        if (deopt)
+            *deopt = 1;
+        return 0;
+    }
+    v = whale_frame_obj_slots(ctx)[slot];
+    tag = JS_VALUE_GET_TAG(v);
+    if (tag == JS_TAG_INT)
+        return (double)JS_VALUE_GET_INT(v);
+    if (JS_TAG_IS_FLOAT64(tag))
+        return JS_VALUE_GET_FLOAT64(v);
+    if (deopt)
+        *deopt = 1;
+    return 0;
+}
+
 /* Park a boolean in slot k. The generator carries booleans as 0/1 in its
    double domain, and boxing one with JS_WhaleObjSlotNum turned every
    `'eq=' + (a === b)` into `eq=0`: the value is a boolean to JS, not a

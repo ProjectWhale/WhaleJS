@@ -11053,3 +11053,74 @@ commit 会把 flush 写进 sink 的那段 range 再复制一次。
 
 **「一个机制用一次」和「用多次」的实现差一个栈。** 单层版本能过测试只是因为
 测试里没有嵌套；`for (x of a) for (y of b)` 一进来就暴露了。
+
+
+## <292> 回边类型冲突：在边上转换，而不是拒绝整个函数
+
+`for (var r = 0; r < rows; r++) for (var c = 0; c < cols; c++) s += g[r][c];`
+（`perftest/cases/nested2d.js` 的 `walk`）编译失败，bail 16935，是 122 个用例里
+最大的一类（29 次）。
+
+### 根因
+
+循环头的类型来自**入口边**。`s` 在入口边是 NUM，于是循环体按 double 发出
+（`s = s + v`）。但 `g[r][c]` 的元素是 JSValue，`s += ...` 走的是
+`JS_WhaleBinopValNum` + `JS_WhaleObjSlotCopy`，回边把 `s` 带成了一个**停靠槽**
+（VAL(2)）。回边检查发现 `snap[head][s] = NUM` 而 `cur[s] = VAL(2)`，
+`whale_backedge_type_conflict` 为真 → `goto out`，整个函数放弃。
+
+注释写的就是这个：「The emitted code reads the head variable as the old type
+and answers 0. Refuse the function instead.」—— 拒绝是对的，但代价是整函数
+退回解释器。
+
+### 修法：在回边上转换
+
+`whale_backedge_convert(k, head, back)`（`src/whale_jit.c`）：
+
+| head | back | 动作 |
+|---|---|---|
+| 数值 | 停靠槽 | `L<k> = JS_WhaleSlotNum(ctx, slot, deopt)`，`*deopt` 时 `return 0` |
+| 停靠槽 | 数值 | `JS_WhaleObjSlotNum(ctx, slot, L<k>)` |
+| 其它（struct 等） | — | 返回 0，仍然拒绝 |
+
+转换代码发在 `goto L<tgt>` **之前**（`fold_materialize_live` 之后），因为
+跳转之后发的代码不会执行。转换成功后把 `cur[k]` 改成 head 的类型，这条边的
+状态就与头部一致了。
+
+新增引擎 helper `JS_WhaleSlotNum(ctx, slot, deopt)`（`src/quickjs.c`）：
+读停靠槽，int32/float64 返回数值，其它置 `*deopt = 1` 返回 0。这是
+`JS_WhaleObjSlotNum` 的读半边。它必须是 deopt 而不是强转 —— 字符串/对象
+在停靠槽里时，发出的循环体读的是 double，强转会得到垃圾值。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译失败（122 用例） | 35 → **27**；bail 16935 从 29 → 0（剩 1 例 16958 是 struct 情形，无转换） |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch，EXIT=0 |
+| tests/whale 21 个 | 全过（新增 `jit-backedge.js`） |
+| 4 个 C 测试 | ok |
+
+`WHALE_JIT_SRC_DUMP` 里能看到生成的守卫：
+
+```c
+L2 = ( L2 + 1 ) ;
+L0 = JS_WhaleSlotNum ( ctx , 2 , deopt ) ;
+if ( * deopt ) { JS_WhaleDeoptWhy ( ctx , 2 ) ; return 0 ; }
+goto L11 ;
+```
+
+`tests/whale/jit-backedge.js` 断言两半：数值元素（走转换）、字符串元素
+（走 deopt，答案 `"0xxxxxxxxxxxxxxxx"` 仍正确）。
+
+### 教训
+
+**「类型冲突就拒绝」是安全但昂贵的默认。** 冲突分两类：**无法表达**的（struct
+的存储是帧列，不是值）和**能转换**的（数值 ↔ 停靠槽）。把后者也拒绝，等于
+让所有「循环里读数组元素累加」的函数都退回解释器 —— 而那是前端代码最常见的
+形状。区分这两类，只在边上付出一次转换的代价。
+
+**deopt 是转换失败时的正确出口，不是 bail。** 强转（`(double)slot`）在值是
+字符串时给垃圾数；bail 在值是数字时放弃整个函数。deopt 两头都对：数字走快
+路径，非数字重放整帧。

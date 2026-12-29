@@ -465,6 +465,11 @@ JS_EXTERN JSValue JS_WhaleObjGet(JSContext *ctx, int k);            /* read it b
 /* Park a plain number in slot k, so it can be a call argument (JS_Call takes
    JSValues, and an argument has to stay visible to GC while the callee runs). */
 JS_EXTERN int JS_WhaleObjSlotNum(JSContext *ctx, int slot, double v);
+/* Read the value in slot k as a number, or set *deopt and answer 0 when it is
+   not one. The read half of JS_WhaleObjSlotNum, used by the loop head guard
+   that puts a back edge's parked value back into the double the entry edge
+   typed the head with. */
+JS_EXTERN double JS_WhaleSlotNum(JSContext *ctx, int slot, int *deopt);
 /* Park a boolean in slot k. The generator holds booleans as 0/1 in its double
    domain; boxing one with JS_WhaleObjSlotNum made `'eq=' + (a === b)` answer
    `eq=0`, because the value is a boolean to JS and not a number. */
