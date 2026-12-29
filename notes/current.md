@@ -11322,3 +11322,75 @@ locals 表的宽度和栈深的上限，而两者真正的瓶颈不同（表大�
 **表在生成器里，校验在引擎里。** `WHALE_VR_MAX` 原本只存在于 whale_jit.c，
 但同一个索引空间在 quickjs.c 的六个 helper 里被另一个写死的 4 卡着。
 扩表时必须把所有引用同一索引空间的地方一起改，否则就是越界读。
+
+## <297> 通用双版本：deopt 码 4 + 无条件编保守版
+
+用户的要求：deopt 必须是**自动机制** —— 每个函数都编译两版（激进类型假设版 +
+保守版），类型不匹配自动走保守版。不能只有 closure 能切换，也不能交给调用者
+判断/开关，也不能为特定场景特调。
+
+### 第一步：把入口守卫失败从 `*deopt = 1` 里拆出来
+
+`1` 原来同时表示两类完全不同的事：
+- wrapper 入口守卫（参数拆箱、数组绑定、对象绑定）—— **函数体一行没跑**
+- core 体内失败（shape 检查、捕获值数值假设、循环回边、内联身份）——
+  **可能已经提交副作用**（写过字段、调过 host 函数）
+
+只有第一类能安全地「换个版本重跑同一帧」。所以入口守卫改用 `*deopt = 4`
+（whale_jit.c 的 wrapper 入口段：数组/任意值/对象绑定三条互斥分支共用一处
+赋值，加上数值拆箱那一处）。
+
+**保持不动的**：`JS_WhaleCheckStack`（已经抛了栈溢出异常，不能重跑）、
+`JS_WhaleVarRefIsSelf`（闭包读法切换已有自己的码 3）、core 体内所有 `1`。
+
+`quickjs.c` 的 re-arm 条件（`whale_fast_call_impl` + `JS_CallInternal`）加上
+`whale_deopt == 4`，让入口类型失配不被计入 8 次退休计数 —— 否则 8 次字符串
+参数就把激进版退休了。
+
+### 第二步：无条件编保守版
+
+`whale_on_call` 里 `if (objs1 > 0 && !b->whale_ver_gen_entry)` 去掉 `objs1 > 0`：
+每个函数都编一份 generic 存进 `whale_ver_gen_entry`。
+
+**这里踩了一个坑**：最初把 generic 的 `whale_gen_objs` 也合并进 `objs1`
+（「帧布局不变量：任何已发布版本需要对象槽，帧就必须预留整块」），结果
+**纯数值函数的帧也预留 28 个对象槽**，realistic 30→42ms、props_diff 27→33ms、
+string 21→26ms。
+
+正确做法：**分开记录**。新增 `whale_gen_needs_obj` 记「保守版需要对象槽」，
+不设 `whale_needs_obj`；`whale_ver_pick` 只在帧真的有那块槽时
+（`!(whale_gen_needs_obj && !whale_needs_obj)`）才返回 generic 入口。
+不变量守住了，纯数值函数也不为它付代价。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译失败（124 用例） | 21（无回归） |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch |
+| tests/whale 22 个 | 全过 |
+| 4 个 C 测试 | 全 ok |
+| deopt flag 4 实测 | `whale jit: deopt (flag=4), back to the interpreter` |
+| 性能 | realistic 32ms、props_diff 29ms（与改动前 30/27 基本持平） |
+
+### 教训
+
+**「预留」和「需要」不是同一件事。** 帧的对象槽块是按「所有已发布版本中
+最大的需求」预留的，但那个块不是免费的（28 个 JSValue = 224 字节的栈 +
+每次调用清一遍）。把「保守版可能需要」直接等同于「现在就预留」，等于给
+所有纯数值函数加了一笔它们永远用不到的开销。
+
+**一个标志位不能同时当「谁需要」和「谁被允许」。** `whale_needs_obj` 是
+sticky 的（一旦置上永不清），而「这次能不能选 generic」是每次调用都要重新
+判断的事。分开成两个字段，语义才诚实。
+
+### 下一步
+
+`*deopt == 4` 现在仍然落回解释器（和 1 一样）。要做的：
+`JS_CallInternal` + `whale_fast_call_impl` 看到 4 就绕过 `whale_ver_pick`
+直接调 `whale_ver_gen_entry` 重跑一次，不改全局主入口。
+
+再下一步（让 generic 真正接受任意参数）：generic 模式下不拆箱参数，全部走
+`JS_WhaleArgGetVal` 绑定成 VAL 槽 —— 现在 generic 的入口守卫没有门控
+（参数拆箱/对象绑定照旧），所以保守版对同一参数仍会在同一守卫失败。
