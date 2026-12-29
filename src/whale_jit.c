@@ -7818,12 +7818,19 @@ static int whale_step_out_kind(int op)
     case OP_private_symbol:
     case OP_define_private_field:
     case OP_get_private_field:
+    case OP_get_super:
+    case OP_get_super_value:
+    case OP_to_propkey:
+    case OP_to_propkey2:
+    case OP_init_ctor:
         return 2;
     case OP_is_undefined:
     case OP_is_null:
     case OP_is_undefined_or_null:
     case OP_typeof_is_function:
     case OP_typeof_is_undefined:
+    case OP_in:
+    case OP_instanceof:
         return 1;
     default:
         return 0;
@@ -7878,6 +7885,21 @@ static int whale_step_proto_op(int op)
     case OP_add_brand: case OP_check_brand:
     case OP_define_private_field:
     case OP_get_private_field: case OP_put_private_field:
+    /* `in` and `instanceof` have an object on the right by definition - the
+       key of an `in` is a string or a number, but the container it is tested
+       against never is, and `instanceof`'s right operand is a constructor. */
+    case OP_in: case OP_instanceof:
+    /* `to_propkey2`'s second operand is the key of a computed write: a string
+       or a symbol, never a number. */
+    case OP_to_propkey2:
+    /* `super.x` / `super[k]`: operand 1 is the home object and operand 2 the
+       key, neither of which is ever a number. */
+    case OP_get_super_value:
+    /* `super.m()` compiles to get_super + push_atom_value + get_array_el: the
+       key is a string atom, so the "operand 1+ must be a number" rule would
+       refuse the very form a super call takes. A string key is a property
+       name, not a value position. */
+    case OP_get_array_el:
         return 1;
     default:
         return 0;

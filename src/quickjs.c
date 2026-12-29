@@ -505,6 +505,12 @@ typedef struct JSStackFrame {
     JSValue whale_this;
     JSValue *whale_argv;
     int whale_argc;
+    /* `new.target` for a constructor frame, JS_UNDEFINED otherwise. The
+       interpreter keeps it in a local of JS_CallInternal; OP_init_ctor (the
+       derived class's implicit constructor) and OP_special_object's
+       NEW_TARGET variant both need it, and neither can see that local from
+       the JIT entry or from JS_WhaleStepRun. */
+    JSValue whale_new_target;
     bool is_strict_mode;
     bool is_constructor; /* true if invoked as a constructor (new) */
     /* only used in generators. Current stack pointer value. NULL if
@@ -4596,6 +4602,7 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
     sf->whale_this = JS_UNDEFINED;  /* whale_fast_call is only the plain-call entry */
     sf->whale_argv = args;
     sf->whale_argc = argc;
+    sf->whale_new_target = JS_UNDEFINED;   /* the fast entry is never a constructor */
     sf->arg_buf = args;            /* borrowed; the caller's slots keep them alive */
     local_buf = alloca(alloca_size);
     var_buf = local_buf;
@@ -23807,6 +23814,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     sf->whale_this = this_obj;
     sf->whale_argv = (JSValue *)argv;
     sf->whale_argc = argc;
+    sf->whale_new_target = new_target;
     var_refs = p->u.func.var_refs;
 
     /* Memoised call: the arguments are in hand and nothing has been allocated
@@ -27047,6 +27055,7 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     sf->whale_this = JS_UNDEFINED;  /* arg_buf is not allocated yet */
     sf->whale_argv = NULL;
     sf->whale_argc = 0;
+    sf->whale_new_target = JS_UNDEFINED;
     if (!sf->arg_buf)
         return -1;
     sf->cur_func = js_dup(func_obj);
@@ -71131,6 +71140,13 @@ void JS_WhaleOpArityAt(const uint8_t *pc, int len, int pos,
      (op) == OP_put_field ||                            \
      (op) == OP_get_array_el ||                         \
      (op) == OP_put_array_el ||                         \
+     (op) == OP_in ||                                   \
+     (op) == OP_instanceof ||                           \
+     (op) == OP_get_super ||                            \
+     (op) == OP_get_super_value ||                      \
+     (op) == OP_to_propkey ||                           \
+     (op) == OP_to_propkey2 ||                          \
+     (op) == OP_init_ctor ||                            \
      (op) == OP_for_in_start ||                         \
      (op) == OP_for_in_next ||                          \
      (op) == OP_for_of_start ||                         \
@@ -71565,6 +71581,136 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
             whale_step_took(stack, 0);
             if (ret < 0)
                 return 0;
+        }
+        break;
+    /* `in` and `instanceof` are the two binary operators whose operands are not
+       value positions: the left one is a key or an instance, the right one is
+       always an object. Both helpers free their operands on the success path and
+       leave them alone on the failure path, so the cell that the helper freed is
+       written to undefined and the other is left for the generator's
+       JS_WhaleStepClear to release - exactly the interpreter's own contract. */
+    case OP_in:
+        sf->cur_pc = pc;
+        if (js_operator_in(ctx, stack + n_pop))
+            return 0;
+        whale_step_took(stack, 1);
+        break;
+    case OP_instanceof:
+        sf->cur_pc = pc;
+        if (js_operator_instanceof(ctx, stack + n_pop))
+            return 0;
+        whale_step_took(stack, 1);
+        break;
+    /* `super` is a prototype read: one operand in, one value out, in place. */
+    case OP_get_super:
+        {
+            JSValue proto;
+
+            sf->cur_pc = pc;
+            proto = JS_GetPrototype(ctx, stack[0]);
+            if (JS_IsException(proto))
+                return 0;
+            JS_FreeValue(ctx, stack[0]);
+            stack[0] = proto;
+        }
+        break;
+    /* `super.x` / `super[k]`: three operands in (this, home object, key), one
+       value out in cell 0. The key is converted first, then the lookup runs
+       against the home object with `this` as the receiver - the same order the
+       interpreter uses. On the failure path nothing is freed here: the
+       generator's JS_WhaleStepClear(n_pop) releases the whole operand range. */
+    case OP_get_super_value:
+        {
+            JSAtom atom;
+            JSValue val;
+
+            sf->cur_pc = pc;
+            atom = JS_ValueToAtom(ctx, stack[2]);
+            if (atom == JS_ATOM_NULL)
+                return 0;
+            val = JS_GetPropertyInternal(ctx, stack[1], atom, stack[0], false);
+            JS_FreeAtom(ctx, atom);
+            if (JS_IsException(val))
+                return 0;
+            JS_FreeValue(ctx, stack[0]);
+            JS_FreeValue(ctx, stack[1]);
+            JS_FreeValue(ctx, stack[2]);
+            whale_step_took(stack, 0);
+            whale_step_took(stack, 1);
+            whale_step_took(stack, 2);
+            stack[0] = val;
+        }
+        break;
+    /* The implicit constructor of a derived class: call the parent
+       constructor with this frame's own arguments and answer the object it
+       returned. Zero operands in, one out, so the in-place model holds
+       trivially.
+
+       The interpreter reads `new_target`, `argc` and `argv` from locals of
+       JS_CallInternal; this path reads the same three facts out of the frame
+       (sf->whale_new_target / whale_argc / whale_argv), which JS_CallInternal
+       already fills for the other prologue opcodes. */
+    case OP_init_ctor:
+        {
+            JSValue super, ret;
+
+            if (JS_IsUndefined(sf->whale_new_target)) {
+                JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+                return 0;
+            }
+            sf->cur_pc = pc;
+            super = JS_GetPrototype(ctx, sf->cur_func);
+            if (JS_IsException(super))
+                return 0;
+            ret = JS_CallConstructor2(ctx, super, sf->whale_new_target,
+                                      sf->whale_argc, sf->whale_argv);
+            JS_FreeValue(ctx, super);
+            if (JS_IsException(ret))
+                return 0;
+            stack[0] = ret;
+        }
+        break;
+    /* `to_propkey` is the conversion the parser emits in front of `in`, and
+       `to_propkey2` the one in front of a computed property write. Both are
+       in-place: the key cell is replaced and the receiver below it is left
+       alone. The fast path (int / string / symbol) keeps the cell as it is, so
+       only the slow path frees it - and it frees it itself. */
+    case OP_to_propkey:
+        {
+            uint32_t tag = JS_VALUE_GET_TAG(stack[0]);
+
+            if (tag != JS_TAG_INT && tag != JS_TAG_STRING && tag != JS_TAG_SYMBOL) {
+                JSValue key;
+
+                sf->cur_pc = pc;
+                key = JS_ToPropertyKey(ctx, stack[0]);
+                if (JS_IsException(key))
+                    return 0;
+                JS_FreeValue(ctx, stack[0]);
+                stack[0] = key;
+            }
+        }
+        break;
+    case OP_to_propkey2:
+        {
+            uint32_t tag;
+
+            /* the receiver is tested first, as the interpreter does */
+            if (JS_IsUndefined(stack[0]) || JS_IsNull(stack[0])) {
+                JS_ThrowTypeError(ctx, "value has no property");
+                return 0;
+            }
+            tag = JS_VALUE_GET_TAG(stack[1]);
+            if (tag != JS_TAG_INT && tag != JS_TAG_STRING && tag != JS_TAG_SYMBOL) {
+                JSValue key;
+
+                sf->cur_pc = pc;
+                key = JS_ToPropertyKey(ctx, stack[1]);
+                if (JS_IsException(key))
+                    return 0;
+                JS_FreeValue(ctx, stack[1]);
+                stack[1] = key;
+            }
         }
         break;
     /* The for-in / for-of iterator protocol: pure engine work on values that are

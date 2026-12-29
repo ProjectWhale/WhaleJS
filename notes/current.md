@@ -11124,3 +11124,57 @@ goto L11 ;
 **deopt 是转换失败时的正确出口，不是 bail。** 强转（`(double)slot`）在值是
 字符串时给垃圾数；bail 在值是数字时放弃整个函数。deopt 两头都对：数字走快
 路径，非数字重放整帧。
+
+
+## <293> 白名单缺口：`in` / `instanceof` / `get_super`（以及连带暴露的四个）
+
+`default:` 兜底失败（bail 17338）是 122 个用例里第二大类。`gosub`(8) / `eval`(3)
+是 control opcode，需要单独设计；其余的都是**纯白名单缺口**：opcode 既不是
+control，也不在 `WHALE_STEP_COVERED` 里，所以 `whale_step_emit` 在 7862 第一道门
+就拒绝，整个函数退回解释器。
+
+### 加进白名单的 opcode
+
+| opcode | 为什么能 step |
+|---|---|
+| `in` / `instanceof` | 2 pop 1 push 的二元运算，与 `lt`/`add` 同构。两个 helper 自己释放操作数，成功路径把被释放的格子写 undefined，另一个留给生成器的 `JS_WhaleStepClear` —— 就是解释器自己的契约 |
+| `get_super` | 一次原型读：1 进 1 出，原地替换 |
+| `get_super_value` | `super.x` / `super[k]`：3 进 1 出（this, home object, key），先转 key 再以 home object 查属性 |
+| `to_propkey` / `to_propkey2` | 解析器在 `in` 前和计算属性写前发出的转换。快路径（int/string/symbol）原地不动，慢路径自己释放旧值 |
+| `init_ctor` | 派生类的隐式构造函数。0 进 1 出 |
+
+`init_ctor` 需要 `new.target`，而解释器把它放在 `JS_CallInternal` 的局部变量里 ——
+step 路径看不到。所以 `JSStackFrame` 加 `whale_new_target`，`JS_CallInternal` /
+`whale_fast_call_impl` / `async_func_init` 三处填它。
+
+### 连带要改的两处
+
+1. **`whale_step_proto_op()`**（`src/whale_jit.c`）：step 的「操作数 1+ 必须是数值」
+   规则（7895）会拒绝 `in` 的右操作数（对象）、`instanceof` 的右操作数（构造器）、
+   `get_super_value` 的 home object、`to_propkey2` 的 key、`get_array_el` 的字符串
+   键。全部加进豁免表 —— 这些位置本来就不是「值位置」。
+2. **`whale_step_out_kind()`**：`get_super` / `get_super_value` / `to_propkey` /
+   `to_propkey2` / `init_ctor` 结果是任意 JSValue → kind 2（停靠槽）；
+   `in` / `instanceof` 结果是布尔 → kind 1。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译失败（122 用例） | 27 → **24**；bail 17338 里 `in`/`instanceof`/`get_super` 全部消失 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch（whalejs 列全跑） |
+| tests/whale 22 个 | 全过（新增 `jit-in-instanceof-super.js` 7 checks） |
+| 4 个 C 测试 | ok |
+
+### 教训
+
+**「白名单」有两道，不是一道。** 加进 `WHALE_STEP_COVERED` 只过了第一道门；
+`whale_step_proto_op()` 是第二道，它管的是「操作数能不能是对象」。只加前者，
+`in` 仍然被拒 —— 而且拒绝的理由（`REFUSE object in value position`）和真正的
+缺口（`REFUSE not-covered`）是两条不同的诊断，`WHALE_STEP_DBG=1` 能区分。
+
+**修掉一个 bail 会露出被它掩盖的下一个。** `in` 消失后 `to_propkey` 冒出 3 次
+（`[merge] pos=63 slot=0 prev=24 now=120 -> UNKNOWN`：两个 VAL 槽合并被降级成
+UNKNOWN，随后 `to_propkey` 拒绝 UNKNOWN）。这是 merge 的既有行为，不是本轮引入的
+回归，留给下一轮。
