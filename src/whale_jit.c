@@ -223,8 +223,8 @@ long long __fixsfdi(float);
    never opened - not from a package, not from a temp dir, not from
    thirdparty/tcc-runtime. */
 
-/* type lattice for the specialization pass */
-#define WHALE_JIT_MAX_SLOTS 64
+/* type lattice for the specialization pass. WHALE_JIT_MAX_SLOTS is in
+   whale_jit.h (the engine reads it too). */
 enum {
     WHALE_T_UNKNOWN = 0,
     WHALE_T_NUM = 1,  /* Number: held as double while specialized */
@@ -3882,12 +3882,8 @@ static uint8_t    *whale_vmat;    /* 1 = already forced into a variable */
    `whale_vname[sp] = nm` at sp >= 64 landed in whatever static followed,
    which is why a wrong answer appeared or vanished depending on the
    process's memory layout. */
-/* How many closure slots (get_var_ref indices) the generator tracks. The
-   opcode family is only `get_var_ref0..3` plus a 16-bit `get_var_ref`, so the
-   index space is the function's closure_var_count - which for a CommonJS module
-   wrapper is five, and for a nested closure can be more. Sized generously: the
-   per-entry cost is a few pointers of generator stack, not generated code. */
-#define WHALE_VR_MAX 16
+/* WHALE_VR_MAX lives in whale_jit.h now: the engine's var_ref helpers bound
+   `idx` by it too, so it has to be visible from both translation units. */
 #define WHALE_STACK_SLOTS (WHALE_JIT_MAX_SLOTS + WHALE_INLINE_EXTRA + 1)
 static int whale_vname[WHALE_STACK_SLOTS];  /* slot -> name number */
 /* Single-assignment constant locals: lo_c[d] means local d is a compile-time
@@ -8568,7 +8564,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             return 0;
         }
     }
-    if (stack_size < 0 || stack_size > WHALE_JIT_MAX_SLOTS) {
+    if (stack_size < 0 || stack_size > WHALE_JIT_MAX_STACK) {
         if (getenv("WHALE_JIT_DUMP"))
             fprintf(stderr, "[gen] refused: stack_size=%d\n", stack_size);
         return 0;

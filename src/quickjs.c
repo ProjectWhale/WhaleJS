@@ -3679,7 +3679,7 @@ int JS_WhaleVarRefGetNum(JSContext *ctx, void *var_refs, int idx, double *out)
     JSValue v;
 
     (void)ctx;
-    if (!var_refs || idx < 0 || idx >= 4)
+    if (!var_refs || idx < 0 || idx >= WHALE_VR_MAX)
         return 0;
     vr = (JSVarRef *)((void **)var_refs)[idx];
     if (!vr || !vr->pvalue)
@@ -3721,7 +3721,7 @@ int JS_WhaleVarRefCheck(JSContext *ctx, void *var_refs, int idx)
     JSVarRef *vr;
     JSFunctionBytecode *b = NULL;
 
-    if (!var_refs || idx < 0 || idx >= 4)
+    if (!var_refs || idx < 0 || idx >= WHALE_VR_MAX)
         return 1;
     vr = (JSVarRef *)((void **)var_refs)[idx];
     if (!vr || !vr->pvalue)
@@ -3750,7 +3750,7 @@ int JS_WhaleVarRefSetNum(JSContext *ctx, void *var_refs, int idx, double v)
 {
     JSVarRef *vr;
 
-    if (!var_refs || idx < 0 || idx >= 4)
+    if (!var_refs || idx < 0 || idx >= WHALE_VR_MAX)
         return 0;
     vr = (JSVarRef *)((void **)var_refs)[idx];
     if (!vr || !vr->pvalue)
@@ -3771,7 +3771,7 @@ int JS_WhaleVarRefSetVal(JSContext *ctx, void *var_refs, int idx, int slot)
     JSValue *slots = whale_frame_obj_slots(ctx);
     JSVarRef *vr;
 
-    if (!var_refs || idx < 0 || idx >= 4 || slot < 0 || slot >= WHALE_OBJ_SLOTS)
+    if (!var_refs || idx < 0 || idx >= WHALE_VR_MAX || slot < 0 || slot >= WHALE_OBJ_SLOTS)
         return 0;
     vr = (JSVarRef *)((void **)var_refs)[idx];
     if (!vr || !vr->pvalue)
@@ -4810,9 +4810,7 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
         return 0;
     vrs = fp->u.func.var_refs;
     /* fp->u.func.var_refs is the closure environment, sized by
-       function_bytecode->closure_var_count - so that is the bound, not 4.
-       The caller (the generator) only keeps four entries, so a wider closure
-       is refused there; this check just keeps the index inside the array. */
+       function_bytecode->closure_var_count - so that is the bound. */
     if (!vrs || idx < 0 || idx >= fp->u.func.function_bytecode->closure_var_count || !out)
         return 0;
     vr = vrs[idx];
@@ -4865,7 +4863,7 @@ JS_EXTERN JSValue *JS_WhaleVarRefPval(JSContext *ctx, void *var_refs, int idx)
     JSVarRef *vr;
 
     (void)ctx;
-    if (!vrs || idx < 0 || idx >= 4)
+    if (!vrs || idx < 0 || idx >= WHALE_VR_MAX)
         return NULL;
     vr = vrs[idx];
     if (!vr || !vr->pvalue)
@@ -4894,7 +4892,7 @@ int JS_WhaleVarRefIsFn(JSContext *ctx, void *var_refs, int idx, int expect_slot)
     JSVarRef *vr;
     JSValue v;
 
-    if (!vrs || idx < 0 || idx >= 4 || expect_slot < 0 ||
+    if (!vrs || idx < 0 || idx >= WHALE_VR_MAX || expect_slot < 0 ||
         expect_slot >= rt->whale_vr_expect_n)
         return 0;
     vr = vrs[idx];
@@ -10685,7 +10683,10 @@ int JS_WhaleVarRefGetObj(JSContext *ctx, void *var_refs, int idx, int slot)
     JSVarRef **vrs = (JSVarRef **)var_refs;
     JSVarRef *vr;
 
-    if (!vrs || idx < 0 || slot < 0 || slot >= WHALE_OBJ_SLOTS)
+    /* No upper bound used to be checked here at all. The generator only names
+       indices below closure_var_count, which the entry gate keeps under
+       WHALE_VR_MAX, so this is a safety net rather than a live limit. */
+    if (!vrs || idx < 0 || idx >= WHALE_VR_MAX || slot < 0 || slot >= WHALE_OBJ_SLOTS)
         return 0;
     vr = vrs[idx];
     if (!vr || !vr->pvalue)

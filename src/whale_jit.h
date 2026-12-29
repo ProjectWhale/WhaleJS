@@ -152,6 +152,32 @@ typedef struct JSWhaleFuncInfo {
 /* object-property inline-cache pairs the generated code can declare */
 #define WHALE_FIELD_CACHE 24
 
+/* The closure-slot index space the generator tracks: get_var_ref/put_var_ref
+   indices, bounded by the function's closure_var_count. Lives here because the
+   engine's var_ref helpers (JS_WhaleVarRefGetNum and friends) bound `idx` by
+   the same number - they used to hardcode 4, which refused every closure wider
+   than four captured names once the generator's own tables were raised past it. */
+#define WHALE_VR_MAX 64
+
+/* Locals the generator tracks. Every per-local table in whale_jit.c is this
+   wide, so a function past it is refused at the entry gate rather than writing
+   past the end of a static.
+
+   256 rather than 64: a minified bundle's outer function routinely has more
+   than 64 locals (the stress set's locals128.js has 130), and the tables are
+   small enough that quadrupling them costs nothing measurable - the widest is
+   whale_obj_atoms[SLOTS][WHALE_ATOM_MAX], 32 KiB at this size. */
+#define WHALE_JIT_MAX_SLOTS 256
+
+/* Operand-stack depth, a separate ceiling from the local count.
+
+   It cannot follow WHALE_JIT_MAX_SLOTS: `cur[state_len - 1]` carries the depth
+   in one byte of the snapshot, so stack_size + WHALE_INLINE_EXTRA has to stay
+   under 256 and there is no room to double again. A function with 130 locals
+   and a 20-deep stack is the common shape; one shared constant refused it on
+   the local count alone. */
+#define WHALE_JIT_MAX_STACK 128
+
 /* Unboxed struct slots. A slot whose observed shape set is settled holds its fields
    as plain doubles in the frame instead of a heap object with a shape: one load per
    field, no shape check, no tag branch, no pointer chase. The layout is the UNION of
