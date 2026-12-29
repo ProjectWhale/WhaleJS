@@ -1020,6 +1020,11 @@ int whale_deopt_count;     /* refusals seen before the entry was retired */
     uint32_t whale_ver_use[WHALE_VER_SLOTS];
     void *whale_ver_gen_entry;
     void *whale_ver_gen_tcc;
+    /* The generic version parks objects where the specialised one does not.
+       The frame block is reserved from the specialised version's need, so the
+       generic entry may only be selected when the frame really has the block
+       - reserving it for every function cost 30% on the pure-numeric cases. */
+    uint8_t whale_gen_needs_obj;
     uint32_t whale_ver_clock;
     uint32_t whale_ver_miss;    /* recent generic-fallback runs (re-JIT trigger) */
     uintptr_t whale_ver_miss_key;   /* arg-shape key of the last miss */
@@ -6008,7 +6013,11 @@ static void *whale_ver_pick(JSContext *ctx, JSFunctionBytecode *b,
     }
     b->whale_ver_miss++;
     b->whale_ver_miss_key = key;
-    if (b->whale_ver_gen_entry) {
+    /* The frame block is sized from whale_needs_obj, which the specialised
+       version sets and the generic one may not have. Selecting an entry that
+       parks objects into a frame that reserved none would overwrite var_refs
+       with JSValues. */
+    if (b->whale_ver_gen_entry && !(b->whale_gen_needs_obj && !b->whale_needs_obj)) {
         *is_gen = 1;
         return b->whale_ver_gen_entry;
     }
@@ -6333,25 +6342,28 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                    self reading gets it: the other reading depends on captured
                    state, which the numeric-leaf ABI has no room for. */
                 b->whale_nat_entry = JS_WhaleJitLastNatEntry();
-                /* Version table seed (notes <111>): when the function uses
-                   object slots, also compile the generic fallback now (same
-                   reading) - it is the pinned slot new shapes fall into, so
-                   a shape change costs a slow call, never a cliff to the
-                   interpreter. Pure-numeric functions skip it (no shapes to
-                   diversify, one version suffices). */
+                /* Version table seed (notes <111>): the pinned generic slot
+                   every shape falls into, so a shape change costs a slow call,
+                   never a cliff to the interpreter. Compiled for every
+                   function, not only the ones that park objects: the
+                   conservative version is the other half of the type-
+                   assumption pair, and a function that today takes numbers
+                   can be handed a string tomorrow. */
                 /* Speculative: either reading may be useless for a given
                    function (a caller of a captured helper has no meaningful
                    self reading; a recursive one has no arithmetic closure
                    reading). Kicking off the alternative compile below and
                    failing is expected behaviour, not a defect to report. */
                 JS_WhaleJitSpeculative(1);
-                if (objs1 > 0 && !b->whale_ver_gen_entry) {
+                if (!b->whale_ver_gen_entry) {
                     void *gentry = NULL, *ghandle = NULL;
 
                     info.generic = 1;
                     if (JS_WhaleJitCompileFunction(ctx, &info, &gentry, &ghandle)) {
                         b->whale_ver_gen_entry = gentry;
                         b->whale_ver_gen_tcc = ghandle;
+                        if (whale_gen_objs > 0)
+                            b->whale_gen_needs_obj = 1;
                     }
                     info.generic = 0;
                 }
