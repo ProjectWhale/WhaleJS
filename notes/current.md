@@ -11234,3 +11234,38 @@ site 数，而 site 数在 `wwx64_collect` 之后才定；在 `wwan_init` 里按
 **发布顺序 = 可见性的顺序。** 指令缓存同步必须在「入口可被读到」之前完成，
 否则别的线程看到一个能跳到还没同步的字节的 entry。锁的 acquire/release 只保证
 表指针的可见性，不保证代码字节的可见性。
+
+## <295> 保护页边界 + 基准门禁
+
+### tccrun 的 mprotect 范围按硬编码 4096 取整
+
+`src/tcc/tccrun.c` 的 `set_pages_executable`（非 Windows 分支）用
+`#define PAGESIZE 4096` 对齐 mprotect 的起止地址。arm64 主机跑 16 KiB 页
+（有的 64 KiB），按 4096 取整会让范围尾部仍然处于保护态 —— 第一个页之后的
+代码一执行就 fault。改成 `sysconf(_SC_PAGESIZE)`，取不到再退回 4096。
+
+### 基准门禁形同虚设
+
+两处：
+
+1. `.github/workflows/build.yml` 的基准步骤结尾有 `|| true` —— 退出码被吞掉。
+2. `perftest/main.js` 的校验用
+   `engines.map(e => (results[c][e] || {}).check).filter(v => v !== undefined)`，
+   **出错的格子（超时、没有结果行、非零退出）被 filter 掉**，于是「某个引擎
+   下这个用例挂了」变成「没有可比的值」→ 门禁通过。
+
+修法：去掉 `|| true`；出错的格子单独报 `CASE ERROR <case>: <engine>: <error>`
+并置 `failed`；`--engines=` 显式点名而 PATH 上找不到的引擎 exit 4（默认列表里
+的引擎仍然只是跳过 —— qjs 不是每台机器都装）。
+
+验证：`--engines=node,definitely_not_an_engine` → EXIT=4；默认 26 例 0 mismatch
+EXIT=0；压测 76 例 wrong=0；tests/whale 22 个全过；4 个 C 测试 ok。
+
+### 教训
+
+**「跳过」和「失败」必须是两件事。** 探测不到引擎（环境缺件）可以跳过；
+点名要的引擎找不到、或者用例跑挂了，都是失败。把两者都写成「没有值就不比」，
+门禁就只剩一个永远通过的形状。
+
+**平台常量不能假设。** 页大小是运行期查询的，不是编译期常量 —— 同一个二进制
+在 4 KiB 和 16 KiB 页的机器上都该正确。
