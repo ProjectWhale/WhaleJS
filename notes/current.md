@@ -11269,3 +11269,56 @@ EXIT=0；压测 76 例 wrong=0；tests/whale 22 个全过；4 个 C 测试 ok。
 
 **平台常量不能假设。** 页大小是运行期查询的，不是编译期常量 —— 同一个二进制
 在 4 KiB 和 16 KiB 页的机器上都该正确。
+
+## <296> 入口门上限：WHALE_VR_MAX 与 WHALE_JIT_MAX_SLOTS
+
+编译失败 24 次里最大的一类（21 次）是两个**纯表大小**的入口门：
+`closure_var_count > WHALE_VR_MAX`(16) 和 `var_count > WHALE_JIT_MAX_SLOTS`(64)。
+不是在生成器里撞上了什么语义缺口，是没进门就被拒了。
+
+### 改动
+
+| 常量 | 旧 | 新 | 位置 |
+|---|---|---|---|
+| `WHALE_VR_MAX` | 16 | **64** | 从 whale_jit.c 移到 whale_jit.h |
+| `WHALE_JIT_MAX_SLOTS` | 64 | **256** | whale_jit.h |
+| `WHALE_JIT_MAX_STACK` | — | **128**（新增） | whale_jit.h |
+
+### 两个必须跟着动的约束
+
+**1. 引擎侧六个 helper 把 `idx` 硬编码成 4。**
+`JS_WhaleVarRefGetNum/SetNum/SetVal/Check/Pval/IsFn` 全部写的是
+`idx >= 4`，而 `JS_WhaleVarRefGetObj` 连上界都没查。生成器的表扩到 64
+之后这些就是越界读 —— 所以 `WHALE_VR_MAX` 必须移到头文件，两边用同一个数。
+
+**2. 栈深不能跟着 locals 一起放大。**
+`cur[state_len - 1] = (uint8_t)sp` 把操作数栈深存进快照的一个字节里，
+所以 `stack_size + WHALE_INLINE_EXTRA` 必须 < 256。原来 locals 和栈深
+共用一个常量，locals 扩到 256 就会把栈深上限一起抬到 256 → 溢出。
+拆成两个：`WHALE_JIT_MAX_SLOTS`(locals) 和 `WHALE_JIT_MAX_STACK`(栈深)。
+
+`WHALE_VRFN_MAX`(15) 不受影响：VRFN 的索引编码在类型字节的高半字节里，
+只覆盖前 15 个闭包槽；超过的走通用 VAL 路径，函数照样编译。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译失败（122 用例） | 24 → **21** |
+| locals64 / locals128 | 现在能编译（之前被 var_count 门拒） |
+| jit-computed / jit-field-deopt | 不再被 closure_var_count 门拒 |
+| 压测 76 例 | `cases=76 ok=76 wrong=0 fallback=0` |
+| perftest 26 例 | 0 mismatch，EXIT=0 |
+| tests/whale 22 个 | 全过 |
+| 4 个 C 测试 | 全 ok |
+| check 值 | locals64=60618808、locals128=60746808，与 node 一致 |
+
+### 教训
+
+**上限不是一个数字，是一组要同步的约束。** `WHALE_JIT_MAX_SLOTS` 同时是
+locals 表的宽度和栈深的上限，而两者真正的瓶颈不同（表大小 vs 一个字节）。
+共用一个常量时，抬一个就会把另一个抬过它自己的硬约束。
+
+**表在生成器里，校验在引擎里。** `WHALE_VR_MAX` 原本只存在于 whale_jit.c，
+但同一个索引空间在 quickjs.c 的六个 helper 里被另一个写死的 4 卡着。
+扩表时必须把所有引用同一索引空间的地方一起改，否则就是越界读。
