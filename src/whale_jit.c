@@ -1703,6 +1703,21 @@ static int whale_int_exit;
 static int whale_int_g;
 static int whale_int_need_guard;
 static int whale_int_k_arg;
+/* Per-argument representation flags of the compilation in progress, or NULL.
+   A parameter that travels in an object slot is not a load of A<idx>: the
+   wrapper binds it into the slot and never writes An[idx], so emitting the
+   double variable reads uninitialised stack. The prologue, the peephole loader
+   and the loop recognisers ask this instead of assuming every used argument is
+   a double. Set once the flags are final, before any of them run. */
+static const uint8_t *whale_arg_objs;
+static const uint8_t *whale_arg_arrs;
+static const uint8_t *whale_arg_vals;
+
+static int whale_arg_in_slot(int i)
+{
+    return whale_arg_objs && i >= 0 &&
+           (whale_arg_objs[i] || whale_arg_arrs[i] || whale_arg_vals[i]);
+}
 /* Current loop-buffer depth (the WhaleLoop stack itself stays below with the
    other loop state). Needed here for the same mirror refusal: outside any
    loop the exit edge has boxed the mirror back, so a plain L read is right. */
@@ -1832,9 +1847,17 @@ static int whale_load_analyze(const JSWhaleFuncInfo *info, const uint8_t *pc, in
         }
     case OP_get_arg0: case OP_get_arg1: case OP_get_arg2: case OP_get_arg3:
     case OP_get_arg:
-        *kind_out = WLD_ARG;
-        *idx_out = (op == OP_get_arg) ? (int)whale_get_u16(pc + pos + 1) : op - OP_get_arg0;
-        return 1;
+        {
+            int ai = (op == OP_get_arg) ? (int)whale_get_u16(pc + pos + 1) : op - OP_get_arg0;
+
+            /* A parameter in an object slot is not the double A<ai>; there is
+               no such variable. Refuse so the switch path emits the slot read. */
+            if (whale_arg_in_slot(ai))
+                return 0;
+            *kind_out = WLD_ARG;
+            *idx_out = ai;
+            return 1;
+        }
     default:
         return 0;
     }
@@ -2830,6 +2853,10 @@ static int whale_loop_int_of(const uint8_t *pc, int len, int head, int back,
             } else {
                 return 0;
             }
+            /* The bound is read as the double A<k_arg>, which only exists for
+               an argument that does not travel in an object slot. */
+            if (whale_arg_in_slot(out->k_arg))
+                return 0;
             out->k = 0;
             out->need_guard = 1;
         }
@@ -3146,6 +3173,8 @@ static int whale_loop_count_of(const uint8_t *pc, int len, int head, int back,
             } else {
                 return 0;
             }
+            if (whale_arg_in_slot(out->k_arg))
+                return 0;
             out->k = 0;
         }
     }
@@ -3693,6 +3722,8 @@ static int whale_loop_memset_of(const uint8_t *pc, int len, int head, int back,
             } else {
                 return 0;
             }
+            if (whale_arg_in_slot(ka))
+                return 0;
             out->k_is_arg = 1;
             out->k_arg = ka;
             out->k = 0;
@@ -6791,22 +6822,22 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
                    (whale_type_is_num(tb) || _vb) &&                      \
                    (_va || whale_vmat[ia] || whale_vexpr[ia].len > 0) &&  \
                    (_vb || whale_vmat[ib] || whale_vexpr[ib].len > 0);    \
-        /* How many fresh object slots the arm below will take: both parked
-           reuse theirs, one parked + one double goes through BinopValNum and
-           takes none, and the general arm takes one per operand that is not
-           parked plus a result slot when the left side was not parked.
-           Asking for two while taking three handed out slot 15 and
-           WHALE_VAL_T(15) truncates. */                             \
-        int _need = (_va && _vb) ? 0                                          \
-                  : ((_va != _vb && !_ba && !_bb) ? 0                         \
-                     : (2 * (!_va) + (!_vb)));                                \
+        /* How many fresh object slots the arm below will take: one per operand
+           that is not parked, plus the result when the left side was not
+           parked. The result always gets a slot of its own: reusing the parked
+           operand's slot overwrote it, and a parked parameter is read more than
+           once - `fib(n-1)+fib(n-2)` computed `(n-1)-2` because the first
+           subtraction wrote its result into the argument's own slot. */      \
+        int _need = (_va && _vb) ? 1                                          \
+                  : ((_va != _vb && !_ba && !_bb) ? 1                         \
+                     : (2 * (!_va) + (!_vb) + 1));                            \
         ok = 0;                                                           \
         if (_okt && whale_objs + _need <= WHALE_CALL_BASE) {              \
             _fm = fold_mark();                                            \
             if (_va != _vb && !_ba && !_bb) {                             \
                 /* one parked, one double */                              \
                 _sa = _va ? WHALE_VAL_SLOT(ta) : WHALE_VAL_SLOT(tb);      \
-                _os = _sa;                                                \
+                _os = whale_objs++;                                       \
                 wk(JS_WK_IF); wt('('); wt('!');                           \
                 wt_id("JS_WhaleBinopValNum"); wt('('); wt_id("ctx");      \
                 wt(','); wt_int(op); wt(','); wt_int(_sa); wt(',');       \
@@ -6818,7 +6849,7 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
             } else {                                                      \
                 _sa = _va ? WHALE_VAL_SLOT(ta) : whale_objs++;            \
                 _sb = _vb ? WHALE_VAL_SLOT(tb) : whale_objs++;            \
-                _os = _va ? _sa : whale_objs++;                           \
+                _os = whale_objs++;                                       \
                 if (!_va) {                                               \
                     WHALE_BOX_OPERAND(_sa, ta, ia); wt(';');              \
                 }                                                         \
@@ -9345,7 +9376,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             args_val[i] = 0;
         if (args_written[i])
             args_val[i] = 1;
+        /* The conservative version makes no assumption about argument types:
+           every parameter travels as a JSValue in an object slot, so the entry
+           guard accepts anything and the body reads it through the generic
+           helpers. That is what lets an entry-guard refusal (deopt 4) re-run
+           the call on this version instead of dropping to the interpreter. */
+        if (whale_generic_mode && args_used[i])
+            args_val[i] = 1;
     }
+    whale_arg_objs = args_obj;
+    whale_arg_arrs = args_arr;
+    whale_arg_vals = args_val;
 
     /* A function with both `return;` and `return <value>` - the
        `function (err) { if (err) return; work(); }` callback shape. The emit
@@ -10437,7 +10478,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        so the pointer is fetched once per run rather than per element */
     /* op/on/oi are covered by the state block above */
     for (i = 0; i < arg_count; i++) {
-        if (args_used[i]) {
+        /* A parameter that travels in an object slot has no A<i>: the wrapper
+           binds it into the slot and never writes An[i]. */
+        if (args_used[i] && !whale_arg_in_slot(i)) {
             wk(JS_WK_DOUBLE); wt_slot("A", i); wt('='); wt_id("An"); wt('['); wt_int(i); wt(']'); wt(';');
         }
     }
@@ -17671,6 +17714,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         free(args_written);
     if (arg_obj_slot)
         free(arg_obj_slot);
+    whale_arg_objs = NULL;
+    whale_arg_arrs = NULL;
+    whale_arg_vals = NULL;
     if (loc_slot)
         free(loc_slot);
     if (loop_back)

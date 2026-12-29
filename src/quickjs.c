@@ -1025,6 +1025,13 @@ int whale_deopt_count;     /* refusals seen before the entry was retired */
        generic entry may only be selected when the frame really has the block
        - reserving it for every function cost 30% on the pure-numeric cases. */
     uint8_t whale_gen_needs_obj;
+    /* Entry-guard refusals (deopt 4) seen on the specialised entry. Every one
+       of them costs a full call on the conservative version after a wasted
+       specialised run. Past a small threshold the argument types are evidently
+       not the ones the specialised version was built for, so the conservative
+       entry is promoted to the main one and the specialised code stops being
+       tried. A single mismatched call never reaches it. */
+    uint16_t whale_gen_mismatch;
     uint32_t whale_ver_clock;
     uint32_t whale_ver_miss;    /* recent generic-fallback runs (re-JIT trigger) */
     uintptr_t whale_ver_miss_key;   /* arg-shape key of the last miss */
@@ -23955,6 +23962,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
            take them either, and the frame goes to the interpreter. */
         int whale_gen_tried = 0;
         int whale_force_gen = 0;
+        int whale_ran_gen = 0;
         /* Loan the object slots to the JIT by extending the frame's live range
            over them. While the generated code runs, GC marks arg_buf .. cur_sp,
            so cur_sp has to sit past the slots or an object parked in one is
@@ -24026,13 +24034,37 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                slots that version parks into - a frame sized for a numeric
                function has no room for them (the helper walks back
                WHALE_OBJ_SLOTS from var_refs). */
-            if (whale_deopt == 4 && !whale_gen_tried && b->whale_ver_gen_entry &&
-                (!b->whale_gen_needs_obj || whale_obj_n > 0)) {
-                whale_gen_tried = 1;
-                whale_force_gen = 1;
-                if (whale_dbg_env("WHALE_JIT_DUMP"))
-                    fprintf(stderr, "whale jit: entry guard refused the arguments, running the conservative version\n");
-                continue;
+            if (whale_deopt == 4 && !whale_gen_tried && b->whale_ver_gen_entry) {
+                if (b->whale_gen_needs_obj && whale_obj_n == 0) {
+                    /* The conservative version parks the arguments in object
+                       slots and this frame reserved none. Ask for them on the
+                       next call: the frame is one alloca sized before the
+                       compile ran, so it cannot grow now. One refusal costs one
+                       interpreted call, and every later mismatch runs compiled. */
+                    b->whale_needs_obj = 1;
+                } else {
+                    whale_gen_tried = 1;
+                    whale_force_gen = 1;
+                    whale_ran_gen = 1;
+                    /* A function whose argument types the specialised entry
+                       refuses call after call (`keyOf(r, "n")`) would pay a
+                       wasted specialised run on every call. Past a small
+                       threshold the conservative version becomes the main one.
+                       The counter is cleared by every successful specialised
+                       run below, so a function that is mostly numeric keeps its
+                       fast path. */
+                    if (++b->whale_gen_mismatch >= 8) {
+                        b->whale_jit_entry = b->whale_ver_gen_entry;
+                        b->whale_jit_tcc = b->whale_ver_gen_tcc;
+                        b->whale_ver_gen_entry = NULL;
+                        b->whale_ver_gen_tcc = NULL;
+                        b->whale_pure = 0;
+                        b->whale_gen_mismatch = 0;
+                    }
+                    if (whale_dbg_env("WHALE_JIT_DUMP"))
+                        fprintf(stderr, "whale jit: entry guard refused the arguments, running the conservative version\n");
+                    continue;
+                }
             }
             /* The reserved slots stay inside GC's range for the whole call
                when they were reserved, whatever whale_needs_obj says after the
@@ -24081,6 +24113,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 b->whale_jit_tried = 1;
             }
         } else {
+            /* A specialised run that went through: the argument types are the
+               ones this version was built for, so the mismatch streak is over.
+               Without this a function called mostly with numbers and now and
+               then with a string would accumulate refusals across its whole
+               life and lose the specialised entry. */
+            if (!whale_ran_gen)
+                b->whale_gen_mismatch = 0;
             if (unlikely(sf->var_ref_count != 0))
                 close_var_refs(rt, sf);
             for (pval = local_buf; pval < stack_buf; pval++)
