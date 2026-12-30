@@ -111,7 +111,7 @@ typedef struct JSWhaleFuncInfo {
    Borrowing them costs nothing at run time: the JIT keeps every intermediate
    value in C doubles and never uses the JS operand stack, which is the region
    these slots sit right behind. */
-#define WHALE_OBJ_SLOTS 76
+#define WHALE_OBJ_SLOTS 44
 /* The slots from WHALE_CALL_BASE up are the scratch a compiled call needs: the
    arguments have to sit in JSValues the collector can see for as long as the
    callee runs, and slots are the only such place the generated code has. Object
@@ -119,29 +119,36 @@ typedef struct JSWhaleFuncInfo {
    generator refuses a function that allocates past it.
  
    This used to be 20, which was wrong: everything below the base is named
-   through a type byte, and a type byte can only carry 15 slots (see
-   WHALE_OBJ_MAX). The base is now exactly that limit, so "below the base" and
-   "encodable" are the same set. The call scratch above it is spelled as plain
-   integer literals in the generated code and is unaffected. */
-#define WHALE_CALL_BASE 63
+   through a type word, and the word used to be one byte which could only carry
+   15 slots (see WHALE_OBJ_MAX). The base is now exactly that limit, so "below
+   the base" and "encodable" are the same set. The call scratch above it is
+   spelled as plain integer literals in the generated code and is unaffected.
+
+   The frame grew from 28 to 44 slots when the base went from 15 to 31: 44 is
+   31 encodable slots plus the same 13-slot call scratch. Each slot is a
+   JSValue, so the frame block goes from 448 to 704 bytes - paid per call, and
+   zeroed and released per call. That is why the base stops at 31 and not 63:
+   63 also clears the three slot-pool bails but measured objshape 228ms against
+   137ms, because every compiled frame reserves the slots whether it uses them
+   or not. */
+#define WHALE_CALL_BASE 31
 #define WHALE_CALL_SLOTS (WHALE_OBJ_SLOTS - WHALE_CALL_BASE)
 
-/* The highest object slot a *type byte* can name.
+/* The highest object slot a *type word* can name.
  *
- * WHALE_OBJ_T/VAL_T/ARR_T/STRUCT_T put the slot in the high nibble as slot+1
- * and the type in the low nibble, because cur[] is a uint8_t array that is
- * snapshotted at every jump target - a parallel slot array would need its own
- * snapshot handling. That leaves 4 bits: slots 0..14. Slot 15 encodes as
- * 0x08, which decodes back as slot -1; slot 19 encodes as 0x48, which decodes
- * as slot 3.
+ * WHALE_OBJ_T/VAL_T/ARR_T/STRUCT_T put the slot in the bits above the low
+ * nibble as slot+1 and the type in the low nibble, because cur[] is an array
+ * that is snapshotted at every jump target - a parallel slot array would need
+ * its own snapshot handling. The word used to be one byte, leaving 4 bits for
+ * the slot: 0..14, and slot 15 encoded as 0x08 which decoded back as slot -1.
+ * It is 16 bits now (whale_ty_t), so the payload is 12 bits and this limit is
+ * the frame budget rather than the encoding.
  *
- * The frame budget is 28 slots (raised from 12 for immutable_update), which is
- * fine for the frame - but only the first 15 are encodable, so WHALE_CALL_BASE
- * is pinned to that. A wrong slot number here is a read of somebody else's
- * slot: a silent wrong answer whose symptom moves with the memory layout, which
- * is what WhaleNode hit in esrap (a `node.type` read returning a number, so
- * `.includes` threw "not a function"). */
-#define WHALE_OBJ_MAX 63
+ * A wrong slot number here is a read of somebody else's slot: a silent wrong
+ * answer whose symptom moves with the memory layout, which is what WhaleNode
+ * hit in esrap (a `node.type` read returning a number, so `.includes` threw
+ * "not a function"). */
+#define WHALE_OBJ_MAX 31
 /* The two numbers are one invariant, so state it once: every slot that is
    written into a type byte is allocated below WHALE_CALL_BASE, and every slot
    below WHALE_CALL_BASE must be encodable. If either constant is ever raised
