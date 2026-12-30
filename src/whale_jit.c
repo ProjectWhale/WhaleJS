@@ -11631,6 +11631,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             for (q = 0; q < var_count; q++)
                 if (WHALE_IS_OBJLIKE(cur[q]) && WHALE_SLOT(cur[q]) + 1 > hi)
                     hi = WHALE_SLOT(cur[q]) + 1;
+            /* A local that has ever held a slot keeps it for the rest of the
+               function: loc_slot[] is never cleared, and a later assignment
+               writes back into it. Missing this let the cursor fall below a
+               slot the local still owns, so a fresh allocation could take that
+               number and the two values would overwrite each other. */
+            for (q = 0; q < var_count; q++)
+                if (loc_slot[q] >= 0 && loc_slot[q] + 1 > hi)
+                    hi = loc_slot[q] + 1;
             for (q = 0; q < sp; q++)
                 if (WHALE_IS_OBJLIKE(cur[var_count + q]) &&
                     WHALE_SLOT(cur[var_count + q]) + 1 > hi)
@@ -11646,6 +11654,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     hi = whale_str_vslot[q] + 1;
             if (whale_str_obj_slot >= 0 && whale_str_obj_slot + 1 > hi)
                 hi = whale_str_obj_slot + 1;
+            /* A catch slot holds the exception the handler will read, so it has
+               to survive the whole try body. It is named by whale_catch_slot[]
+               and by nothing in cur[], so without this the cursor could fall
+               below it and a fresh allocation would take the same number - the
+               throw path would then park the exception into a slot another
+               value is using. */
+            for (q = 0; q < whale_catch_depth; q++)
+                if (whale_catch_slot[q] + 1 > hi)
+                    hi = whale_catch_slot[q] + 1;
             if (whale_objs > whale_objs_hi)
                 whale_objs_hi = whale_objs;
             if (whale_objs > hi)
