@@ -656,6 +656,14 @@ static int whale_is_call_op(int op)
 {
     switch (op) {
     case OP_call: case OP_call0: case OP_call1: case OP_call2: case OP_call3:
+    /* A tail call takes its callee from the stack exactly the way a plain call
+       does - the only difference is that the result is the function's result.
+       Leaving it out here is not a missed optimisation: every caller of this
+       predicate asks "is the value a function", and the answer decides whether a
+       closure slot is parked as a value or read as a number. A captured helper
+       called in tail position was therefore read as a number and the whole
+       function refused at the call (`return opaque(g)`). */
+    case OP_tail_call:
     /* `new F(...)` takes its callee the same way a call does: the slot read just
        before it is a function, not a number. Leaving this out typed `Error` as a
        number, and `throw new Error(m)` then refused the whole function. */
@@ -806,6 +814,34 @@ static int whale_loc_fn_call_only(const uint8_t *pc, int len, int local)
    a call pays spill+reload per call for zero net gain. The ELS local-pin
    decision consults this per loop body; unlisted opcodes conservatively count
    as "has a call" (safe direction: less pinning, never wrong code). */
+/* Does this opcode *consume* a value as a number - an arithmetic, comparison,
+   bitwise or coercion operation that pops its operand?
+
+   This is a different question from whale_is_pure_num_op, which answers "is this
+   opcode numeric" for a whole family of purposes and therefore also lists
+   pushes, stores and control flow. Using that list to decide "does the value
+   this instruction pushes feed arithmetic" made every parameter read followed by
+   another push look numeric: `fn(i)` is `get_arg0 fn; get_loc1 i; call1`, and
+   `get_loc1` is on that list, so the callee was classified as a double and the
+   whole function was refused at the call. A push does not consume anything. */
+static int whale_is_num_consumer(int op)
+{
+    switch (op) {
+    case OP_add: case OP_sub: case OP_mul: case OP_div: case OP_mod:
+    case OP_lt: case OP_lte: case OP_gt: case OP_gte:
+    case OP_eq: case OP_neq: case OP_strict_eq: case OP_strict_neq:
+    case OP_neg: case OP_plus: case OP_not: case OP_lnot:
+    case OP_and: case OP_or: case OP_xor:
+    case OP_shl: case OP_shr: case OP_sar:
+    case OP_inc: case OP_dec: case OP_post_inc: case OP_post_dec:
+    case OP_is_undefined_or_null:
+    case OP_to_propkey: case OP_to_propkey2:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int whale_is_pure_num_op(int op)
 {
     switch (op) {
@@ -1042,8 +1078,7 @@ static int whale_feeds_numeric(const uint8_t *pc, int len, int pos, int sz)
     {
         int o = (int)pc[k];
 
-        if (whale_is_pure_num_op(o) || o == OP_add || o == OP_sub ||
-            o == OP_mul || o == OP_div || o == OP_mod)
+        if (whale_is_num_consumer(o))
             return 1;
     }
     /* `push_1; add`: the literal sits between the argument and the operator. */
@@ -1053,8 +1088,7 @@ static int whale_feeds_numeric(const uint8_t *pc, int len, int pos, int sz)
         if (s > 0 && k + s < len) {
             int o = (int)pc[k + s];
 
-            return whale_is_pure_num_op(o) || o == OP_add || o == OP_sub ||
-                   o == OP_mul || o == OP_div || o == OP_mod;
+            return whale_is_num_consumer(o);
         }
     }
     return 0;

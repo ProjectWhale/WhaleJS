@@ -11610,3 +11610,41 @@ whale_objs_hi = whale_objs;`，`whale_gen_objs` 和 `whale_gen_nat` 都看它。
 **这个 bug 在 HEAD 上就存在**（`/tmp/r1.js` 在 HEAD 也 SEGV），只是被
 gosub 的编译失败掩盖了：finally 的函数根本编译不过，就永远走不到 nat 入口。
 修好一个 bail 会**解锁**之前被挡住的路径，那些路径上的老 bug 才浮出来。
+
+## <304> 尾调用也是调用；「数值消费者」不是「数值操作」
+
+编译失败 13 → **6**，两处都是**谓词问错了问题**。
+
+### `whale_is_call_op` 漏了 `OP_tail_call`
+
+这个谓词回答「这个值是不是函数」，调用方据此决定闭包槽停成值还是读成数字。
+`whale_call_argc_at` 早就认识 `OP_tail_call`，但谓词本身没列它。
+于是 `return opaque(g)`（`get_var_ref0 opaque; get_loc0 g; tail_call`）里
+`opaque` 被读成数字，`tail_call` 的 arm 要求被调者是槽 → bail 16105。
+补一行 `case OP_tail_call:` 就完事 —— 尾调用和普通调用取被调者的方式一样，
+只有结果的处理不同。
+
+### `whale_feeds_numeric` 用了 `whale_is_pure_num_op`
+
+`whale_is_pure_num_op` 是一张「数值家族」的名单，为了别的用途它也列了
+**压栈、存值、控制流**（`get_loc1`、`put_loc0`、`goto`、`drop`、`return`）。
+拿它回答「这条指令是不是把我们的值当数字消费」就错了：压栈不消费任何东西。
+
+`fn(i)` 的字节码是 `get_arg0 fn; get_loc1 i; call1`。`get_loc1` 在名单里
+→ `whale_feeds_numeric` 返回 1 → `args_num[0] = 1` → 后面
+`if (args_num[i] && !args_written[i]) args_val[i] = 0;` 把
+`whale_feeds_call_as_callee` 刚设的 `args_val[0]` 抹掉 → `fn` 作为 double 参数
+→ `call1` 的被调者是 NUM → bail 16105。
+
+修法：新增 `whale_is_num_consumer`，只列**真的消费操作数**的运算
+（算术/比较/位运算/取负/自增/`to_propkey`），`whale_feeds_numeric` 用它。
+
+### 教训
+
+**一个谓词的名字就是它的契约，别拿它回答别的问题。** `is_pure_num_op` 里的
+"pure" 说的是「不产生副作用」，不是「消费一个数字操作数」。两者的差集正好是
+所有 push/store/control 指令 —— 而参数分类的每一个形状里都夹着 push。
+
+**「邻接检查」第二次栽在同一个坑里。** <301> 是四个 `whale_feeds_*` 只看下一条
+指令；这次还是。真正该问的是「这条指令**消费**了我们的值吗」，而
+`whale_consumes_value_at` 已经按栈深度走了窗口。
