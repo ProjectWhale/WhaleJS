@@ -733,6 +733,72 @@ static int whale_fn_arg_push(int op)
     return (n_pop == 0 && n_push == 1);
 }
 
+/* Is every read of `local` the callee of a call?
+
+   A function declaration is elided: `push_const M; fclosure; put_locN` becomes
+   nothing and the local is typed WHALE_T_FN, a type that carries no C variable
+   and can only be consumed by a call site. That is sound exactly while every
+   read of the local feeds a call - and whether it does is a property of the
+   whole body, not of the read. Checking it at the read site meant a single
+   non-call use (`return { m: g }`, `opaque(g)`, `return g`) threw the whole
+   function away; deciding it here instead makes the declaration emit the
+   closure as an ordinary value, which every consumer already handles. */
+static int whale_loc_fn_call_only(const uint8_t *pc, int len, int local)
+{
+    int pos;
+
+    for (pos = 0; pos < len; ) {
+        int op = (int)pc[pos];
+        int sz = whale_op_size_of(op);
+        int r = -1;
+
+        if (sz <= 0 || pos + sz > len)
+            return 0;
+        if (op >= OP_get_loc0 && op <= OP_get_loc3) {
+            r = op - OP_get_loc0;
+        } else if (op == OP_get_loc8) {
+            r = (int)pc[pos + 1];
+        } else if (op == OP_get_loc || op == OP_get_loc_check) {
+            r = (int)whale_get_u16(pc + pos + 1);
+        } else if (op == OP_get_loc0_loc1) {
+            /* pushes two values: which of them a call consumes is not a
+               question this walk can answer */
+            if (local == 0 || local == 1)
+                return 0;
+        } else if (op == OP_add_loc || op == OP_inc_loc || op == OP_dec_loc) {
+            if ((int)pc[pos + 1] == local)
+                return 0;   /* read as a number, never as a callee */
+        }
+        if (r == local) {
+            int nargs = 0, qpos = pos + sz, ok = 0;
+
+            while (qpos < len) {
+                int qop = (int)pc[qpos];
+                int qsz = whale_op_size_of(qop);
+
+                if (qsz <= 0)
+                    break;
+                if (qop >= OP_call0 && qop <= OP_call3) {
+                    ok = (qop - OP_call0 == nargs);
+                    break;
+                }
+                if (qop == OP_call) {
+                    ok = ((int)whale_get_u16(pc + qpos + 1) == nargs);
+                    break;
+                }
+                if (!whale_fn_arg_push(qop))
+                    break;
+                nargs++;
+                qpos += qsz;
+            }
+            if (!ok)
+                return 0;
+        }
+        pos += sz;
+    }
+    return 1;
+}
+
 /* Pure-numeric opcodes: the generator lowers them to C operators and plain
    variable traffic without calling any helper. Anything else (calls, field /
    array / global access, conversions that need ToInt32/fmod, throws, catches)
@@ -8887,7 +8953,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 int s5 = whale_op_size_of(pc[npos]);
                 int ln = (s5 > 0) ? whale_store_local(pc, len, npos, s5) : -1;
 
-                if (m >= 0 && ln >= 0 && ln < var_count)
+                if (m >= 0 && ln >= 0 && ln < var_count &&
+                    whale_loc_fn_call_only(pc, len, ln))
                     whale_loc_fn[ln] = m;
             }
         } else if (op == OP_object) {
@@ -11498,8 +11565,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                 /* The declaration shape: the store that follows is part of the
                    declaration, and both are elided - the local's own recorded
-                   callee stands in for the closure. */
-                if (ln >= 0) {
+                   callee stands in for the closure. Only when the pre-scan
+                   recorded one: it records only a local whose every read is a
+                   call target, and a declaration that is also used as a value
+                   has to build the closure like any other. */
+                if (ln >= 0 && whale_loc_fn[ln] >= 0) {
                     /* The store is skipped, not emitted - so it must not be a jump
                        target, or its label disappears and the unit fails to parse
                        with "label used but not defined". Same rule as the fused
@@ -14137,12 +14207,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        at its call site, so no C variable is needed.
 
                        That is only sound if every consumer of this type is a
-                       call site. Today it is - but that is a property of the
-                       consumers, not of this line, and it is exactly the
-                       assumption that broke OP_fclosure: an elided push is
-                       garbage the moment something reads it as a value. So
-                       check the one thing that makes the elision legal, rather
-                       than trusting the type to be consumed. */
+                       call site. The pre-scan decides it for the whole body
+                       (whale_loc_fn_call_only) and records the local only when
+                       it holds - a declaration that is also used as a value is
+                       built as an ordinary closure instead. The walk below is
+                       the same test at the read site, kept as a check: it is
+                       what the type's consumers rely on, so a body the pre-scan
+                       accepted and this walk refuses must not silently emit a
+                       type nothing can consume. */
                     int npos2 = pos + sz;
 
                     /* Only a call expands it. A store is NOT safe here even
