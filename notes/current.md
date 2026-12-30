@@ -11564,3 +11564,49 @@ tests/whale 23 个全过；4 个 C 测试 ok。
 **预扫描和发射两处必须同步。** 预扫描决定 prologue 要不要停槽
 （`var_ref_val[]`），发射决定这条读怎么走。只改发射 → 槽不存在（bail）；
 只改预扫描 → 停了槽但发射还读数字。两个判据要写成一模一样的表达式。
+
+## <302> finally 块（gosub / ret）
+
+`try { } finally { }` 的字节码是 `gosub L; ...; L: <finally 体>; ret`。
+解释器把返回地址当作一个 **JS int 压在操作数栈上**（quickjs.c:25259），
+`ret` 把它弹出来当 pc 用。生成器的值域里没有「一个 int 值」这种东西 ——
+所以每个 gosub 站点分配一个编译期 id，存进一个 C 变量 `_gs`，`ret` 按 id
+dispatch 回各自的返回点。栈深度照解释器走（gosub 压一个，ret 弹一个），
+因为 gosub 后面的 `drop` 是照那个深度写的。
+
+三处配套：
+
+- 预扫描把 gosub 的**目标**和**返回点**都记成跳转目标（两者都要 label）。
+- `ret` 是跳转类指令，`local_flush_all` 的名单里加上 `OP_gosub` / `OP_ret`，
+  否则循环里的 finally 不更新循环变量。
+- `OP_throw` 在有 handler 时要把待决异常搬进 catch 槽
+  （`JS_WhaleObjSlot(ctx, slot, JS_WhaleTakeException(ctx))`）。原来只
+  `goto L`，异常还挂在 ctx 上没被消费 —— 引擎会把函数的正常返回当成 throw。
+  调用抛出的路径一直是这么做的，`throw` 路径漏了。
+
+还有一处**独立**的 bug 被这次改动暴露出来，见 <303>。
+
+## <303> 对象槽游标会下降，帧大小必须看高水位
+
+`whale_objs` 是对象槽的分配游标。有一块「回收」逻辑（`whale_jit.c:11501`）
+在每条指令前把游标降回「仍被活值引用的最高槽 + 1」—— 因为栈上的值被 drop
+之后它引用的槽就没人用了。所以**游标可以下降**。
+
+而帧大小是 `whale_gen_objs = whale_objs`（最终游标），nat 入口的判据是
+`whale_gen_nat = whale_objs == 0`。一个函数在 try 体里停一个异常对象、
+结尾时游标又降回 0 → 判成「不需要对象槽」→ 帧里 `obj_slots` 一个都不留 →
+第一次调用（解释器路径）没事，**第二次调用走 nat 入口**时
+`JS_WhaleObjSlot` 写到 `var_refs` 之前的内存上 → SEGV。
+
+修法：加 `whale_objs_hi` 高水位，在回收块里 `if (whale_objs > whale_objs_hi)
+whale_objs_hi = whale_objs;`，`whale_gen_objs` 和 `whale_gen_nat` 都看它。
+
+### 教训
+
+**「游标最终值」不等于「峰值占用」。** 只要有任何回收/复用机制，最终值就
+只能说明「现在还剩多少」，不能说明「曾经用过多少」。帧大小、栈深度、
+寄存器需求这类**资源上界**必须单独记峰值，不能读游标。
+
+**这个 bug 在 HEAD 上就存在**（`/tmp/r1.js` 在 HEAD 也 SEGV），只是被
+gosub 的编译失败掩盖了：finally 的函数根本编译不过，就永远走不到 nat 入口。
+修好一个 bail 会**解锁**之前被挡住的路径，那些路径上的老 bug 才浮出来。

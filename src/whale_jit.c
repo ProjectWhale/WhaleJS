@@ -6270,6 +6270,12 @@ static int whale_gen_has_closure;
    it stood past WHALE_FIELD_CACHE and every later get_field in an inlined body
    fell back to the per-instruction step path. One counter, reset per compile. */
 int whale_objs;
+/* High-water mark of whale_objs over one compile. The cursor falls again when a
+   stack value that named a slot is dropped (see the reclaim block in
+   whale_jit_gen), so the final cursor says nothing about what the emitted code
+   needs: a function can park objects in a try body and end with the cursor back
+   at 0. The frame is sized from the mark, not the cursor. */
+int whale_objs_hi;
 int whale_fields;
 /* Does this function build an `arguments` object? The parser emits
    OP_special_object with ARGUMENTS / MAPPED_ARGUMENTS for that, and the object
@@ -8513,6 +8519,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        cache pairs. File-scope, shared with the inliner - see their declaration;
        reset here, which is what makes one compile independent of the last. */
     whale_objs = 0;
+    whale_objs_hi = 0;
     whale_fields = 0;
     int whale_objs_prev = 0;   /* WHALE_SLOT_DBG: slot cursor before the last op */
     int whale_has_call = 0; /* a call clobbers registers, so no pinning then */
@@ -8544,6 +8551,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        path left behind. */
     int whale_catch_slot[WHALE_CATCH_MAX];
     int whale_catch_depth = 0;
+    /* `gosub` sites: where the finally block is and where each returns to. The
+       interpreter carries the return address as a JS int on the operand stack - a
+       value this generator cannot hold - so each site gets a compile-time id and
+       the matching `ret` dispatches on it. */
+    int whale_gs_pos[WHALE_GS_MAX];
+    int whale_gs_tgt[WHALE_GS_MAX];
+    int whale_gs_ret[WHALE_GS_MAX];
+    int whale_gs_n = 0;
     /* every field access site in this function, as the offset the profile table is
        keyed by (opcode offset + 1). The candidate test is asked at the FUNCTION
        level - "was every field access here observed monomorphic" - rather than per
@@ -8852,6 +8867,27 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 fprintf(stderr, "[catch-tgt] pos=%d raw=%u tgt=%d\n",
                         pos, (unsigned)whale_get_u32(pc + pos + 1), ctgt);
             targets[ctgt] = 1;
+        } else if (op == OP_gosub) {
+            /* `gosub L` is a jump target too, and the instruction after it is the
+               return point the interpreter pushes as a JS int. The generator
+               cannot carry that int - the value domain is doubles and parked
+               slots - so each site gets an id and the matching `ret` dispatches
+               on it. Both the target and the return point need labels. */
+            int gtgt = pos + 1 + (int32_t)whale_get_u32(pc + pos + 1);
+            int gret = pos + sz;
+
+            if (whale_dbg_env("WHALE_OP_DBG"))
+                fprintf(stderr, "[gosub-tgt] pos=%d tgt=%d ret=%d\n", pos, gtgt, gret);
+            if (gtgt < 0 || gtgt > len || gret > len)
+                { whale_out_line = __LINE__; goto out; }
+            targets[gtgt] = 1;
+            targets[gret] = 1;
+            if (whale_gs_n < WHALE_GS_MAX) {
+                whale_gs_pos[whale_gs_n] = pos;
+                whale_gs_tgt[whale_gs_n] = gtgt;
+                whale_gs_ret[whale_gs_n] = gret;
+                whale_gs_n++;
+            }
         } else if (op >= OP_get_arg0 && op < OP_get_arg0 + 4) {
             int ai = op - OP_get_arg0;
 
@@ -10226,6 +10262,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        call, and those return numbers, so nothing reads it. Every statement here
        is one TinyCC spills, on every call. */
     wt_id("JSValue"); wt_id("_cref"); wt(';');
+    /* The gosub return id. A finally block is entered through a gosub from every
+       path that has to run it, and the interpreter's return address is a JS int
+       on the operand stack - a value this generator cannot carry. Each site gets
+       a compile-time id instead, and the matching `ret` dispatches on it. One
+       int, and only for a function that has a gosub at all. */
+    if (whale_gs_n > 0) {
+        wk(JS_WK_INT); wt_id("_gs"); wt(';');
+    }
     /* Closure-slot storage cells, fetched once in the prologue: get_var_ref
        and put_var_ref read and write through them directly. One per slot in
        the closure_var_count index space - see WHALE_VR_MAX. Declaring all of
@@ -10828,6 +10872,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         int dead_edge = unreachable;
         if (targets[pos])
             unreachable = 0;
+        /* The handler record is spent the moment the exception is delivered to
+           it: the interpreter pops the catch offset while unwinding (see the
+           exception path in JS_CallInternal). Leaving it on this compile-time
+           stack made a `throw` inside a handler jump back to that same handler
+           - the finally rethrow of `try/catch/finally` is `gosub; throw`, so
+           the throw went to its own handler, which ran the finally again and
+           came back to the throw: an endless loop. Only the top record is
+           popped: a lower one belongs to an enclosing handler that is still
+           active. */
+        if (whale_catch_depth > 0 && whale_catch_tgt[whale_catch_depth - 1] == pos)
+            whale_catch_depth--;
         /* A basic-block boundary: the value of every deferred local has to be in
            its variable again, because the code that reaches this point may not
            be the code that set the pending expression. A join also ends the
@@ -11416,7 +11471,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
            updated and the loop does not terminate. */
         if (op == OP_goto || op == OP_goto8 || op == OP_goto16 ||
             op == OP_if_false || op == OP_if_false8 ||
-            op == OP_if_true || op == OP_if_true8)
+            op == OP_if_true || op == OP_if_true8 ||
+            op == OP_gosub || op == OP_ret)
             local_flush_all(var_count);
 
         /* Every handler indexes cur[var_count + sp - k] for as many operands as
@@ -11492,6 +11548,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     hi = whale_str_vslot[q] + 1;
             if (whale_str_obj_slot >= 0 && whale_str_obj_slot + 1 > hi)
                 hi = whale_str_obj_slot + 1;
+            if (whale_objs > whale_objs_hi)
+                whale_objs_hi = whale_objs;
             if (whale_objs > hi)
                 whale_objs = hi;
         }
@@ -17145,6 +17203,82 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             }
             break;
 
+        /* ---- finally blocks ----------------------------------------------------
+           `gosub L` runs the finally body at L and comes back to the instruction
+           after the gosub; `ret` is the end of that body. The interpreter carries
+           the return address as a JS int on the operand stack, which is a value
+           this generator has no representation for - so each gosub site gets a
+           compile-time id in `_gs` and `ret` dispatches on it. The stack depth
+           still has to move the way the interpreter's does, because the bytecode
+           after a gosub (`drop`) was written against that: gosub pushes one, ret
+           pops one. */
+        case OP_gosub:
+            {
+                int gtgt = pos + 1 + (int32_t)whale_get_u32(pc + pos + 1);
+                int gret = pos + sz;
+                int gid = -1, k, fm;
+
+                if (gtgt < 0 || gtgt > len || gret > len)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                for (k = 0; k < whale_gs_n; k++)
+                    if (whale_gs_pos[k] == pos) { gid = k; break; }
+                if (gid < 0) {
+                    if (whale_gs_n >= WHALE_GS_MAX)
+                        { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                    gid = whale_gs_n;
+                    whale_gs_pos[gid] = pos;
+                    whale_gs_tgt[gid] = gtgt;
+                    whale_gs_ret[gid] = gret;
+                    whale_gs_n++;
+                }
+                fold_materialize_live(sp, cur, var_count);
+                whale_comma_close();
+                fm = fold_mark();
+                wt_id("_gs"); wt('='); wt_int(gid); wt(';');
+                wk(JS_WK_GOTO); wt_slot("L", gtgt); wt(';');
+                fold_commit(fm);
+                cur[var_count + sp] = WHALE_T_ICONST;
+                sp++;
+                if (!seen[gtgt]) {
+                    cur[state_len - 1] = (uint8_t)sp;
+                    seen[gtgt] = 1;
+                    memcpy(snap + (size_t)gtgt * state_len, cur, state_len);
+                }
+                /* The return point is reached after `ret` popped the address the
+                   interpreter pushed, so its depth is the one from before it. */
+                sp--;
+                if (!seen[gret]) {
+                    cur[state_len - 1] = (uint8_t)sp;
+                    seen[gret] = 1;
+                    memcpy(snap + (size_t)gret * state_len, cur, state_len);
+                }
+                unreachable = 1;
+            }
+            break;
+        case OP_ret:
+            {
+                int k, fm;
+
+                if (sp < 1)
+                    { WHALE_STEP_INSTEAD_OF_BAILING(); }
+                sp--;
+                fold_materialize_live(sp, cur, var_count);
+                whale_comma_close();
+                fm = fold_mark();
+                for (k = 0; k < whale_gs_n; k++) {
+                    wk(JS_WK_IF); wt('('); wt_id("_gs"); wt_op(JS_OP_EQ);
+                    wt_int(k); wt(')');
+                    wk(JS_WK_GOTO); wt_slot("L", whale_gs_ret[k]); wt(';');
+                }
+                /* No site matches: the id was never set by a gosub this unit
+                   emitted, so the frame cannot be continued. */
+                wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
+                wk(JS_WK_RETURN); wt_int(0); wt(';');
+                fold_commit(fm);
+                unreachable = 1;
+            }
+            break;
+
         /* ---- exceptions -------------------------------------------------------
            The handler is a compile-time stack: `catch` says where it goes and
            `nip_catch` says when it stops being active. Nothing here touches the
@@ -17255,7 +17389,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         fold_inline(sp - 1); wt(')'); wt(')'); wt(';');
                     }
                     if (tgt >= 0) {
-                        /* a handler is open: the exception continues there */
+                        /* a handler is open: the exception continues there. The
+                           handler reads the thrown value out of its catch slot,
+                           so it has to be moved there - JS_WhaleThrow only leaves
+                           it pending in ctx, and a pending exception that the
+                           frame never consumes makes the engine treat the
+                           function's normal return as a throw. The call-throw
+                           path below does the same two steps. */
+                        wt_id("JS_WhaleObjSlot"); wt('('); wt_id("ctx"); wt(',');
+                        wt_int(whale_catch_slot[whale_catch_depth - 1]); wt(',');
+                        wt_id("JS_WhaleTakeException"); wt('('); wt_id("ctx"); wt(')');
+                        wt(')'); wt(';');
                         wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                     } else {
                         /* Nothing catches it in this function, so it leaves the way
@@ -17500,7 +17644,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        no room for. fib is the shape this is for - `fib(n-1) + fib(n-2)` used
        to take the full wrapper (unbox, self-check, core, box) on every one of
        its ~390k calls. */
-    whale_gen_nat = whale_objs == 0 &&
+    whale_gen_nat = whale_objs_hi == 0 &&
                     var_ref_val[0] == 0 && var_ref_val[1] == 0 &&
                     var_ref_val[2] == 0 && var_ref_val[3] == 0 &&
                     !whale_ret_obj && ret_is_bool != 1 && !whale_has_array &&
@@ -17749,7 +17893,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     /* hand the linearised stream to the parser */
     JS_WhaleTokCommit(go_tok, go_num, go_len);
     ret = 1; /* every opcode lowered successfully */
-    whale_gen_objs = whale_objs;
+    if (whale_objs > whale_objs_hi)
+        whale_objs_hi = whale_objs;
+    whale_gen_objs = whale_objs_hi;
   out:
     if (!ret && whale_dbg_env("WHALE_JIT_DUMP")) {
         int bad = (pos < len) ? pc[pos] : -1;

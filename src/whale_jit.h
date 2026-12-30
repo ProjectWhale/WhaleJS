@@ -219,6 +219,12 @@ typedef struct JSWhaleFuncInfo {
    others: past it, `catch` makes the function give up rather than mis-track. */
 #define WHALE_CATCH_MAX 16
 
+/* `gosub` sites the generator lowers. A finally block is entered through a
+   gosub from every path that has to run it, and each site needs its own return
+   point, so the table is sized for a handful of finally blocks per function.
+   Past it the function gives up rather than mis-track. */
+#define WHALE_GS_MAX 16
+
 /* Compile one function. Returns 1 and fills entry_out/handle_out on success;
    the caller owns both, and releases the handle with JS_WhaleJitRelease(). */
 int  JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
