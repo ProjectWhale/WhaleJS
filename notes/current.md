@@ -11501,3 +11501,30 @@ whale_jit.c:736）。只有该局部变量的每次读取都是 call 目标时�
 在读取处逐个检查，第一个非 X 的用法就把整个函数判死；在声明处一次性检查，
 不满足时退回普通表示，所有消费者自然都对。前者是「守卫」思维，后者是「分类」
 思维 —— 类型推断的每一处都该问：这个决定的粒度是使用点还是定义点？
+
+## <300> 常量池里的非数值条目也停成槽
+
+`push_const` / `push_const8` 的 arm 里只处理 `JS_TAG_FUNCTION_BYTECODE`
+（类定义的 ctor，一个指针而不是可调用对象），其余非 int/float64 的 tag
+直接 `WHALE_STEP_INSTEAD_OF_BAILING()` —— 一个字符串常量就让整个函数
+退回解释器。
+
+而物化的机制已经在那儿了：`JS_WhaleCpoolValue(ctx, idx, slot)` 用
+`js_dup(b->cpool[idx])` 把条目复制进对象槽，**任何 tag 都行**（quickjs.c:4220）。
+所以把 `if (ct == JS_TAG_FUNCTION_BYTECODE)` 换成
+`if (ct != JS_TAG_INT && !JS_TAG_IS_FLOAT64(ct))`，同一个物化路径覆盖
+字符串 / bigint / 对象，消费方拿到的是一个不透明的 VAL 槽，自己决定怎么用。
+
+验证：`tests/whale/jit-fuse-label.js` 不再失败（它唯一的 bail 就是这行）；
+编译失败 19 → **18**（125 用例普查）；压测 76 例 wrong=0；perftest 26 例
+0 mismatch；tests/whale 23 个全过；4 个 C 测试 ok。
+
+### 教训
+
+**「非数值」不是一个类别，是一堆类别。** 把「不是 int/float」写成一个拒绝条件，
+等于说「只有数字能进常量池」—— 但常量池本来就装字符串、bigint、函数字节码。
+判断该问的是「这个值有没有 double 表示」，没有就停槽，而不是「它是不是数字」。
+
+**已有的物化 helper 往往已经通用了。** `JS_WhaleCpoolValue` 从一开始就是
+`js_dup` 任意 cpool 条目；限制只在上层的 `if` 条件里。先读 helper 的实现，
+再决定要不要扩展它 —— 这里一行都不用加。
