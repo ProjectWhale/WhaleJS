@@ -11671,11 +11671,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     { WHALE_STEP_INSTEAD_OF_BAILING(); }
                 c = info->cpool[idx];
                 ct = JS_VALUE_GET_TAG(c);
-                if (ct == JS_TAG_FUNCTION_BYTECODE) {
-                    /* A class definition starts `undefined; push_const8 ctor;
-                       define_class`, and the entry is a function bytecode
-                       pointer, not a callable JS object. Park it as an opaque
-                       value and let define_class consume it. */
+                if (ct != JS_TAG_INT && !JS_TAG_IS_FLOAT64(ct)) {
+                    /* Every other tag - a class's function bytecode (a
+                       `push_const8 ctor; define_class` entry, which is a
+                       pointer and not a callable object), a string, a bigint,
+                       an object - has no double to fold, so it is parked in an
+                       object slot as an opaque value and the consumer decides
+                       what to do with it. Refusing here is what kept every
+                       function that mentions a string constant interpreted. */
                     int os;
 
                     if (whale_objs >= WHALE_CALL_BASE)
@@ -11695,8 +11698,6 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     sp++;
                     break;
                 }
-                if (ct != JS_TAG_INT && !JS_TAG_IS_FLOAT64(ct))
-                    { WHALE_STEP_INSTEAD_OF_BAILING(); } /* strings / bigints / objects: not our shape */
                 fm = fold_mark();
                 if (ct == JS_TAG_INT)
                     wt_int((int)JS_VALUE_GET_INT(c));
