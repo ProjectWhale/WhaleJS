@@ -11757,3 +11757,46 @@ VAL。5 个测试用例当场算错答案（`jit-big-frame` 的 merged props、
 验证：只改编码、不动上限时**行为完全不变**（编译失败 4 次、压测 76 例、
 perftest 26 例、tests/whale 24 个全部与 node 一致）。这一步先单独提交，
 把「截断点都改对了」这件事和「提上限」分开验。
+
+## <309> 槽池上限从 15 提到 63
+
+`WHALE_CALL_BASE` 15 → 63，`WHALE_OBJ_MAX` 63，`WHALE_OBJ_SLOTS` 28 → 76
+（63 个可编码槽 + 原来那 13 个调用暂存槽）。编译失败 4 → **2**：
+`jit-big-frame` 的 3 次槽池满全部消失。
+
+### 一处配套修：`whale_op_uses_value` 不管 call 的实参位置
+
+`whale_consumes_value_at` 的窗口走到 `OP_call*` 时问 `whale_op_uses_value`，
+而那个函数只认「属性访问/存值/返回」这些 opcode，**调用本身没有条目**。
+所以 `_c(rd.superClass)`（`get_loc0 rd; get_field superClass; call1`）里
+`rd.superClass` 被判成「数值消费者」，走了 `JS_WhaleObjValueNum` 的数值路径 ——
+它是数组，`JS_WhaleObjValueNum` 返回 0 并 deopt，重跑时那个 `it.s()` 的副作用
+已经发生，答案就错了（`TypeError: x` 来自 `_c` 的 `if (!t) throw`）。
+
+修法：在窗口里按**操作数组的位置**判断 —— `idx == 0` 是被调者（由 call 自己
+检查 `WHALE_T_SELF` / `WHALE_T_FN`），`idx >= 1` 是实参，实参要作为 JSValue
+传给引擎，必须停槽。
+
+**教训**：「这个值被谁消费」的窗口走到 call 时必须区分**被调者**和**实参** ——
+它们对类型的要求正好相反（被调者要 `SELF`/`FN`/槽，实参要槽或数字）。
+
+### 教训
+
+**`WHALE_CALL_BASE` 不是帧预算，是编码上限。** 它当初被钉在 15 是因为
+类型字只有一个字节、高 4 位装槽号。<308> 把字扩到 16 位之后，这个上限
+和帧预算才解耦 —— 现在它是「63 个可编码槽」的预算选择，而不是编码的硬墙。
+
+**提上限会把之前被 bail 挡住的路径解锁**，那些路径上的老 bug 才浮出来。
+这次解锁出来两个：`OP_catch` 的 `fold_set`（tokerr，仍回退解释器，答案正确）、
+以及 call 实参位置（已修，答案错）。**提上限之后必须逐例对答案**，
+不能只看「编译失败数降了」。
+
+### 仍遗留
+
+- `OP_catch` 的 `fold_set` 把含 `;` 的整段语句登记成栈格的值，
+  `fold_materialize` 会把它包进括号 → `jit-big-frame` 打出 tokerr 并回退。
+  答案正确，但噪声在 stderr 上。改成 `fold_commit` + 清空 vexpr 会让该函数
+  编译成功，然后撞上上面那个 call 实参的 bug（已修），但还会撞到别的；
+  所以暂时保留回退。
+- `jit-lexical` 的 `eval`（`whale_step_is_control` 把它当 control opcode，
+  且 `WHALE_STEP_COVERED` 不含它）。

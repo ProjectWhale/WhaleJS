@@ -111,7 +111,7 @@ typedef struct JSWhaleFuncInfo {
    Borrowing them costs nothing at run time: the JIT keeps every intermediate
    value in C doubles and never uses the JS operand stack, which is the region
    these slots sit right behind. */
-#define WHALE_OBJ_SLOTS 28
+#define WHALE_OBJ_SLOTS 76
 /* The slots from WHALE_CALL_BASE up are the scratch a compiled call needs: the
    arguments have to sit in JSValues the collector can see for as long as the
    callee runs, and slots are the only such place the generated code has. Object
@@ -123,7 +123,7 @@ typedef struct JSWhaleFuncInfo {
    WHALE_OBJ_MAX). The base is now exactly that limit, so "below the base" and
    "encodable" are the same set. The call scratch above it is spelled as plain
    integer literals in the generated code and is unaffected. */
-#define WHALE_CALL_BASE 15
+#define WHALE_CALL_BASE 63
 #define WHALE_CALL_SLOTS (WHALE_OBJ_SLOTS - WHALE_CALL_BASE)
 
 /* The highest object slot a *type byte* can name.
@@ -141,7 +141,7 @@ typedef struct JSWhaleFuncInfo {
  * slot: a silent wrong answer whose symptom moves with the memory layout, which
  * is what WhaleNode hit in esrap (a `node.type` read returning a number, so
  * `.includes` threw "not a function"). */
-#define WHALE_OBJ_MAX 15
+#define WHALE_OBJ_MAX 63
 /* The two numbers are one invariant, so state it once: every slot that is
    written into a type byte is allocated below WHALE_CALL_BASE, and every slot
    below WHALE_CALL_BASE must be encodable. If either constant is ever raised

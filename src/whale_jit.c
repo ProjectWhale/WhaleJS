@@ -1060,8 +1060,25 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
         JS_WhaleOpArityAt(pc, len, k, &n_pop, &n_push);
         if (n_pop < 0 || n_push < 0)
             return 2;
-        if (above < n_pop)
-            return whale_op_uses_value(op, n_pop - 1 - above);
+        if (above < n_pop) {
+            /* idx counts from the bottom of the operand group: for a call, 0 is
+               the callee and 1.. are its arguments. An argument is handed to the
+               engine as a JSValue, so a value the walk reaches in that position
+               has to be parked - the numeric arm would call
+               JS_WhaleObjValueNum on it and deopt after committing whatever this
+               run already wrote. `_c(rd.superClass)` is that shape:
+               get_var_ref0 _c; get_loc0 rd; get_field superClass; call1.
+               The callee is not decided here: it is checked against
+               WHALE_T_SELF / WHALE_T_FN at the call itself. */
+            int idx = n_pop - 1 - above;
+
+            if (idx >= 1 &&
+                (op == OP_call || (op >= OP_call0 && op <= OP_call3) ||
+                 op == OP_tail_call || op == OP_call_method ||
+                 op == OP_tail_call_method || op == OP_call_constructor))
+                return 1;
+            return whale_op_uses_value(op, idx);
+        }
         if (whale_ends_block(op))
             return 2;       /* it crosses an edge nothing here can follow */
         above += n_push - n_pop;
