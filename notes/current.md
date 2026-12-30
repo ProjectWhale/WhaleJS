@@ -11728,3 +11728,32 @@ VAL。5 个测试用例当场算错答案（`jit-big-frame` 的 merged props、
 
 **教训**：槽号不是「内存地址」，是**类型身份**的一部分。凡是参与类型合并的
 编号，都不能回收再分配 —— 除非合并规则也跟着改。
+
+## <308> 槽号编码从 8 位扩到 16 位
+
+`cur[]` 的每个元素是「类型 + 槽号」：低 4 位类型、高 4 位 slot+1。
+因为只有高 4 位可用，可编码槽号只有 0..14 —— `WHALE_CALL_BASE = 15`
+就是这条编码上限，不是帧预算。`_loop`（jit-big-frame）要 16 个槽就满了。
+
+改法：新增 `typedef uint16_t whale_ty_t`，所有编码宏的 `(uint8_t)` 换成
+`(whale_ty_t)`。**解码一个字都不用改** —— 低 4 位仍是类型，`>> 4` 仍是槽号，
+只是不再截断。
+
+要跟着改的三类：
+
+1. **载体**：`cur` / `snap` / `whale_rot_saved` 从 `uint8_t*` 到 `whale_ty_t*`；
+   `whale_inline_argt[]`、`ctyp[]`、`sv`/`cv`/`hv`/`bv`/`tk` 同理；
+   7 个函数的签名（`whale_load_analyze` / `fold_materialize_live` /
+   `whale_inline_body` / `whale_fuse_probe` / `whale_fuse_emit` /
+   `whale_step_emit` / `whale_backedge_convert`）。
+2. **`state_len` 的单位**：它一直是「元素数」，之前恰好等于字节数。
+   3 处 `calloc` 和 15 处 `memcpy` 现在都要乘 `sizeof(whale_ty_t)`。
+   这是最容易漏的 —— 漏一处就是只拷一半。
+3. **27 处 `(uint8_t)` 写回**：`cur[x] = (uint8_t)t` 每一处都是截断点。
+
+另外 `whale_plain_slots` 是 `unsigned` 位图，槽号到 32 就是 UB（`1u << 32`），
+改成 `uint64_t` + `1ull <<`。
+
+验证：只改编码、不动上限时**行为完全不变**（编译失败 4 次、压测 76 例、
+perftest 26 例、tests/whale 24 个全部与 node 一致）。这一步先单独提交，
+把「截断点都改对了」这件事和「提上限」分开验。

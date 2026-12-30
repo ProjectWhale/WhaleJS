@@ -267,24 +267,29 @@ enum {
 
 /* The object slot a type carries, packed into the same byte as the type.
 
-   cur[] is uint8_t and is snapshotted at every jump target, so an object's slot
-   number has to travel with its type rather than in a parallel array that would
-   need its own snapshot handling. The low nibble holds the type, the high nibble
-   the slot + 1 - which caps WHALE_OBJ_SLOTS at 15 and costs nothing, because an
-   object's byte never equals WHALE_T_NUM/BOOL/SELF, so every existing type check
-   rejects it automatically. */
-#define WHALE_OBJ_T(slot)  ((uint8_t)(WHALE_T_OBJ | (((slot) + 1) << 4)))
+   cur[] is snapshotted at every jump target, so an object's slot number has to
+   travel with its type rather than in a parallel array that would need its own
+   snapshot handling. The low nibble holds the type, the rest the slot + 1 - so
+   every decoder stays a shift and a mask, and an object's word never equals
+   WHALE_T_NUM/BOOL/SELF, so every existing type check rejects it automatically.
+
+   The word used to be one byte, which left 4 bits for the slot and capped the
+   encodable slots at 15. That cap is what refused `_loop` in jit-big-frame: it
+   needed 16 slots. The runtime frame's slot count has nothing to do with this
+   encoding - only the *type word* was small. */
+typedef uint16_t whale_ty_t;
+#define WHALE_OBJ_T(slot)  ((whale_ty_t)(WHALE_T_OBJ | (((slot) + 1) << 4)))
 #define WHALE_IS_OBJ(t)    (((t) & 0x0f) == WHALE_T_OBJ)
 #define WHALE_OBJ_SLOT(t)  ((int)((t) >> 4) - 1)
 /* a packed array carries its slot the same way an object does */
-#define WHALE_ARR_T(slot)  ((uint8_t)(WHALE_T_ARR | (((slot) + 1) << 4)))
+#define WHALE_ARR_T(slot)  ((whale_ty_t)(WHALE_T_ARR | (((slot) + 1) << 4)))
 #define WHALE_IS_ARR(t)    (((t) & 0x0f) == WHALE_T_ARR)
 /* an arbitrary JSValue parked in a slot, named the same way as an object's */
-#define WHALE_VAL_T(slot)  ((uint8_t)(WHALE_T_VAL | (((slot) + 1) << 4)))
+#define WHALE_VAL_T(slot)  ((whale_ty_t)(WHALE_T_VAL | (((slot) + 1) << 4)))
 #define WHALE_IS_VAL(t)    (((t) & 0x0f) == WHALE_T_VAL)
 #define WHALE_VAL_SLOT(t)  ((int)((t) >> 4) - 1)
 /* an unboxed struct: the same slot numbering, a different thing living in it */
-#define WHALE_STRUCT_T(slot) ((uint8_t)(WHALE_T_STRUCT | (((slot) + 1) << 4)))
+#define WHALE_STRUCT_T(slot) ((whale_ty_t)(WHALE_T_STRUCT | (((slot) + 1) << 4)))
 #define WHALE_IS_STRUCT(t)   (((t) & 0x0f) == WHALE_T_STRUCT)
 #define WHALE_STRUCT_SLOT(t) ((int)((t) >> 4) - 1)
 /* a closure slot resolved to a function at compile time: the byte carries the
@@ -295,7 +300,7 @@ enum {
    `_p<n>` cells, which are named by an index that does not have to fit in a
    type byte. */
 #define WHALE_VRFN_MAX 15
-#define WHALE_VRFN_T(idx)  ((uint8_t)(WHALE_T_VRFN | (((idx) + 1) << 4)))
+#define WHALE_VRFN_T(idx)  ((whale_ty_t)(WHALE_T_VRFN | (((idx) + 1) << 4)))
 #define WHALE_IS_VRFN(t)   (((t) & 0x0f) == WHALE_T_VRFN)
 #define WHALE_VRFN_IDX(t)  ((int)((t) >> 4) - 1)
 
@@ -1907,7 +1912,7 @@ static int whale_loc_read_refused(int idx, int var_count, const uint8_t *loc_c)
 }
 
 /* Decide what this load means. Returns 0 if it is not a simple load. */
-static int whale_load_analyze(const JSWhaleFuncInfo *info, const uint8_t *pc, int pos, const uint8_t *cur,
+static int whale_load_analyze(const JSWhaleFuncInfo *info, const uint8_t *pc, int pos, const whale_ty_t *cur,
                               int var_count, const uint8_t *loc_c, const double *loc_cv,
                               int *len_out, int *type_out, int *kind_out, int *idx_out, double *cval_out)
 {
@@ -4486,7 +4491,7 @@ static void whale_emit_deopt_why(int code)
    cannot have been built for, and the reason this is a guard and not a cast.
    Anything else (a laid-out struct, whose storage is the frame columns and not
    a value at all) has no conversion and still refuses. */
-static int whale_backedge_convert(int k, uint8_t head, uint8_t back)
+static int whale_backedge_convert(int k, whale_ty_t head, whale_ty_t back)
 {
     int fm;
 
@@ -6016,12 +6021,12 @@ static int whale_range_local(int off, int len)
     return -1;
 }
 
-static void fold_materialize_live(int n, const uint8_t *cur, int var_count)
+static void fold_materialize_live(int n, const whale_ty_t *cur, int var_count)
 {
     int k;
 
     for (k = 0; k < n && k < WHALE_JIT_MAX_SLOTS; k++) {
-        uint8_t tk = cur[var_count + k];
+        whale_ty_t tk = cur[var_count + k];
         int canon = WHALE_CANON_BASE + k;
         int mark;
 
@@ -6319,7 +6324,7 @@ static const JSWhaleFuncInfo *whale_gen_info;
    The snapshot is also what a refused body puts back: the call site truncates
    the tokens and falls back to the general call path, which re-reads those same
    slots - un-restored, it would box an object argument as a number. */
-static uint8_t whale_inline_argt[4];
+static whale_ty_t whale_inline_argt[4];
 static WhaleVExpr whale_inline_argexpr[4];
 static uint8_t whale_inline_argmat[4];
 static int whale_inline_argname[4];
@@ -6475,9 +6480,9 @@ static int whale_slot_col(int os, int atom);
 static void whale_slot_register(int os, int base, int n, const int *atoms);
 static void wt_col(int k);
 static int whale_fuse_probe(const JSWhaleFuncInfo *callee, const uint8_t *cpc,
-                            int clen, uint8_t *cur, int var_count, int sp,
+                            int clen, whale_ty_t *cur, int var_count, int sp,
                             int argc, int vidx);
-static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
+static int whale_inline_body(const JSWhaleFuncInfo *callee, whale_ty_t *cur,
                              int var_count, int stack_size, int arg_base)
 {
     const uint8_t *pc = callee->byte_code;
@@ -6607,7 +6612,7 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
                 /* The snapshot is a whole WhaleVExpr, inv included: a literal or
                    argument at the call site stays loop-invariant in the body. */
                 fold_set(sp, fm, whale_inline_argexpr[a].inv);
-                cur[var_count + sp] = (uint8_t)t;
+                cur[var_count + sp] = (whale_ty_t)t;
                 sp++;
             }
             break;
@@ -7160,7 +7165,7 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, uint8_t *cur,
                     goto done;
                 }
                 fold_commit(fm);
-                cur[var_count + sp - 1] = (uint8_t)ret;
+                cur[var_count + sp - 1] = (whale_ty_t)ret;
                 goto done;
             }
 
@@ -7407,14 +7412,14 @@ static void whale_slot_register(int os, int base, int n, const int *atoms)
    slot, with no call and no allocation. Anything else returns 0 for the
    normal vr-inline / fast-call path. */
 static int whale_fuse_probe(const JSWhaleFuncInfo *callee, const uint8_t *cpc,
-                            int clen, uint8_t *cur, int var_count, int sp,
+                            int clen, whale_ty_t *cur, int var_count, int sp,
                             int argc, int vidx)
 {
     int cpos, csz, ndef = 0;
     int atoms[WHALE_ATOM_MAX];
     int fed[WHALE_ATOM_MAX];
     int k, csp = 0;
-    uint8_t ctyp[WHALE_JIT_MAX_SLOTS];
+    whale_ty_t ctyp[WHALE_JIT_MAX_SLOTS];
     int8_t csrc[WHALE_JIT_MAX_SLOTS];
     int srcarg = -1, numarg = -1;
 
@@ -7591,7 +7596,7 @@ static int whale_fuse_probe(const JSWhaleFuncInfo *callee, const uint8_t *cpc,
    `fields_p` is the generator's own cache counter (the file-scope
    whale_fields is shadowed inside whale_jit_gen, so the emitter cannot name
    it); `expect_slot` is the guard-table index for the same reason. */
-static void whale_fuse_emit(int *sp, uint8_t *cur, int var_count,
+static void whale_fuse_emit(int *sp, whale_ty_t *cur, int var_count,
                             int func_slot, int fm, int vidx, int expect_slot,
                             int *fields_p)
 {
@@ -8093,7 +8098,7 @@ static int whale_step_proto_op(int op)
     }
 }
 
-static int whale_step_emit(int op, int pos, int *sp_io, uint8_t *cur, int var_count,
+static int whale_step_emit(int op, int pos, int *sp_io, whale_ty_t *cur, int var_count,
                            int stack_size)
 {
     int n_pop = 0, n_push = 0, i, sp = *sp_io, fm;
@@ -8559,7 +8564,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     memset(whale_slot_this, 0, sizeof(whale_slot_this));
     whale_uses_arguments = 0;
     int pos, i, sp, ret = 0, tail_mark;
-    uint8_t *targets = NULL, *seen = NULL, *snap = NULL, *cur = NULL, *args_used = NULL;
+    uint8_t *targets = NULL, *seen = NULL, *args_used = NULL;
+    whale_ty_t *snap = NULL, *cur = NULL;
     uint8_t *args_obj = NULL;   /* per argument: read as the object of a field access */
     uint8_t *args_arr = NULL;   /* per argument: read as an array (length/index) */
     /* Per argument: is it *only* ever used as a field value? `props` in
@@ -8577,7 +8583,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     int *loop_back = NULL;      /* per position: the backward jump that closes it */
     /* Loop rotation: the scanner state of the interrupted scan, one row per
        nesting level (see the top of the main loop). */
-    uint8_t *whale_rot_saved = NULL;
+    whale_ty_t *whale_rot_saved = NULL;
     uint8_t var_ref_used[WHALE_VR_MAX] = { 0 };
     uint8_t var_ref_val[WHALE_VR_MAX] = { 0 };   /* closure reading: the slot is read as a value */
     uint8_t var_ref_rw[WHALE_VR_MAX] = { 0 };    /* any value read or write: the slot gets a pval */
@@ -8719,7 +8725,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     void *whale_vr_fn[WHALE_VR_MAX] = { 0 };
     int whale_vr_expect_slot[WHALE_VR_MAX];
     JSWhaleFuncInfo whale_vr_info[WHALE_VR_MAX] = { 0 };
-    unsigned whale_plain_slots = 0;
+    /* One bit per object slot: 63 slots do not fit an unsigned, and
+       `1u << 32` is undefined behaviour rather than a wide shift. */
+    uint64_t whale_plain_slots = 0;
     int prev_op;    /* the opcode before the current one, in the scan pass */
     /* The one object slot this layout is materialised into when it has to become a
        real JSValue - as a call argument, say. One slot, not one per materialisation
@@ -8801,8 +8809,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
     targets = calloc(1, len + 1);
     seen = calloc(1, len + 1);
-    snap = calloc((size_t)(len + 1), state_len);
-    cur = calloc(1, state_len);
+    snap = calloc((size_t)(len + 1), (size_t)state_len * sizeof(whale_ty_t));
+    cur = calloc(1, (size_t)state_len * sizeof(whale_ty_t));
     args_used = calloc(1, arg_count > 0 ? arg_count : 1);
     args_obj = calloc(1, arg_count > 0 ? arg_count : 1);
     args_arr = calloc(1, arg_count > 0 ? arg_count : 1);
@@ -10823,7 +10831,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     int whale_rot_n = 0;
     int whale_rot_resume_pos[8], whale_rot_resume_sp[8];
     int whale_rot_resume_unreach[8], whale_rot_resume_sj[8];
-    whale_rot_saved = calloc(8, state_len);
+    whale_rot_saved = calloc(8, (size_t)state_len * sizeof(whale_ty_t));
 
     if (!whale_rot_saved)
         { whale_out_line = __LINE__; goto out; }
@@ -10859,7 +10867,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             sp = whale_rot_resume_sp[lvl];
             unreachable = whale_rot_resume_unreach[lvl];
             whale_selfjump_tgt = whale_rot_resume_sj[lvl];
-            memcpy(cur, whale_rot_saved + (size_t)lvl * state_len, state_len);
+            memcpy(cur, whale_rot_saved + (size_t)lvl * state_len, (size_t)state_len * sizeof(whale_ty_t));
             continue;
         }
         if (pos >= len)
@@ -11005,7 +11013,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
         if (whale_str_fresh >= 0 && (targets[pos] || whale_is_call_op(pc[pos])))
             whale_str_fresh = -1;
 
-        cur[state_len - 1] = (uint8_t)sp;
+        cur[state_len - 1] = (whale_ty_t)sp;
         if (targets[pos]) {
             if (seen[pos] && !dead_edge) {
                 size_t base = (size_t)pos * state_len;
@@ -11014,8 +11022,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 int k, differ = 0;
 
                 for (k = 0; k < live; k++) {
-                    uint8_t sv = snap[base + k];
-                    uint8_t cv = cur[k];
+                    whale_ty_t sv = snap[base + k];
+                    whale_ty_t cv = cur[k];
 
                     if (sv == cv)
                         continue;
@@ -11133,7 +11141,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     { whale_out_line = __LINE__; goto out; }
             } else if (!seen[pos] && !dead_edge) {
                 seen[pos] = 1;
-                memcpy(snap + (size_t)pos * state_len, cur, state_len);
+                memcpy(snap + (size_t)pos * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
             }
             /* A jump target's state comes from the edges that reach it, not from the
                linear scan: restoring the snapshot is what puts `sp` back after dead
@@ -11149,7 +11157,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             if (seen[pos] ||
                 (info->stack_level && pos < info->stack_level_len &&
                  info->stack_level[pos] != 0xffff)) {
-                memcpy(cur, snap + (size_t)pos * state_len, state_len);
+                memcpy(cur, snap + (size_t)pos * state_len, (size_t)state_len * sizeof(whale_ty_t));
                 sp = cur[state_len - 1];
             }
             if (!seen[pos] && info->stack_level &&
@@ -11345,7 +11353,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             else whale_load_emit(k2, i2, cv2);
                             wt(';');
                             fold_commit(fm);
-                            cur[dst] = (uint8_t)(id_keep == 0 ? t1 : t2);
+                            cur[dst] = (whale_ty_t)(id_keep == 0 ? t1 : t2);
                         } else {
                             if (id_keep == 0) whale_load_emit(k1, i1, cv1);
                             else whale_load_emit(k2, i2, cv2);
@@ -11354,7 +11362,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             fold_set(sp, fm, id_keep == 0
                                      ? whale_load_inv(k1, i1)
                                      : whale_load_inv(k2, i2));
-                            cur[var_count + sp] = (uint8_t)(id_keep == 0 ? t1 : t2);
+                            cur[var_count + sp] = (whale_ty_t)(id_keep == 0 ? t1 : t2);
                             sp += 1;
                         }
                         pos = p4 + l4;
@@ -11407,9 +11415,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             fold_commit(cf);
                             sp--;
                             if ((btgt >= 0) && (btgt <= len) && (!seen[btgt])) {
-                                cur[state_len - 1] = (uint8_t)sp;
+                                cur[state_len - 1] = (whale_ty_t)sp;
                                 seen[btgt] = 1;
-                                memcpy(snap + (size_t)btgt * state_len, cur, state_len);
+                                memcpy(snap + (size_t)btgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                             }
                             pos = p4 + l4 + bisz;
                             continue;
@@ -11544,7 +11552,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     wt_slot("L", d2); wt('='); whale_load_emit(k1, i1, cv1); wt(';');
                     fold_commit(fm);
                 }
-                cur[d2] = (uint8_t)t1;
+                cur[d2] = (whale_ty_t)t1;
                 /* c1 was never assigned (it stays 0 from its declaration), so
                    this arm never fired and constant initialisers never
                    propagated - every loop re-read them as variables. A load
@@ -12638,7 +12646,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     }
                     fold_commit(fm);
                 }
-                whale_plain_slots |= 1u << os;
+                whale_plain_slots |= (uint64_t)1 << os;
                 cur[var_count + sp] = WHALE_OBJ_T(os);
                 sp++;
             }
@@ -12978,7 +12986,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     fprintf(stderr, "[def] pos=%d ta=%d tb=%d isobj=%d slot=%d plain=%d pending=%d retobj=%d\n",
                             pos, ta, tb, WHALE_IS_OBJ(ta),
                             WHALE_IS_OBJ(ta) ? WHALE_OBJ_SLOT(ta) : -1,
-                            WHALE_IS_OBJ(ta) ? (int)((whale_plain_slots >> WHALE_OBJ_SLOT(ta)) & 1u) : -1,
+                            WHALE_IS_OBJ(ta) ? (int)((whale_plain_slots >> WHALE_OBJ_SLOT(ta)) & 1) : -1,
                             whale_build_pending, whale_ret_obj_g);
 
                 /* A literal whose whole field set is being fused into one
@@ -13038,7 +13046,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        trip defines (transition) and later trips only store
                        the value (shape unchanged, no transition, no prop-array
                        growth): the ru mark tells them apart. */
-                    if (whale_plain_slots & (1u << WHALE_OBJ_SLOT(ta))) {
+                    if (whale_plain_slots & ((uint64_t)1 << WHALE_OBJ_SLOT(ta))) {
                         int fm = fold_mark();
                         int ridx = -1;
                         int rfc = -1;
@@ -13274,7 +13282,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     }
                     /* Both the tracked type and the local must be updated: the tests
                        below read `ta`, not cur[]. */
-                    ta = cur[var_count + sp - 2] = (uint8_t)WHALE_OBJ_T(whale_str_obj_slot);
+                    ta = cur[var_count + sp - 2] = (whale_ty_t)WHALE_OBJ_T(whale_str_obj_slot);
                 }
                 /* An object on the stack here is either a plain slot, a call's
                    result, or the one the layout above was just materialised into.
@@ -13365,7 +13373,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    map. Same code whether the object was built here or handed in by
                    another compiled function - the columns travel with it. */
                 if (whale_ret_obj_g && WHALE_IS_OBJ(ta) && whale_type_is_num(tb)) {
-                    if (whale_plain_slots & (1u << WHALE_OBJ_SLOT(ta))) {
+                    if (whale_plain_slots & ((uint64_t)1 << WHALE_OBJ_SLOT(ta))) {
                         /* plain object: the ordinary property store */
                         int fm = fold_mark();
 
@@ -14379,7 +14387,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        the type already carries. Nothing to emit: the value is the
                        same in every copy, and a struct has no C variable to load
                        from. Only the numeric path needs folding. */
-                    cur[var_count + sp] = (uint8_t)t;
+                    cur[var_count + sp] = (whale_ty_t)t;
                     sp++;
                     break;
                 }                if (whale_loc_fn[idx] >= 0) {
@@ -14496,7 +14504,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     }
                     fold_set(sp, fm, li);
                 }
-                cur[var_count + sp] = (uint8_t)t;
+                cur[var_count + sp] = (whale_ty_t)t;
                 sp++;
             }
             break;
@@ -14680,7 +14688,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         if (whale_has_array) { wt_arr("oi", src); wt('='); wt_int(0); wt(';'); }
                         fold_commit(fm);
                         local_forget(idx);
-                        cur[idx] = (uint8_t)t;
+                        cur[idx] = (whale_ty_t)t;
                         whale_lo_c[idx] = 0;
                         sp--;
                         break;
@@ -14697,7 +14705,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         if (whale_has_array) { wt_arr("oi", src); wt('='); wt_int(0); wt(';'); }
                         fold_commit(fm);
                         local_forget(idx);
-                        cur[idx] = (uint8_t)t;
+                        cur[idx] = (whale_ty_t)t;
                         whale_lo_c[idx] = 0;
                         sp--;
                         break;
@@ -14711,7 +14719,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                            `L0 = ( ( ) )` - an empty expression, because a struct
                            has no C variable to read. */
                         local_forget(idx);
-                        cur[idx] = (uint8_t)t;
+                        cur[idx] = (whale_ty_t)t;
                         whale_lo_c[idx] = 0;
                         sp--;
                         break;
@@ -14751,7 +14759,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     if (whale_has_array) { wt_arr("oi", src); wt('='); wt_int(0); wt(';'); }
                     fold_commit(fm);
                     local_forget(idx);
-                    cur[idx] = (uint8_t)t;
+                    cur[idx] = (whale_ty_t)t;
                     whale_lo_c[idx] = 0;
                     /* No fver bump: assigning an object only swaps which heap
                        object the local names. No property table changed - no
@@ -14836,7 +14844,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     fm = fold_mark();
                     if (whale_has_array) { wt_arr("oi", WHALE_SLOT(t)); wt('='); wt_int(0); wt(';'); }
                     fold_commit(fm);
-                    cur[idx] = (uint8_t)t;
+                    cur[idx] = (whale_ty_t)t;
                     whale_lo_c[idx] = 0;
                     break;
                 }
@@ -16021,7 +16029,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                     }
                                 }
                             }
-                            cur[var_count + func_slot] = (uint8_t)rtype;
+                            cur[var_count + func_slot] = (whale_ty_t)rtype;
                             sp = func_slot + 1;
                             break;
                         }
@@ -16093,7 +16101,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                 whale_vname[func_slot] = -1;
                             }
                         }
-                        cur[var_count + func_slot] = (uint8_t)rtype;
+                        cur[var_count + func_slot] = (whale_ty_t)rtype;
                         sp = func_slot + 1;
                         break;
                     }
@@ -16543,9 +16551,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                         fold_commit(cf);
                         sp--;
                         if ((btgt >= 0) && (btgt <= len) && (!seen[btgt])) {
-                            cur[state_len - 1] = (uint8_t)sp;
+                            cur[state_len - 1] = (whale_ty_t)sp;
                             seen[btgt] = 1;
-                            memcpy(snap + (size_t)btgt * state_len, cur, state_len);
+                            memcpy(snap + (size_t)btgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                         }
                         pos += sz + bisz;
                         continue;
@@ -17201,9 +17209,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 sp--;
                 /* the edge leaving this jump defines the target state */
                 if ((tgt >= 0) && (tgt <= len) && (!seen[tgt])) {
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[tgt] = 1;
-                    memcpy(snap + (size_t)tgt * state_len, cur, state_len);
+                    memcpy(snap + (size_t)tgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                 }
                 /* This edge is the only one that reaches a rotated loop body:
                    its snapshot exists now, so emit the body and come back here
@@ -17218,7 +17226,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     whale_rot_resume_sp[lvl] = sp;
                     whale_rot_resume_unreach[lvl] = unreachable;
                     whale_rot_resume_sj[lvl] = whale_selfjump_tgt;
-                    memcpy(whale_rot_saved + (size_t)lvl * state_len, cur, state_len);
+                    memcpy(whale_rot_saved + (size_t)lvl * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                     whale_rot_inbody[lvl] = 1;
                     targets[whale_rot_resume_pos[lvl]] = 1;
                     whale_selfjump_tgt = -1;
@@ -17261,8 +17269,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     int k, bad = 0;
 
                     for (k = 0; k < var_count; k++) {
-                        uint8_t hv = snap[base + k];
-                        uint8_t bv = cur[k];
+                        whale_ty_t hv = snap[base + k];
+                        whale_ty_t bv = cur[k];
 
                         if (!whale_backedge_type_conflict(hv, bv))
                             continue;
@@ -17308,17 +17316,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        snapshot and clear `unreachable`, or the target would be
                        read as dead code and its state restored from the zeroed
                        snapshot instead of from this edge. */
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[tgt] = 1;
-                    memcpy(snap + (size_t)tgt * state_len, cur, state_len);
+                    memcpy(snap + (size_t)tgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                     unreachable = 0;
                     pos = tgt;
                     continue;
                 }
                 if ((tgt >= 0) && (tgt <= len) && (!seen[tgt])) {
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[tgt] = 1;
-                    memcpy(snap + (size_t)tgt * state_len, cur, state_len);
+                    memcpy(snap + (size_t)tgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                 }
             }
             break;
@@ -17360,17 +17368,17 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 cur[var_count + sp] = WHALE_T_ICONST;
                 sp++;
                 if (!seen[gtgt]) {
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[gtgt] = 1;
-                    memcpy(snap + (size_t)gtgt * state_len, cur, state_len);
+                    memcpy(snap + (size_t)gtgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                 }
                 /* The return point is reached after `ret` popped the address the
                    interpreter pushed, so its depth is the one from before it. */
                 sp--;
                 if (!seen[gret]) {
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[gret] = 1;
-                    memcpy(snap + (size_t)gret * state_len, cur, state_len);
+                    memcpy(snap + (size_t)gret * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                 }
                 unreachable = 1;
             }
@@ -17454,9 +17462,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                    after the push above, and cur[] already has the slot typed.
                    Record it here, before the try body can change anything. */
                 if ((tgt >= 0) && (tgt <= len) && !seen[tgt]) {
-                    cur[state_len - 1] = (uint8_t)sp;
+                    cur[state_len - 1] = (whale_ty_t)sp;
                     seen[tgt] = 1;
-                    memcpy(snap + (size_t)tgt * state_len, cur, state_len);
+                    memcpy(snap + (size_t)tgt * state_len, cur, (size_t)state_len * sizeof(whale_ty_t));
                 }
             }
             break;
