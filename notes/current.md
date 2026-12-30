@@ -11528,3 +11528,39 @@ whale_jit.c:736）。只有该局部变量的每次读取都是 call 目标时�
 **已有的物化 helper 往往已经通用了。** `JS_WhaleCpoolValue` 从一开始就是
 `js_dup` 任意 cpool 条目；限制只在上层的 `if` 条件里。先读 helper 的实现，
 再决定要不要扩展它 —— 这里一行都不用加。
+
+## <301> 闭包槽读出来的值被当作对象时停成槽
+
+`holder.m = a`（`holder` 是模块包装里的 `var`，即闭包变量）编译成
+`get_var_ref0 holder; get_arg0 a; put_field m`。`get_var_ref` 的 arm 用四个
+**只看下一条指令**的判据决定要不要停成槽：
+
+```c
+whale_feeds_array_use(...) || whale_feeds_method_call(...) ||
+whale_next_is_field_read(...) || whale_feeds_field_store(...)
+```
+
+`put_field` 不紧跟在 `get_var_ref0` 后面（中间隔着压入的 `a`），四个判据
+全返回 0，于是 `holder` 被读成 `WHALE_T_NUM`，`put_field` 要求目标是槽
+→ bail 13293。
+
+修法：四个判据之外再加 `whale_consumes_value_at(pc, len, pos + sz) == 1` ——
+它按栈深度走窗口，跨得过中间压入的操作数，`whale_op_uses_value` 里
+`OP_put_field` 本来就返回 1。加在**两处**：预扫描（决定 `var_ref_val[]`，
+prologue 据此停槽）和发射（`get_var_ref` 的 arm 自己选路）。
+
+验证：`temp/mini_pf3.js`（`holder.m = a`）→ `299`，`temp/mini_pf2.js`
+（`holder.m = function(){}`）→ `300`，都不再 bail。编译失败 18 → **16**
+（125 用例普查）；压测 76 例 wrong=0；perftest 26 例 0 mismatch；
+tests/whale 23 个全过；4 个 C 测试 ok。
+
+### 教训
+
+**「下一条指令」不是「下一个消费者」。** 四个 `whale_feeds_*` 判据都是
+邻接检查，对 `a[i] = x`、`o.m = f()` 这种中间还要算一个值的形状天然失明。
+已经有 `whale_consumes_value_at` 这种按栈深度走窗口的判据，就该用它 ——
+邻接检查只适合「紧跟着就是消费者」的少数形状。
+
+**预扫描和发射两处必须同步。** 预扫描决定 prologue 要不要停槽
+（`var_ref_val[]`），发射决定这条读怎么走。只改发射 → 槽不存在（bail）；
+只改预扫描 → 停了槽但发射还读数字。两个判据要写成一模一样的表达式。

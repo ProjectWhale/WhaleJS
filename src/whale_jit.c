@@ -9236,7 +9236,13 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 } else if (whale_feeds_array_use(pc, len, pos, sz) ||
                            whale_feeds_method_call(pc, len, pos + sz) ||
                            whale_next_is_field_read(pc, len, pos, sz) ||
-                           whale_feeds_field_store(pc, len, pos, sz)) {
+                           whale_feeds_field_store(pc, len, pos, sz) ||
+                           /* The four tests above look one instruction ahead, so
+                              they miss a store whose value is computed in
+                              between: `holder.m = a` is get_var_ref holder;
+                              get_arg0; put_field. The window walk follows the
+                              stack instead. */
+                           whale_consumes_value_at(pc, len, pos + sz) == 1) {
                     var_ref_val[a0] = 1;
                 }
                 /* The recursive self-reference is the one closure shape the
@@ -9272,7 +9278,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 } else if (whale_feeds_array_use(pc, len, pos, sz) ||
                            whale_feeds_method_call(pc, len, pos + sz) ||
                            whale_next_is_field_read(pc, len, pos, sz) ||
-                           whale_feeds_field_store(pc, len, pos, sz)) {
+                           whale_feeds_field_store(pc, len, pos, sz) ||
+                           whale_consumes_value_at(pc, len, pos + sz) == 1) {
                     /* Same as the short form above: a slot read as a container
                        is a value, not a number. */
                     var_ref_val[a] = 1;
@@ -14974,6 +14981,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     whale_feeds_method_call(pc, len, pos + sz) ||
                     whale_next_is_field_read(pc, len, pos, sz) ||
                     whale_feeds_field_store(pc, len, pos, sz) ||
+                    whale_consumes_value_at(pc, len, pos + sz) == 1 ||
                     (whale_var_ref_feeds_call(pc, len, pos, sz) &&
                      !whale_assume_self))) {
                     int fslot;
@@ -14999,7 +15007,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_feeds_array_use(pc, len, pos, sz) ||
                     whale_feeds_method_call(pc, len, pos + sz) ||
                     whale_next_is_field_read(pc, len, pos, sz) ||
-                    whale_feeds_field_store(pc, len, pos, sz)) {
+                    whale_feeds_field_store(pc, len, pos, sz) ||
+                    whale_consumes_value_at(pc, len, pos + sz) == 1) {
                     int slot = whale_vr_slot[idx];
 
                     /* The prologue fetched this cell because the scan pass
