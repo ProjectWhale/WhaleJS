@@ -1065,6 +1065,58 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
     }
     return 2;
 }
+/* Is operand `idx` of this opcode the *object* it operates on - the receiver of a
+   property access, the array of a store? Narrower than whale_op_uses_value,
+   which answers "travels as an opaque value" and therefore also says yes for the
+   value being stored and for a returned value. A parameter that is the receiver
+   of a store has to be parked; one that is only the value being stored, or is
+   returned, does not. */
+static int whale_op_wants_object(int op, int idx)
+{
+    switch (op) {
+    case OP_get_field: case OP_get_field2: case OP_get_length:
+    case OP_get_array_el: case OP_get_array_el2:
+    case OP_put_field: case OP_put_array_el:
+        return idx == 0;
+    default:
+        return 0;
+    }
+}
+
+/* Does the value this instruction leaves on the stack become the *object* of a
+   property access or a store? `o.flag = a === b` is `get_arg0 o; get_arg1;
+   get_arg2; strict_eq; put_field` - the receiver sits three instructions above
+   the store that uses it, so the adjacency test (whale_next_is_field_read,
+   whale_feeds_field_store) misses it and `o` is read as a double. The walk
+   follows the stack instead: `above` counts what sits on top of our value, and
+   when an opcode reaches down to us we ask which of its operands we are. */
+static int whale_feeds_object_use(const uint8_t *pc, int len, int pos, int sz)
+{
+    int k = pos + sz;
+    int above = 0;
+    int n = 0;
+
+    while (k < len && n < 20) {
+        int o = (int)pc[k];
+        int s = whale_op_size_of(o);
+        int n_pop = 0, n_push = 0;
+
+        if (s <= 0)
+            return 0;
+        if (whale_ends_block(o))
+            return 0;
+        JS_WhaleOpArityAt(pc, len, k, &n_pop, &n_push);
+        if (n_pop < 0 || n_push < 0)
+            return 0;
+        if (n_pop > above)
+            return whale_op_wants_object(o, n_pop - 1 - above);
+        above += n_push - n_pop;
+        k += s;
+        n++;
+    }
+    return 0;
+}
+
 /* Is this argument used in an arithmetic or comparison operation - i.e. does it
    have to be a double? `get_arg1; push_1; add` in `b: v + 1`. A parameter that
    is stored into a field and never used numerically may carry any tag; one that
@@ -1343,6 +1395,8 @@ static int whale_feeds_array_use(const uint8_t *pc, int len, int pos, int sz)
         if (o == OP_get_array_el && above == 1)
             return 1;
         if (o == OP_get_array_el2 && above == 1)
+            return 1;
+        if (o == OP_put_array_el && above == 2)
             return 1;
         if (o == OP_put_array_el && above == 2)
             return 1;
@@ -8944,6 +8998,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                used by the get_var arm); the argument side never did. */
             if (whale_feeds_call_as_callee(pc, len, pos, sz))
                 args_val[ai] = 1;
+            /* The four adjacency tests above look one instruction ahead, so they
+               miss a store whose value is computed in between: `o.flag = a === b`
+               is `get_arg0 o; get_arg1; get_arg2; strict_eq; put_field`, and the
+               receiver is three instructions away from the store that uses it.
+               `o` was therefore read as a double and put_field refused the whole
+               function. The window walk follows the stack instead. */
+            if (whale_feeds_object_use(pc, len, pos, sz))
+                args_val[ai] = 1;
             if (whale_feeds_numeric(pc, len, pos, sz))
                 args_num[ai] = 1;
         } else if (op == OP_get_arg) {
@@ -8957,6 +9019,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 if (whale_feeds_field_store(pc, len, pos, sz))
                     args_val[a] = 1;
                 if (whale_feeds_call_as_callee(pc, len, pos, sz))
+                    args_val[a] = 1;
+                if (whale_feeds_object_use(pc, len, pos, sz))
                     args_val[a] = 1;
                 if (whale_feeds_numeric(pc, len, pos, sz))
                     args_num[a] = 1;
@@ -16155,7 +16219,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                     for (k = 0; k < argc; k++) {
                         int tk = cur[var_count + sp - argc + k];
 
-                        if (!whale_type_is_num(tk) && !WHALE_IS_VAL(tk) && !WHALE_IS_OBJ(tk)) {
+                        /* WHALE_IS_SLOT covers OBJ, ARR and VAL: all three name a
+                           slot holding a JSValue, and the copy below decodes the
+                           slot the same way for each. Listing only VAL and OBJ is
+                           what refused `f(arr)` once a parameter that is iterated
+                           was correctly classified as a packed array. */
+                        if (!whale_type_is_num(tk) && !WHALE_IS_SLOT(tk)) {
                             if (whale_dbg_env("WHALE_JIT_DUMP"))
                                 fprintf(stderr, "[call] arg k=%d tk=%d rejected\n", k, tk);
                             { WHALE_STEP_INSTEAD_OF_BAILING(); }

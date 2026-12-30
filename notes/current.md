@@ -11648,3 +11648,40 @@ gosub 的编译失败掩盖了：finally 的函数根本编译不过，就永远
 **「邻接检查」第二次栽在同一个坑里。** <301> 是四个 `whale_feeds_*` 只看下一条
 指令；这次还是。真正该问的是「这条指令**消费**了我们的值吗」，而
 `whale_consumes_value_at` 已经按栈深度走了窗口。
+
+## <305> 参数分类也要按栈深度走，而不是只看下一条指令
+
+编译失败 6 → **4**（`jit-big-frame` 的 3 次 put_field/set_loc8/get_field 链
+和 `jit-lexical` 的 eval）。
+
+`o.flag = a === b` 是 `get_arg0 o; get_arg1; get_arg2; strict_eq; put_field`。
+`o` 是 `put_field` 的**接收者**，但中间隔着两个压栈和一次比较，所以四个只看
+下一条指令的 `whale_feeds_*` 判据全都返回 0 → `o` 被读成 double →
+`put_field` 要求目标是槽 → bail 13392。
+
+修法：新增 `whale_feeds_object_use` + `whale_op_wants_object`，按栈深度走窗口，
+当某条指令的操作数**伸到**我们这一格时，问「我是它的第几个操作数，那个位置是
+不是对象位置」。和 <301> 在 closure 侧做的是一回事。
+
+### 两次回归，都是「判据太宽」
+
+第一版用的是现成的 `whale_consumes_value_at(...) == 1`。它回答的是「被当作
+不透明值消费」，而 `whale_op_uses_value` 对 `OP_return`、`put_field` 的**值**
+位置也返回 1 —— 于是 `return v` 里的数字参数、`o.num = n` 的 `n`，全被归成
+VAL。5 个测试用例当场算错答案（`jit-big-frame` 的 merged props、
+`jit-forof` 的 s = s + v、`jit-fclosure-*` 的 100）。
+
+教训：**「被当作值消费」和「被当作对象消费」是两个问题。** 前者包括
+「这个值本身要原样传下去」，后者只包括「它是个容器」。参数分类只关心后者 ——
+把数字归成 VAL 会让它在算术里 deopt，把对象归成 NUM 会让它算错。
+
+第二版把 `OP_for_of_start` 也加进 `whale_op_wants_object`，`jit-forof` 又错：
+`arr` 被归成 ARR 之后，`for (v of arr)` 的 `arr` 从 NUM 变成 ARR，而同一个
+局部在 `s += v` 里又当数字读，`L0` 的 double 与槽号混了。这条先撤了 ——
+`for_of_start` 的迭代器协议在 step 路径上是另一套布局（见 <251>），
+把参数归成 ARR 需要那条路径先被验证。
+
+### 顺带修好的一处
+
+调用位置的参数检查只接受 num / VAL / OBJ，漏了 ARR（`WHALE_IS_SLOT` 包含
+三者）。`jit-forof` 的 `f(arr)` 因此 bail 16173。改成 `WHALE_IS_SLOT(tk)`。
