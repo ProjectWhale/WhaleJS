@@ -978,6 +978,12 @@ static int whale_op_uses_value(int op, int idx)
         return idx != 1;    /* ...but the index is a number, not a value */
     case OP_define_field:   /* defined as a literal's value */
     case OP_typeof:         /* answered from the value, not from a double */
+    case OP_lnot:           /* `!x` is JS_ToBool - the arm has a parked-value
+                               path, so the read that feeds it must stay parked.
+                               `!(st = it.n()).done` is that shape: the field is
+                               a boolean, tag 1, and the numeric read only
+                               accepts int/float64 - it deopted, the re-run met
+                               state the first run had already changed. */
     case OP_throw:          /* thrown as it is */
     case OP_for_in_start:   /* `for (k in o.obj)` */
     case OP_for_of_start:   /* `for (v of o.arr)` */

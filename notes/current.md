@@ -11806,3 +11806,41 @@ perftest 26 例、tests/whale 24 个全部与 node 一致）。这一步先单�
   所以暂时保留回退。
 - `jit-lexical` 的 `eval`（`whale_step_is_control` 把它当 control opcode，
   且 `WHALE_STEP_COVERED` 不含它）。
+
+## <310> `!x` 的 parked 路径存在，但窗口没走到
+
+`whale_consumes_value_at` 的窗口走到 `OP_lnot` 时问 `whale_op_uses_value`，
+而那个函数**没有 `OP_lnot` 的条目** → 返回 0 → 前面的 `get_field` 走数值路径
+→ `JS_WhaleObjValueNum` 在 boolean 上 deopt（它只认 tag 0 / tag 8）。
+
+`!(st = it.n()).done` 就是这个形状：`st.done` 是 boolean。
+`OP_lnot` 的 arm 里**早就写好了**处理 parked 操作数的分支
+（`JS_WhaleObjToBool`），只是那个分支从来没被走到过 —— 因为喂给它的值
+在读的时候就被判成数字了。
+
+修法：`whale_op_uses_value` 加上 `OP_lnot`。
+
+### 教训
+
+**「消费方有处理路径」和「生产者被标成对应类型」是两件事。** lnot 的 arm
+能处理 VAL，但那要求操作数**在栈上就是 VAL**；决定它是不是 VAL 的是
+`get_field` 那一侧的问询。两边得同时成立，否则写了也走不到。
+
+## <311> `OP_catch` 的 fold_set：改了，退了
+
+`OP_catch` 用 `fold_set(sp, fm, 0)` 把 `JS_WhaleObjSlotUndef(ctx, N);`
+这整段（**含分号**）登记成栈格的「值」。`fold_set` 在长度超上限时会立刻
+`fold_materialize`，跳转边也会 —— 两条都会把它包进括号：
+`_wsv[229] = ( JS_WhaleObjSlotUndef(ctx, 17); );` → 解析失败 → tokerr，
+函数回退解释器（**答案正确**，只是 stderr 有噪声）。
+
+改成 `fold_commit` + 清空 vexpr 之后：tokerr 没了，编译失败 2 → 1，
+**但 `jit-big-frame` 算错了**（`TypeError: x`）。也就是说这个函数编译成功之后
+会撞上下一处 bug，而那个 bug 还没查。
+
+所以退回 `fold_set` —— **宁可编译失败回退解释器，也不要算错答案**。
+这是这个项目里反复出现的取舍：bail 是可接受的（有回退），错答案不可接受。
+
+记在这里备查：`OP_catch` 的 `fold_set` 是 `jit-big-frame` 那 1 次编译失败的原因，
+改成 `fold_commit` 能消掉它，但要在那之前先查清「编译成功后 `_createForOfIteratorHelper`
+为什么算错」（它的 `if (!t) throw` 被触发了，即 `t` 为 falsy）。
