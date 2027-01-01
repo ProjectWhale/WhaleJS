@@ -16,6 +16,10 @@ xmake whale_pack
 * Windows x64、Linux x86-64 的 JIT 可用两个后端。Windows 专用的机器码探针
   只在 Windows x64 编译。其他架构不能引用 x86-64 直接发码后端。
 * Windows ARM64、Linux aarch64、macOS arm64 用 TinyCC 的 ARM64 后端。
+  macOS 的 TinyCC 在私有映射中重定位，完整写入后只把代码页切为 RX。
+  数据从下一页起保持可写。原生后端测试同时验证执行代码和修改静态数据。
+  Windows ARM64 的 Wasm 原生翻译会触发访问冲突，该平台暂用 wasm3 执行
+  Wasm，JS JIT 和独立编译器不受影响。
   JIT 生成的 JSValue 采用 16 字节结构。Windows x86 的 QuickJS 则采用
   8 字节 NaN boxing，因此 x86 和没有对应后端的平台默认使用解释器。
 * 任意平台可配置 `--jit=n`。此时 `JS_WhaleGetJitMode` 恒为

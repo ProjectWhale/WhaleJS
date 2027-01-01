@@ -189,8 +189,12 @@ target("whalejs-wasm")
     -- 绑定层 + wasm3 本体。wasm3 不启用 WASI/uvwasi（需要额外依赖），
     -- 只用核心解释器：WASI 的 host 函数由嵌入方通过 imports 提供。
     add_files(SRC .. "/whale_wasm.c")
-    if jit_enabled then
+    -- Native Wasm translation crashes on Windows ARM64. Keep the JS JIT
+    -- and offline compilers, and execute Wasm through the metered wasm3 path.
+    if jit_enabled and not (is_win() and is_arch("arm64", "aarch64")) then
         add_files(SRC .. "/whale_wasm_c.c")
+    else
+        add_defines("WHALE_WASM_INTERPRETER_ONLY")
     end
     add_files(SRC .. "/whale_wasm_rt.c")
     add_files(wasm3_sources)

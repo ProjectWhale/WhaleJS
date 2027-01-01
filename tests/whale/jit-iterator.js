@@ -52,6 +52,22 @@ for (var round = 0; round < 400; round++) {
 if (visits !== 8800 || caught !== 400 || closed !== 6000)
     throw new Error('iterator events: ' + [visits, caught, closed]);
 
+// The return object can reuse the slot that held this.metrics. Each call
+// has to release its old value before parking the new iterator result.
+var cursor = {
+    metrics: { closed: 0 },
+    [Symbol.iterator]() { return this; },
+    next() { return { value: 1, done: false }; },
+    return() {
+        this.metrics.closed++;
+        return { done: true };
+    }
+};
+for (var pass = 0; pass < 512; pass++) {
+    for (var element of cursor) break;
+}
+if (cursor.metrics.closed !== 512) throw new Error('missed iterator close');
+
 // Profiles pin the shapes of these short-lived records. Their prototype
 // leads back to this realm. Debug builds also assert a clean GC at teardown.
 function readPair(p) { return p.left + p.right; }

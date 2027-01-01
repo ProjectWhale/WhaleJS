@@ -79,4 +79,26 @@ for (let page = 0; page < 1024; ++page) {
 if (state.metrics.visited !== 65536 || state.metrics.closed !== 512 ||
     state.metrics.accepted + state.metrics.rejected !== state.metrics.visited)
     throw new Error("event replay or skipped cleanup: " + JSON.stringify(state.metrics));
-console.log(JSON.stringify({ ...state.metrics, checkpoints }));
+
+// A one-shot stream cannot be restarted on a late numeric guard miss.
+// A feed may switch from counting pieces to appending unit labels.
+function streamReader() {
+    let source;
+    function consume() {
+        let total = 0;
+        for (const value of source) total += value;
+        return total;
+    }
+    return function read(stream) {
+        source = stream;
+        return consume();
+    };
+}
+function* labeled() { yield 1; yield "x"; yield 2; }
+const read = streamReader();
+for (let i = 0; i < 512; i++) {
+    if (read([1, 2, 3]) !== 6) throw new Error("bad numeric stream");
+}
+const label = read(labeled());
+if (label !== "1x2") throw new Error("lost iterator prefix: " + label);
+console.log(JSON.stringify({ ...state.metrics, checkpoints, label }));

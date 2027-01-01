@@ -65,6 +65,7 @@ static void check_tcc_backend(void)
     TCCState *s = tcc_new();
     int (*add)(int, int);
     int (*fib)(int);
+    int (*next)(void);
     int rc;
 
     CHECK(s != NULL);
@@ -78,6 +79,7 @@ static void check_tcc_backend(void)
     tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
 
     rc = tcc_compile_string(s,
+                            "static int count = 12; int whale_next(void){ return ++count; }\n"
                             "int whale_add(int a, int b){ return a + b; }\n"
                             "int whale_fib(int n){ return n < 2 ? n : whale_fib(n-1) + whale_fib(n-2); }\n");
     CHECK(rc >= 0);
@@ -94,6 +96,12 @@ static void check_tcc_backend(void)
 
     add = (int (*)(int, int))tcc_get_symbol(s, "whale_add");
     fib = (int (*)(int))tcc_get_symbol(s, "whale_fib");
+    next = (int (*)(void))tcc_get_symbol(s, "whale_next");
+    CHECK(next != NULL);
+    if (next) {
+        CHECK(next() == 13);
+        CHECK(next() == 14);
+    }
     CHECK(add != NULL);
     CHECK(fib != NULL);
     if (add)
@@ -595,6 +603,37 @@ int main(void)
         }
     }
 
+    /* Direct eval needs the interpreter's scope. It must not reach a
+       failing TinyCC compile, including when loaded from an artifact. */
+    for (int load = 0; load < 2; load++) {
+        const char *src =
+            "(function live(n) { let v = n; eval('v += 2'); return v; })";
+        JSValue code = JS_Eval(ctx, src, strlen(src), "<eval-frame>",
+                               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (load) {
+            size_t size;
+            uint8_t *data = JS_WriteObject(ctx, &size, code, JS_WRITE_OBJ_BYTECODE);
+            JS_FreeValue(ctx, code);
+            CHECK(data != NULL);
+            if (!data)
+                break;
+            code = JS_ReadObject(ctx, data, size, JS_READ_OBJ_BYTECODE);
+            js_free(ctx, data);
+        }
+        JSValue fn = JS_EvalFunction(ctx, code);
+        int before = JS_WhaleJitFailureCount();
+        CHECK(JS_IsFunction(ctx, fn));
+        for (int i = 0; i < 150; i++) {
+            JSValue arg = JS_NewInt32(ctx, i);
+            JSValue value = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+            int32_t got;
+            CHECK(JS_IsNumber(value) && JS_ToInt32(ctx, &got, value) == 0 &&
+                  got == i + 2);
+            JS_FreeValue(ctx, value);
+        }
+        JS_FreeValue(ctx, fn);
+        CHECK(JS_WhaleJitFailureCount() == before);
+    }
     check_tcc_backend();
 
     JS_FreeContext(ctx);

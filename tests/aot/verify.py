@@ -62,6 +62,21 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
             out.with_suffix(".o"), extra, "-o", linked)
         check_object(linked, machine)
         assert b"call\x00" in linked.read_bytes()
+        # A freestanding image exercises the final linker, including the
+        # empty-GOT case. PE uses the target's _start and ELF exports a DSO.
+        driver = BIN / ("whale-tcc-" + target + EXE)
+        if target == "i386-pe":
+            extra.write_text("int _start(void){return 42;}")
+            image = d / "demo.exe"
+            run(driver, "-nostdlib", extra, "-o", image)
+            pe = image.read_bytes()
+            assert pe[:2] == b"MZ"
+            assert pe[struct.unpack_from("<I", pe, 60)[0]:][:6] == b"PE\0\0L\1"
+        else:
+            extra.write_text("int answer(void){return 42;}")
+            image = d / "demo.so"
+            run(driver, "-nostdlib", "-shared", extra, "-o", image)
+            assert struct.unpack_from("<HH", image.read_bytes(), 16) == (3, machine)
 
     run(COMPILER, js, "-o", dest, "--cc", "whale-no-such-compiler", ok=False)
     js.write_text("throw Error('must not execute during compilation')")

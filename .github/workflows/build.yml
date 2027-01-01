@@ -38,9 +38,14 @@ jobs:
       - name: Install TypeScript compiler
         run: npm install --prefix temp --no-fund --no-audit --ignore-scripts typescript@5.9.3
       - uses: xmake-io/github-action-setup-xmake@v1
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         with:
           xmake-version: '3.1.3'
+      - name: Install xmake on macOS
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew install xmake
 
       - name: Install xmake and LLVM-MinGW
         if: runner.os == 'Windows'
@@ -88,6 +93,12 @@ jobs:
                        'whale_wasm_test', 'whale_ts_test', 'whale_aot_test'):
               subprocess.run([out / (name + suffix)], check=True, timeout=120)
           subprocess.run([out / ('whalejs' + suffix), 'tests/whale/fib.js'], check=True, timeout=120)
+          if '${{ matrix.arch }}' == 'x86_64':
+              subprocess.run([out / ('whale_thread_test' + suffix)], check=True, timeout=120,
+                             env={**os.environ, "WHALE_WWX64": "0"})
+      - name: Run JS regressions with default, disabled and early JIT
+        if: matrix.arch == 'x86_64'
+        run: python tests/whale/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Verify AOT native execution and cross-compilation
         if: matrix.arch == 'x86_64'
         run: python tests/aot/verify.py "${{ env.OUT }}"

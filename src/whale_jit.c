@@ -2233,8 +2233,7 @@ typedef struct WhaleLoop {
 } WhaleLoop;
 
 static WhaleLoop whale_loops[WHALE_LOOP_MAX];
-/* Loop-level stability table (definition; a forward declaration also sits
-   next to whale_field_stable below - both are tentative, they merge). */
+/* Loop-level stability table for the current compilation. */
 static uint8_t *whale_loop_stable_tab;
 /* 1 when the current emit position sits inside a shape-stable loop body
    (notes <114>). The table is filled once per compilation next to the
@@ -2258,6 +2257,7 @@ static int whale_loop_stable_here(void)
    whole body, so "written anywhere in the body" is exactly "not the same on
    the next trip". Locals can only be written through these opcodes (a local
    is a double, there is no aliasing), which makes the scan complete. */
+enum { WHALE_WRITE_COUNTER = 1, WHALE_WRITE_VALUE = 2 };
 static uint8_t *whale_loop_written;
 static int whale_loop_wn;   /* locals per head entry (var_count) */
 /* Set when any loop body contains a call: local pinning is then off (a pin
@@ -4584,6 +4584,27 @@ static int whale_backedge_convert(int k, whale_ty_t head, whale_ty_t back)
     return 0;
 }
 
+/* The continuation was compiled against the entry snapshot. Both an actual
+   goto and the synthetic jump closing a rotated for-of body must restore
+   that representation. Otherwise a sum parked as a JSValue updates its slot
+   while the following iteration and return still read the old double. */
+static int whale_reconcile_backedge(int target, const whale_ty_t *head,
+                                    whale_ty_t *cur, int var_count)
+{
+    for (int k = 0; k < var_count; k++) {
+        if (!whale_backedge_type_conflict(head[k], cur[k]))
+            continue;
+        if (!whale_backedge_convert(k, head[k], cur[k])) {
+            if (whale_dbg_env("WHALE_MERGE_DBG"))
+                fprintf(stderr, "[backedge-refuse] tgt=%d slot=%d prev=%d now=%d\n",
+                        target, k, head[k], cur[k]);
+            return 0;
+        }
+        cur[k] = head[k];
+    }
+    return 1;
+}
+
 /* Every numeric field path, including both polymorphic cache hits, must
    leave the core on a tag miss. The cold helper sets deopt and returns a
    placeholder zero. Using it could call a helper with the wrong argument,
@@ -4706,14 +4727,6 @@ static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
    lowering cannot) and no fresh object or store into an object local in a
    loop. STRUCT columns ride the same proof (columns derive from the shape).
    Field-value stores (put_field) never touch the identity. */
-/* Loop-level stability table, filled once per compilation next to the
-   shape_stable computation and read at emit time (helper above). NULL
-   outside gen; cleared with the table at out:. */
-static uint8_t *whale_loop_stable_tab;
-/* 1 when the current emit position sits inside a shape-stable loop body.
-   Lets a loop go stable even when a pre-loop store kills the function
-   level (e.g. `o.r = 0` before the loop: the shape grows once, early). */
-static int whale_loop_stable_here(void);
 static int whale_field_stable(int ta, int shape_proved)
 {
     if (!shape_proved)
@@ -6552,7 +6565,6 @@ static int whale_inline_body(const JSWhaleFuncInfo *callee, whale_ty_t *cur,
        then the union of this callee's define_field names. */
     int inline_cols = whale_inline_cols_ok && whale_str_n == 0 &&
                       whale_inline_str_n > 0;
-                      whale_inline_str_n > 0;
     if (callee->var_count != 0)
         return -1;                      /* locals would need slot remapping */
     if (callee->arg_count > 4)
@@ -8084,7 +8096,8 @@ static int whale_step_is_control(int op)
     case OP_call: case OP_call0: case OP_call1: case OP_call2: case OP_call3:
     case OP_tail_call: case OP_tail_call_method:
     case OP_call_method: case OP_array_from: case OP_apply:
-    case OP_call_constructor: case OP_iterator_call: case OP_apply_eval:
+    case OP_call_constructor: case OP_iterator_call:
+    case OP_eval: case OP_apply_eval: /* depend on the caller's live lexical frame */
         return 1;
     /* OP_for_in_start / for_of_start / for_in_next / for_of_next /
        iterator_get_value_done / iterator_close are deliberately NOT here: they
@@ -8145,7 +8158,7 @@ static int whale_step_emit(int op, int pos, int *sp_io, whale_ty_t *cur, int var
 {
     int n_pop = 0, n_push = 0, i, sp = *sp_io, fm;
     int sink0 = JS_WhaleTokSinkLen();
-    int dbg = whale_dbg_env("WHALE_STEP_DBG") != NULL;
+    int dbg = whale_dbg_env("WHALE_STEP_DBG");
 
     /* Bisect switch: WHALE_STEP_OFF=<opcode> refuses that one opcode, so a single
        hand-over can be turned off without touching the rest. It is how "object in
@@ -8448,6 +8461,34 @@ static void wt_core_call(const char *a0, const char *a1, const char *a2,
         wt_id(args[i]);
     }
     wt(')');
+}
+
+/* An iterator may be its own source. A numeric guard on the back edge
+   cannot restart it after next() consumed a value. Keep accumulators as
+   JSValues across the loop, including on the zero-iteration path. A pure
+   increment/decrement counter can stay in the numeric representation. */
+static int whale_park_iterator_locals(int body, int var_count,
+                                      whale_ty_t *cur, int *loc_slot)
+{
+    local_flush_all(var_count);
+    whale_comma_close();
+    for (int k = 0; k < var_count; ++k) {
+        if (!(whale_loop_written[(size_t)body * var_count + k] & WHALE_WRITE_VALUE)
+            || !whale_type_is_num(cur[k]))
+            continue;
+        if (cur[k] == WHALE_T_BOOL)
+            return 0; /* JS_WhaleObjSlotNum would turn true into 1 */
+        if (loc_slot[k] < 0) {
+            if (whale_objs >= WHALE_CALL_BASE)
+                return 0;
+            loc_slot[k] = whale_objs++;
+        }
+        whale_ty_t value = WHALE_VAL_T(loc_slot[k]);
+        if (!whale_backedge_convert(k, value, cur[k]))
+            return 0;
+        cur[k] = value;
+    }
+    return 1;
 }
 
 static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
@@ -8875,6 +8916,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
     whale_loop_intreg = calloc(len + 1, sizeof(*whale_loop_intreg));
     whale_loop_reuse = calloc(len + 1, sizeof(*whale_loop_reuse));
     if (!targets || !seen || !snap || !cur || !args_used || !assign_cnt ||
+        !whale_vexpr || !whale_vmat || !arg_obj_slot || !loc_slot ||
         !args_obj || !args_arr || !args_val || !args_written || !args_num ||
         !whale_lmem || !loop_back || !whale_loop_trip ||
         !whale_loop_trip_g || !whale_loop_trip_exit || !whale_loop_memset ||
@@ -9264,7 +9306,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
                     whale_obj_atoms_cnt++;
                 }
             }
-        } else if (op == OP_inc_loc || op == OP_dec_loc) {
+        } else if (op == OP_inc_loc || op == OP_dec_loc || op == OP_add_loc) {
             {   /* these write a local too, so it is not a constant.
                    Weighted higher than one put_loc: a loop counter is written
                    once per iteration. */
@@ -9721,7 +9763,9 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
                         whale_loop_has_call = 1;
                     w = whale_writes_local(qo, pc, q);
                     if (w >= 0 && w < var_count) {
-                        whale_loop_written[(size_t)h * var_count + w] = 1;
+                        whale_loop_written[(size_t)h * var_count + w] |=
+                            (qo == OP_inc_loc || qo == OP_dec_loc)
+                            ? WHALE_WRITE_COUNTER : WHALE_WRITE_VALUE;
                         if (w < WHALE_JIT_MAX_SLOTS)
                             whale_loop_heat[w] += 2;
                         /* A store into an object-holding local inside a loop
@@ -10902,8 +10946,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
                    (measured: `L0 = (L0 + _wsv[2]);` emitted twice). */
                 local_flush_all(var_count);
                 whale_comma_close();
+                int tgt = whale_rot_cont[lvl];
+                if (!whale_reconcile_backedge(tgt, snap + (size_t)tgt * state_len,
+                                              cur, var_count))
+                    { whale_out_line = __LINE__; goto out; }
                 rfm = fold_mark();
-                wk(JS_WK_GOTO); wt_slot("L", whale_rot_cont[lvl]); wt(';');
+                wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                 fold_commit(rfm);
             }
             whale_rot_inbody[lvl] = 0;
@@ -10966,30 +11014,31 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
             fold_commit(fm);
         }
-        /* Int-region mirrors enter the loop with whatever the local holds -
-           `var a = 1; for (...) a = (a + i) & 0xffff;` starts the mirror from
-           1, not from the zero it was declared with. The induction local is
-           the exception: recognition proved `g = 0` right before the head, and
-           I<g> is declared 0, so it already agrees.
-
-           Without this the mirror ran from 0 and the loop answered a value
-           that depended on the initialiser: measured `a = 1` gave 780 where
-           the answer is 781, and every call after the JIT entry was wrong.
-           The copy is one statement per mirrored local, emitted once before
-           the head label - never in the loop. */
+        /* Initialise mirrors on each fallthrough into this loop, before its
+           head label. A nested induction variable starts at zero again on
+           every outer iteration, even though its C declaration runs once.
+           Flush deferred stores while they still target the double locals. */
         if (whale_int_ok && pos == whale_int_head) {
             int dd;
 
+            whale_comma_close();
+            local_flush_all(var_count);
+            whale_comma_close();
             whale_int_in = 1;
 
             for (dd = 0; dd < var_count && dd < WHALE_JIT_MAX_SLOTS; dd++) {
                 int fm;
 
-                if (!whale_int_mirror[dd] || dd == whale_int_g)
+                if (!whale_int_mirror[dd])
                     continue;
                 fm = fold_mark();
-                wt_slot("I", dd); wt('='); wt('('); wk(JS_WK_INT); wt(')');
-                wt_slot("L", dd); wt(';');
+                wt_slot("I", dd); wt('=');
+                if (dd == whale_int_g) {
+                    wt_int(0); /* the recogniser proved g = 0 */
+                } else {
+                    wt('('); wk(JS_WK_INT); wt(')'); wt_slot("L", dd);
+                }
+                wt(';');
                 fold_commit(fm);
             }
         }
@@ -17296,38 +17345,15 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
                    a pending expression, and the label only materialised what the
                    other edge had left there. */
                 fold_materialize_live(sp, cur, var_count);
-                /* A back edge into a head the body was emitted against. The head's
-                   snapshot holds the entry edge's types, so the body reads each
-                   local in the domain that edge typed it with. A body that changes
-                   the domain (`s += g[r][c]` parks the sum as a value where the
-                   entry edge typed a number) has to bring the value back before
-                   the jump, or the head reads the wrong half of the slot. Convert
-                   where a conversion exists - the numeric one deopts on a value
-                   that is not a number, which is the case the emitted body cannot
-                   have been built for - and refuse only what has none (a laid-out
-                   struct lives in the frame columns, not in a value). */
-                if (tgt >= 0 && tgt <= len && seen[tgt] && loop_back[tgt] >= 0) {
-                    size_t base = (size_t)tgt * state_len;
-                    int k, bad = 0;
-
-                    for (k = 0; k < var_count; k++) {
-                        whale_ty_t hv = snap[base + k];
-                        whale_ty_t bv = cur[k];
-
-                        if (!whale_backedge_type_conflict(hv, bv))
-                            continue;
-                        if (whale_backedge_convert(k, hv, bv)) {
-                            cur[k] = hv;
-                            continue;
-                        }
-                        if (whale_dbg_env("WHALE_MERGE_DBG"))
-                            fprintf(stderr, "[backedge-refuse] tgt=%d slot=%d prev=%d now=%d\n",
-                                    tgt, k, hv, bv);
-                        bad = 1;
-                    }
-                    if (bad)
-                        { whale_out_line = __LINE__; goto out; }
-                }
+                if (tgt >= 0 && tgt <= len && seen[tgt] && loop_back[tgt] >= 0 &&
+                    !whale_reconcile_backedge(tgt, snap + (size_t)tgt * state_len,
+                                              cur, var_count))
+                    { whale_out_line = __LINE__; goto out; }
+                int rotate = tgt > pos + sz && tgt <= len && whale_rot_n < 8 &&
+                             loop_back[pos + sz] >= tgt && !seen[pos + sz];
+                if (rotate && tgt < len && pc[tgt] == OP_for_of_next &&
+                    !whale_park_iterator_locals(pos + sz, var_count, cur, loc_slot))
+                    { whale_out_line = __LINE__; goto out; }
                 fm = fold_mark();
                 wk(JS_WK_GOTO); wt_slot("L", tgt); wt(';');
                 fold_commit(fm);
@@ -17347,9 +17373,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
 
                    Emit the continuation first, and the body when the back edge
                    that reaches it is emitted (see the top of this loop). */
-                if (tgt > pos + sz && tgt <= len && whale_rot_n < 8 &&
-                    loop_back[pos + sz] >= 0 && loop_back[pos + sz] >= tgt &&
-                    !seen[pos + sz]) {
+                if (rotate) {
                     whale_rot_body[whale_rot_n] = pos + sz;
                     whale_rot_cont[whale_rot_n] = tgt;
                     whale_rot_inbody[whale_rot_n] = 0;
@@ -17857,11 +17881,11 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
         whale_out_num = go_num;
         whale_out_len = &go_len;
         whale_out_cap = &go_cap;
-    whale_out_owner = 0;
+        whale_out_owner = 0;
         whale_vserial = 0;
         whale_vpin_next = 0;
         memset(whale_vname, 0, sizeof(whale_vname));
-        memset(whale_vmat, 0, sizeof(whale_vmat));
+        memset(whale_vmat, 0, (stack_size + WHALE_INLINE_EXTRA) * sizeof(*whale_vmat));
         tail_mark = fold_mark();
         /* Declare the dispatcher now, in the wrapper's part of the stream.
            The prototype has to precede its use, and everything above this
@@ -18115,6 +18139,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
         free(args_obj);
     if (args_arr)
         free(args_arr);
+    free(args_val);
+    free(args_num);
     if (args_written)
         free(args_written);
     if (arg_obj_slot)

@@ -721,7 +721,9 @@ static void whale_render_one(WhaleText *t, int tok, double num)
         return;
     }
     if (tok == TOK_CDOUBLE) {
-        snprintf(tmp, sizeof(tmp), "%.17g ", num);
+        /* The text path must retain the token's floating-point type, even
+           for whole numbers (1 / 2 and -0 have different C semantics). */
+        snprintf(tmp, sizeof(tmp), "%#.17g ", num);
         whale_text_puts(t, tmp);
         return;
     }
@@ -1062,8 +1064,6 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
         whale_label_unlink(global_label_stack);
         whale_label_unlink(local_label_stack);
         global_label_stack = NULL;
-        local_label_stack = NULL;
-        local_label_stack = NULL;
         local_label_stack = NULL;
         if (unit_open) {
             preprocess_end(s);

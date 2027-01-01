@@ -992,6 +992,7 @@ typedef struct JSFunctionBytecode {
     JSWhaleNumericFn whale_aot;
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
+    uint8_t whale_direct_eval; /* lexical access needs a live interpreter frame */
     void *whale_jit_tcc;       /* owning TCCState (keeps the code alive) */
 void *whale_jit_entry2;    /* the other reading of a closure-slot call target */
 int whale_deopt_count;     /* refusals seen before the entry was retired */
@@ -3239,7 +3240,7 @@ static int whale_str_stat_on(void)
     static int on = -1;
 
     if (on < 0)
-        on = whale_dbg_env("WHALE_STR_STAT") != NULL;
+        on = whale_dbg_env("WHALE_STR_STAT");
     return on;
 }
 
@@ -3345,7 +3346,9 @@ int JS_WhaleStructNew(JSContext *ctx, const int *atoms, int nslots, int slot)
     ws->magic = WHALE_STRUCT_MAGIC;
     ws->nslots = (uint32_t)nslots;
     JS_VALUE_GET_OBJ(obj)->u.opaque = ws;
-    whale_frame_obj_slots(ctx)[slot] = obj;   /* the slot takes the reference */
+    /* A dead stack value can still own a reference in this reused slot.
+       In an iterator return() that value may be the receiver's metrics. */
+    JS_WhaleObjSlot(ctx, slot, obj);
     return 1;
 }
 
@@ -3892,7 +3895,7 @@ void JS_WhaleDeoptNote(JSContext *ctx, int flag)
     /* Cached: this runs on every compiled call return, and a getenv per call
        was measurable all by itself (the CRT consults the process environment). */
     if (dbg < 0)
-        dbg = whale_dbg_env("WHALE_DEOPT_DBG") != NULL;
+        dbg = whale_dbg_env("WHALE_DEOPT_DBG");
     if (dbg) {
         JSFunctionBytecode *fb = NULL;
         JSStackFrame *sf = ctx ? ctx->rt->current_stack_frame : NULL;
@@ -3928,7 +3931,7 @@ void JS_WhaleDeoptWhy(JSContext *ctx, int code)
     else
         ctx->whale.stat_deopt_guard++;
     if (dbg < 0)
-        dbg = whale_dbg_env("WHALE_DEOPT_DBG") != NULL;
+        dbg = whale_dbg_env("WHALE_DEOPT_DBG");
     if (dbg)
         fprintf(stderr, "[deopt-why] code=%d (0=guard 1=shape 2=tag)\n", code);
 }
@@ -4578,7 +4581,7 @@ typedef struct WhaleMemo WhaleMemo;
 static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValue *out);
 static void whale_memo_insert(JSContext *ctx, WhaleMemo *m, int argc,
                               const JSValue *argv, JSValue ret);
-static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b);
+static void whale_memo_disable(JSRuntime *rt, JSFunctionBytecode *b);
 /* Version-table dispatch (defined below, used by both call paths). */
 static void *whale_ver_pick(JSContext *ctx, JSFunctionBytecode *b,
                             JSValue *arg_buf, int argc, int *is_gen);
@@ -4773,7 +4776,7 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
             return 1;
         }
         if (memo_hit < 0)
-            whale_memo_disable(ctx, b);
+            whale_memo_disable(rt, b);
     }
 
     whale_deopt = whale_nat_deopt;
@@ -5610,7 +5613,7 @@ static void whale_memo_free(JSRuntime *rt, WhaleMemo *m)
    what the callers already test, so clearing it stops the table being
    consulted or filled from here on, and the memory goes back now instead of at
    bytecode free. */
-static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
+static void whale_memo_disable(JSRuntime *rt, JSFunctionBytecode *b)
 {
     WhaleMemo *m = b->whale_memo;
 
@@ -5621,7 +5624,7 @@ static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
     b->whale_memo = NULL;
     /* Lookup has returned. Both call paths recheck whale_pure before
        insertion, including callers above a recursive invocation. */
-    whale_memo_free(ctx->rt, m);
+    whale_memo_free(rt, m);
 }
 
 /* Drop what has not been used for a while. Entries are numeric, so there is
@@ -6295,7 +6298,7 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
     JSWhaleContext *w = &ctx->whale;
     uintptr_t call_key = 0;
 
-    if (w->jit_mode == JS_JIT_OFF)
+    if (w->jit_mode == JS_JIT_OFF || b->whale_direct_eval)
         return 0;
 
     w->stat_requests++;
@@ -6614,7 +6617,8 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
    whale_jit_tried short-circuits it. */
 static void whale_note_backedge(JSContext *ctx, JSFunctionBytecode *b)
 {
-    if (b->whale_jit_tried)     /* compiled, or tried and gave up */
+    if (b->whale_jit_tried || b->whale_direct_eval ||
+        ctx->whale.jit_mode == JS_JIT_OFF)
         return;
     /* the back edge is what pushes a looping function to the threshold, so the
        observation window has to open here as well as in whale_on_call */
@@ -23929,7 +23933,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        a few lines below - "is this the first call of an eager candidate?" - and
        the two agree, which is what makes the reservation line up with the
        compile. */
-    whale_eager_here = (!b->whale_needs_obj && !b->whale_jit_tried &&
+    whale_eager_here = (!b->whale_direct_eval && !b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
     /* Every compiled entry of this function may park objects in frame slots.
        whale_needs_obj is sticky (set by any compile, never cleared) and a frame
@@ -23993,7 +23997,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         if (memo_hit > 0)
             return memo_ret;
         if (memo_hit < 0)
-            whale_memo_disable(ctx, b);
+            whale_memo_disable(rt, b);
     }
 
     local_buf = alloca(alloca_size);
@@ -43292,6 +43296,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* The loops compute_stack_size found while walking the bytecode. Carried over
        here so the generator can read them off the function later. */
     b->whale_loop_count = fd->whale_loop_count;
+    b->whale_direct_eval = fd->has_eval_call;
     /* The per-position stack depth, same reason: the generator restores `sp` at
        a jump target from it. Ownership moves to the bytecode. */
     b->whale_stack_level = fd->whale_stack_level;
@@ -45847,6 +45852,8 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
+        if (op == OP_eval || op == OP_apply_eval)
+            b->whale_direct_eval = 1;
         len = short_opcode_info(op).size;
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
@@ -71264,7 +71271,7 @@ static int whale_step_dbg_on(void)
     static int on = -1;
 
     if (on < 0)
-        on = whale_dbg_env("WHALE_STEP_DBG") != NULL;
+        on = whale_dbg_env("WHALE_STEP_DBG");
     return on;
 }
 

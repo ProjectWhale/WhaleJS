@@ -175,6 +175,11 @@ int main(void)
         printf("FAIL %s:%d: reference JS_ToInt32 failed\n",
                __FILE__, __LINE__);
         failures++;
+    } else if (ref != 17484) {
+        /* Comparing only against other JIT threads missed a stale inner-loop
+           counter on TinyCC: every thread returned the first row (29). */
+        printf("FAIL %s:%d: got %d, expected 17484\n", __FILE__, __LINE__, (int)ref);
+        failures++;
     } else {
         ref_ok = 1;
     }
