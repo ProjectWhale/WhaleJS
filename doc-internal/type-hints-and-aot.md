@@ -6,7 +6,9 @@ script's constant pools before execution. It copies up to eight argument
 categories into the matching function bytecode. Names and arity are hints,
 never identity. Ambiguous signatures are ignored. A mismatch cancels the
 shorter warm-up. A hit still takes all ordinary type guards. JS_JIT_OFF
-and the debug threshold override take precedence.
+and the debug threshold override take precedence. The
+[typed bytecode API](typed-bytecode.md) also exposes local type information
+to the host and both code generators.
 
 The optional whalejs-aot archive accepts a compile-only script or a graph
 of ES modules. It writes one C translation unit and a header without running
@@ -94,6 +96,9 @@ Link with `libwhalejs-aot.a` then `libwhalejs.a` for the destination ABI.
 `--cc` searches beside the driver and in the SDK's `../lib` directory.
 Use `--libdir` to select a different pair of archives. Use a matching build
 of the engine on both sides of a cross-compilation.
+See [Linux libc](aot-libc.md) for linking against glibc and musl. Both
+compiler paths use the same generated C. Final linking requires matching
+runtime libraries for the selected target and libc.
 
 `--target` runs a bundled `whale-tcc-*` driver with `-nostdlib -r`.
 Targets are `x86_64`, `arm64` and `i386-pe`. TinyCC uses an ELF intermediate

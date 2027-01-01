@@ -11924,3 +11924,28 @@ SOLVED
 ww_emit_all 为每个语句记录机器码位置。在修补完所有跳转后，生成的镜像不再
 引用该表。成功和失败都应在调用点释放它。用 ASan 泄漏检测运行带类型提示的
 whale_ts_test --simple，确认命中 x64 发码路径。见 doc-internal/jit-stress.md。
+
+# <321>: 将变量类型绑定到实际字节码
+SOLVED
+
+JS_WhaleTSParseSimple 直接返回带类型信息的编译结果。完整前端和离线 JSON
+使用 JS_WhaleTSCompileBytecode。局部类型按函数和绑定名匹配，排除重复函数
+和被遮蔽的局部变量。方法和箭头函数可能没有 func_name，需要读取父字节码的
+define_method 或 set_name 来匹配名称，不应更改函数对 JS 可见的 name。
+在释放前端、实例化函数前后分别查询，验证原子和局部槽的生命周期。
+见 doc-internal/typed-bytecode.md 和 tests/ts/test_local_types.inc。
+
+# <322>: 内建 TS 的对象结构与运行时类别
+TIPS
+
+在内建前端保留对象字段类型和方法签名，检查接口兼容性、构造器初始化、
+读写及调用。进入字节码时将结构归约为 JS_WHALE_OBJECT。结构兼容不代表
+运行时布局相同，仍需保留 JS 属性访问和类型保护。见 tests/ts/objects.ts。
+
+# <323>: 外部编译器与内置 TinyCC 的 libc 边界
+TIPS
+
+SDK 和生成的 C 使用同一份 AOT 声明。生成 C 时无需目标头文件，TinyCC
+产生的可重定位对象也不包含启动代码。最终链接必须选择同架构、同 libc
+的引擎和 AOT 运行库。tests/aot/verify_libc.py 分别核对 glibc 和 musl
+的 ELF 加载器、静态依赖及程序输出。见 doc-internal/aot-libc.md。

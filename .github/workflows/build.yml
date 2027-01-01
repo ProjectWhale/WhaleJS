@@ -137,6 +137,12 @@ jobs:
       - name: Compare complete AOT programs with the interpreter
         if: runner.os == 'Linux' && matrix.arch == 'x86_64'
         run: python tests/aot/verify_programs.py "${{ env.OUT }}"
+      - name: Link the same AOT program with glibc and musl
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          python tests/aot/verify_libc.py "${{ env.OUT }}"
       - name: Compare realistic JIT workloads against Node and the interpreter
         if: matrix.arch == 'x86_64'
         run: python tests/stress/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"

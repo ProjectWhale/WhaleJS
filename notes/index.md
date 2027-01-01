@@ -3516,3 +3516,9 @@ VAL 路径本身还有既有缺陷（多处 `[object Object]`、SEGV），不是
 <319>(TIPS): 多文件 AOT 以模块名和单元内的函数序号绑定代码。见 current.md <319>
 
 <320>(SOLVED): x64 JIT 发码后释放临时标签表。见 current.md <320>
+
+<321>(SOLVED): 编译时将变量类型绑定到字节码，识别箭头函数和方法的静态名称。见 current.md <321>
+
+<322>(TIPS): 内建 TS 的对象结构只用于静态检查，运行时保留 JS 属性语义。见 current.md <322>
+
+<323>(TIPS): 同一份 AOT C 源码用目标工具链和对应的 libc 运行库链接。见 current.md <323>
