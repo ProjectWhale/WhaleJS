@@ -11,6 +11,24 @@ xmake run whale_test
 xmake whale_pack
 ```
 
+## 扩展的构建入口
+
+根目录的 `xmake.lua` 加载 `extensions.lua`。两个静态库均为默认目标，
+各自仅包含本扩展的 C 源文件和公开头文件。单独构建时不依赖另一扩展。
+`whale_ts_test` 和 `whale_aot_test` 分别链接对应扩展和引擎。只有
+`whalec` 同时链接两者，并构建同目录下的三个 TinyCC 交叉工具。
+
+```sh
+xmake build -y whalejs-ts whalejs-aot
+xmake build -y whalec whale_ts_test whale_aot_test
+xmake run whale_ts_test --simple
+xmake run whale_aot_test
+```
+
+CI 在全量构建前显式构建上述目标。前两项输出 `libwhalejs-ts.a`
+与 `libwhalejs-aot.a`。构建库和使用 C11 内建模式都不依赖 Node。
+[外部 TypeScript 编译器验证](typescript7.md) 另测官方 JS 版和 Go 版。
+
 ## 目标和 ABI
 
 * Windows x64、Linux x86-64 的 JIT 可用两个后端。Windows 专用的机器码探针
@@ -30,7 +48,7 @@ xmake whale_pack
 
 `xmake whale_pack` 构建目标后写入 `build/package/`，按平台和架构分成
 `*-devel.zip` 和 `*-preview.zip`。开发包包括头文件、静态库、动态库、
-Windows 导入库及 `bin/` 下的编译工具和 TS 前端。TS 前端另需 Node.js 和
+Windows 导入库及 `bin/` 下的编译工具和 TS 桥。外部 TS 模式另需 Node.js 和
 typescript 包。预览包只带命令行解释器、嵌入示例、Wasm 示例与许可证。
 打包时只接受当前目标目录的文件，缺失时立即失败。
 

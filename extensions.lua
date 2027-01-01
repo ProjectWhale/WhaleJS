@@ -1,9 +1,11 @@
 -- These two extensions only meet in the command-line tool.
-function whale_extensions(link_whale, qjs_defines, jit_enabled)
+function whale_extensions(link_whale, qjs_defines)
     for _, name in ipairs({"ts", "aot"}) do
         target("whalejs-" .. name)
             set_kind("static")
+            set_default(true)
             add_files("src/whale_" .. name .. ".c")
+            add_headerfiles("src/(whale_" .. name .. ".h)")
             add_includedirs("src", {public = true})
             add_defines(qjs_defines)
         target_end()
@@ -19,12 +21,15 @@ function whale_extensions(link_whale, qjs_defines, jit_enabled)
     end
 
     -- Build the compiler as a host tool even on interpreter-only hosts.
+    local drivers = {}
     for _, driver in ipairs({
         {"x86_64", "TCC_TARGET_X86_64"},
         {"arm64", "TCC_TARGET_ARM64"},
         {"i386-pe", "TCC_TARGET_I386", "TCC_TARGET_PE"}
     }) do
-        target("whale-tcc-" .. driver[1])
+        local name = "whale-tcc-" .. driver[1]
+        table.insert(drivers, name)
+        target(name)
             set_kind("binary")
             add_files("src/tcc/whale_tcc_driver.c")
             add_includedirs("src/tcc", "thirdparty/tcc-runtime")
@@ -36,9 +41,16 @@ function whale_extensions(link_whale, qjs_defines, jit_enabled)
 
     target("whalec")
         set_kind("binary")
+        set_default(true)
         set_rundir("$(projectdir)")
         add_files("src/whalec.c")
         add_deps("whalejs-ts", "whalejs-aot", "whalejs_static")
+        -- The drivers are separate processes, never linker inputs.
+        add_deps(drivers, {inherit = false})
+        add_installfiles("tools/whale_ts.cjs", {prefixdir = "bin"})
+        after_build(function (target)
+            os.cp(path.join(os.projectdir(), "tools", "whale_ts.cjs"), target:targetdir())
+        end)
         add_defines(qjs_defines)
         link_whale(false)
     target_end()

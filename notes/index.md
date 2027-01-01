@@ -3508,3 +3508,11 @@ VAL 路径本身还有既有缺陷（多处 `[object Object]`、SEGV），不是
 <315>(TIPS): 直接 eval 和全局声明检查需要解释器帧。见 current.md <315>
 
 <316>(SOLVED): 旋转的 for-of 回边必须同步累加器的存储位置。见 current.md <316>
+
+<317>(TIPS): 用空 PATH 验证内建 TS 前端，用同一份 npm 安装验证外部检查和发码。见 current.md <317>
+
+<318>(SOLVED): 为静态函数同时生成保守 AOT 入口，类型失配时保持副作用与续执行位置。见 current.md <318>
+
+<319>(TIPS): 多文件 AOT 以模块名和单元内的函数序号绑定代码。见 current.md <319>
+
+<320>(SOLVED): x64 JIT 发码后释放临时标签表。见 current.md <320>

@@ -80,6 +80,10 @@ jobs:
       - name: Configure Unix
         if: runner.os != 'Windows'
         run: xmake f -y -p ${{ matrix.plat }} -a ${{ matrix.arch }} -m release
+      - name: Build standalone extensions
+        run: xmake build -y whalejs-ts whalejs-aot
+      - name: Build compiler and C tests
+        run: xmake build -y whalec whale_ts_test whale_aot_test
       - name: Build all targets
         run: xmake -y
       - name: Check DLL exports for the x64 JIT
@@ -101,12 +105,38 @@ jobs:
           if '${{ matrix.arch }}' == 'x86_64':
               subprocess.run([out / ('whale_thread_test' + suffix)], check=True, timeout=120,
                              env={**os.environ, "WHALE_WWX64": "0"})
+          subprocess.run([out / ('whale_ts_test' + suffix), '--simple'], check=True,
+                         env={**os.environ, "PATH": "", "WHALE_TYPESCRIPT": "missing"})
+      - name: Verify external bridge with TypeScript 5.9.3
+        if: matrix.arch == 'x86_64'
+        run: python tests/ts/verify_bridge.py 5.9.3 "${{ env.OUT }}"
+      - name: Verify native TypeScript 7.0 project snapshots and tsc
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        env:
+          WHALE_TYPESCRIPT: ${{ github.workspace }}/temp/ts70/node_modules/typescript
+        run: |
+          npm install --prefix temp/ts70 --no-fund --no-audit --ignore-scripts typescript@7.0.2
+          python tests/ts/verify_bridge.py 7.0.2 "${{ env.OUT }}"
+      - name: Verify native TypeScript 7.1 compiler API and C integration
+        env:
+          WHALE_TYPESCRIPT: ${{ github.workspace }}/temp/ts71/node_modules/typescript
+        run: |
+          npm install --prefix temp/ts71 --no-fund --no-audit --ignore-scripts typescript@7.1.2
+          python tests/ts/verify_bridge.py 7.1.2 "${{ env.OUT }}"
+      - name: Verify native TypeScript 7.1 and multi-file AOT together
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        env:
+          WHALE_TYPESCRIPT: ${{ github.workspace }}/temp/ts71/node_modules/typescript
+        run: python tests/aot/verify.py "${{ env.OUT }}"
       - name: Run JS regressions with default, disabled and early JIT
         if: matrix.arch == 'x86_64'
         run: python tests/whale/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Verify AOT native execution and cross-compilation
         if: matrix.arch == 'x86_64' || runner.os == 'Linux'
         run: python tests/aot/verify.py "${{ env.OUT }}"
+      - name: Compare complete AOT programs with the interpreter
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        run: python tests/aot/verify_programs.py "${{ env.OUT }}"
       - name: Compare realistic JIT workloads against Node and the interpreter
         if: matrix.arch == 'x86_64'
         run: python tests/stress/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"
@@ -147,7 +177,9 @@ jobs:
       - name: Cross-build and run without a native JIT
         run: |
           xmake f -y -p cross -a riscv64 --sdk=/usr --cross=riscv64-linux-gnu- -m release --jit=n
+          xmake build -y whalejs-ts whalejs-aot whalec
           xmake -y
+          qemu-riscv64 -L /usr/riscv64-linux-gnu build/cross/riscv64/release/whale_ts_test --simple
           for test in whale_test whale_promise_test whale_thread_test whale_wasm_test whale_demo; do
             qemu-riscv64 -L /usr/riscv64-linux-gnu "build/cross/riscv64/release/$test"
           done

@@ -7,6 +7,9 @@
 -- 产物（本工程是**库**，不是专用解释器）：
 --   libwhalejs.a        静态库（引擎 + libc + TCC JIT 后端）
 --   libwhalejs-wasm.a  WebAssembly 扩展（可选，独立静态库，wasm3）
+--   libwhalejs-ts.a    TypeScript 扩展，含内建 C11 检查器与外部编译器桥
+--   libwhalejs-aot.a   离线编译与执行扩展
+--   whalec             同时链接上述两个扩展，构建三个 TinyCC 交叉编译器
 --   whalejs.dll/.so     动态库（Windows 另有导入库 whalejs.dll.a）
 --   whalejs(.exe)       CLI，兼作手工验证与 perftest 的引擎命令
 --   whale_test(.exe)    单元测试
@@ -318,5 +321,7 @@ target("whale_demo")
     add_defines(qjs_defines)
     link_whale(false)
 
+-- xmake build whalejs-ts whalejs-aot 只构建两个独立静态库。
+-- xmake build whalec 还构建引擎和交叉工具，解释器模式同样可用。
 includes("extensions.lua")
-whale_extensions(link_whale, qjs_defines, jit_enabled)
+whale_extensions(link_whale, qjs_defines)
