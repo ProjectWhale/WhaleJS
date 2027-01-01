@@ -1243,7 +1243,7 @@ static int wasm_call_native(JSContext *ctx, WasmFn *wf, int argc,
             core->poisoned = 1;
             return -1;
         }
-        return JS_ThrowTypeError(ctx,
+        return wasm_throw_error(ctx, "RuntimeError",
             "wasm trap: out of bounds or integer divide"), -1;
     }
 
@@ -1597,7 +1597,6 @@ static JSValue wasm_throw_error(JSContext *ctx, const char *name,
         return JS_EXCEPTION;
     }
     JS_FreeValue(ctx, ctor);
-    JS_FreeValue(ctx, ctor);
     return JS_ThrowInternalError(ctx, "%s: %s", name, msg);
 }
 
@@ -1718,6 +1717,7 @@ static void wasm_link_imports(JSContext *ctx, WasmCore *core, JSValueConst impor
 /* Scan the module's type/function/code sections and translate every function
  * it can. Returns a dense table of func_count entries, or NULL when the module
  * has no code to translate. Free with free(). */
+#ifndef WHALE_WASM_INTERPRETER_ONLY
 static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *count)
 {
     size_t len = 0;
@@ -2175,6 +2175,8 @@ static NativeFn *wasm_translate_module(JSContext *ctx, WasmCore *core, int *coun
     return tab;
 }
 
+#endif
+
 /* Build Instance.exports from the module's export section. */
 static JSValue wasm_build_exports(JSContext *ctx, WasmCore *core)
 {
@@ -2400,10 +2402,12 @@ static JSValue wasm_instantiate_module(JSContext *ctx, JSValueConst module_obj,
        WHALE_WASM_NOTRANSLATE is a diagnostic switch: it forces every function
        onto wasm3, which is how the two paths are compared without changing the
        module. */
+#ifndef WHALE_WASM_INTERPRETER_ONLY
     if (getenv("WHALE_WASM_NOTRANSLATE"))
         core->native = NULL;
     else
         core->native = wasm_translate_module(ctx, core, &core->native_count);
+#endif
     /* the table was resolved in the generation the translate step produced */
     core->sym_gen = JS_WhaleJitGeneration();
 

@@ -3297,11 +3297,12 @@ static int em_selfcall(WWEmit *e, int node)
     if (!ww_b(c, 0xC7) || !ww_b(c, 0x44) || !ww_b(c, 0x24)
         || !ww_b(c, (uint8_t)e->fr->off_scdeopt) || !ww_d32(c, 0))
         return -1;
-    if (!ww_mov64_rsp(c, X_RCX, e->fr->off_ctx, 0)
-        || !ww_mov64_rsp(c, X_RDX, e->fr->off_args, 0)
-        || !ww_lea_rsp(c, X_R8, area)
-        || !ww_lea_rsp(c, X_R9, e->fr->off_scdeopt))
+    if (!ww_mov64_rsp(c, WW_PREG_CTX, e->fr->off_ctx, 0)
+        || !ww_mov64_rsp(c, WW_PREG_ARGS, e->fr->off_args, 0)
+        || !ww_lea_rsp(c, WW_PREG_AN, area)
+        || !ww_lea_rsp(c, WW_PREG_DEOPT, e->fr->off_scdeopt))
         return -1;
+#if WWABI_WIN
     /* stack args: ret_obj = NULL at [rsp+0x20], var_refs at [rsp+0x28] */
     if (!ww_b(c, 0x48) || !ww_b(c, 0xC7) || !ww_b(c, 0x44)
         || !ww_b(c, 0x24) || !ww_b(c, 0x20) || !ww_d32(c, 0))
@@ -3309,6 +3310,11 @@ static int em_selfcall(WWEmit *e, int node)
     if (!ww_mov64_rsp(c, X_RAX, e->fr->off_varrefs, 0)
         || !ww_mov64_rsp(c, X_RAX, 0x28, 1))
         return -1;
+#else
+    if (!ww_mov_r32_imm(c, X_R8, 0)
+        || !ww_mov64_rsp(c, WW_PREG_VREFS, e->fr->off_varrefs, 0))
+        return -1;
+#endif
     if (!ww_call_rel32(c, -1))
         return -1;
     /* cmp dword [rsp+scdeopt], 0; jne deopt */
@@ -4541,7 +4547,7 @@ static int ww_emit_prologue(WWEmit *e)
             || !ww_mov_r32_imm(c, X_R8, idx)
 #else
         if (!ww_mov64_rsp(c, WW_PREG_CTX, fr->off_ctx, 0)
-            || !ww_mov64_rsp(c, WW_PREG_VREFS, fr->off_varrefs, 0)
+            || !ww_mov64_rsp(c, X_RSI, fr->off_varrefs, 0)
             || !ww_mov_r32_imm(c, X_RDX, idx)
 #endif
             || !ww_call_abs(c, (void *)JS_WhaleVarRefPval)
@@ -4899,7 +4905,9 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
     ww_frame_build(&e, &fr);
     e.xmm_free = 0x3F;
     e.gpr_free = 0x3F;
-    if (!ww_emit_all(&e))
+    ok = ww_emit_all(&e);
+    free(e.label_code);
+    if (!ok)
         goto fail;
 
     /* final image: [code][pad16][vec16][doubles][int32s] */

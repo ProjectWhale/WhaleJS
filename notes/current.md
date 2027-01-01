@@ -11844,3 +11844,108 @@ perftest 26 例、tests/whale 24 个全部与 node 一致）。这一步先单�
 记在这里备查：`OP_catch` 的 `fold_set` 是 `jit-big-frame` 那 1 次编译失败的原因，
 改成 `fold_commit` 能消掉它，但要在那之前先查清「编译成功后 `_createForOfIteratorHelper`
 为什么算错」（它的 `if (!t) throw` 被触发了，即 `t` 为 falsy）。
+
+# <312>: 按目标 ABI 选择 JIT 并分别验证开发包和预览包
+SOLVED
+
+Windows i386 的 JSValue 使用 8 字节 NaN boxing，现有包装器需要 16 字节。
+在 i386 和无后端架构上默认关闭 JIT。Windows ARM64 的 Wasm 暂用 wasm3。
+macOS ARM64 将写完的代码页切换为可执行，保留可写的数据页。x86-64
+同时测试直接发码与 TinyCC 路径，线程用例必须得到 17484。
+打包以本次 xmake 配置为准，解包后检查 CPU、静态和动态链接、示例输出。
+RISC-V 在 QEMU 下执行。详见 doc-internal/build.md。
+
+# <313>: TypeScript 类型提示只调整预热，离线编译保留运行时检查
+TIPS
+
+使用官方编译器做语义检查、类别归约及代码生成。TS 与 AOT 各自是独立静态库。
+函数名和参数数目同时匹配时，最多保留八个类别，类型不匹配就取消缩短的预热。
+离线代码只接收无副作用的数值叶函数，其余函数保留字节码。跨进程只传递常量池
+序号和参数个数，目标运行时验证整张表后再安装入口。C 文本中整数除法和负零
+容易失真，折叠结果应保留浮点类型，NaN 和无穷大也要输出合法的 C 表达式。
+见 doc-internal/typescript.md、doc-internal/type-hints-and-aot.md 和 tests/aot/verify.py。
+
+# <314>: 修复 <311> 的 catch 语句、迭代值和可观察副作用
+SOLVED
+
+catch 初始化以语句提交，另记保存异常的 JSValue 槽。跟踪 step.value 经局部变量
+传递给调用方的过程，保留对象身份。属性键转换、赋值和方法调用抛出的异常使用
+统一的处理路径，不能从头重放。用内部未初始化标记区分未写入和返回 undefined。
+热点 profile 持有的 shape 引用需要逐一参与 GC 遍历，迭代器关闭时复用的返回槽
+也要释放原值。见 doc-internal/jit-iterator.md 及 tests/whale/jit-iterator*.js。
+
+# <315>: 直接 eval 和全局声明检查需要解释器帧
+TIPS
+
+在栈分析与反序列化时识别 OP_eval、OP_apply_eval 和 OP_check_define_var，
+在预热和回边触发前跳过所属帧。由 eval 返回的函数仍可独立编译。
+将 eval 加进通用单步白名单会丢失词法环境、作用域索引和局部变量的实时值。
+通过脚本和字节码往返测试检查闭包读写、严格模式、异常、替代函数及展开参数。
+见 doc-internal/jit-eval.md。
+
+# <316>: 旋转的 for-of 回边必须同步累加器的存储位置
+SOLVED
+
+Map 解构循环的隐式回边曾将计算结果保留在 JSValue 槽，而退出路径仍读原来的
+double，导致总数为零。按目标快照统一两条边的存储位置。一次性迭代器可能在
+中途返回字符串，提前选择稳定的 JSValue 槽以免重放丢掉已消费的前缀。
+tests/stress/verify.py 将分批校验值与 Node、解释器、默认和提前 JIT 比对，
+同时检查迭代关闭次数、异常计数和编译器错误。见 doc-internal/jit-stress.md。
+
+# <317>: 内建 TS 检查与外部编译器的边界
+TIPS
+
+whalejs-ts 的简单模式在进程内检查和擦除类型，遇到不支持的语法返回诊断。
+清空 PATH 运行 whale_ts_test --simple 可以发现意外的外部依赖。完整模式中
+5.9 使用传统接口，7.0 用项目快照查询签名并调用同包 tsc，7.1 可直接发码。
+根据所选包的导出表加载接口，避免检查和发码使用不同版本。单独构建 whalec
+时也要复制桥脚本并验证两个扩展的链接。见 doc-internal/typescript7.md。
+
+# <318>: 类型回退和挂起时使用保守 AOT 入口
+SOLVED
+
+离线编译为入口和嵌套函数生成保守 C 控制流，数值优化只在任何可观察操作前
+检查参数。与解释器共享操作实现，跳转和立即数在编译期确定，异常和挂起
+在原栈帧上恢复。类型失配不能重放对象转换、getter 或迭代关闭。
+关闭运行时 JIT 并不禁用已绑定的 AOT。动态 eval 产生的代码仍用解释器。
+用 tests/aot/verify_programs.py 比对脚本和压力样例。见 doc-internal/aot-conservative.md。
+
+# <319>: 多文件 AOT 的模块身份
+TIPS
+
+按解析后的逻辑模块名保存编译单元，保持入口在首位。加载前先注册模块加载器，
+让 QuickJS 的模块缓存处理共享绑定和循环引用。每个单元的根函数编号从零开始，
+生成的 C 符号在整个程序中唯一。静态导入随入口收集，动态导入由宿主显式提供。
+删除输入后再运行可执行文件，验证模块没有回读源文件。见 tests/aot/verify.py。
+
+# <320>: x64 JIT 临时标签表的生命周期
+SOLVED
+
+ww_emit_all 为每个语句记录机器码位置。在修补完所有跳转后，生成的镜像不再
+引用该表。成功和失败都应在调用点释放它。用 ASan 泄漏检测运行带类型提示的
+whale_ts_test --simple，确认命中 x64 发码路径。见 doc-internal/jit-stress.md。
+
+# <321>: 将变量类型绑定到实际字节码
+SOLVED
+
+JS_WhaleTSParseSimple 直接返回带类型信息的编译结果。完整前端和离线 JSON
+使用 JS_WhaleTSCompileBytecode。局部类型按函数和绑定名匹配，排除重复函数
+和被遮蔽的局部变量。方法和箭头函数可能没有 func_name，需要读取父字节码的
+define_method 或 set_name 来匹配名称，不应更改函数对 JS 可见的 name。
+在释放前端、实例化函数前后分别查询，验证原子和局部槽的生命周期。
+见 doc-internal/typed-bytecode.md 和 tests/ts/test_local_types.inc。
+
+# <322>: 内建 TS 的对象结构与运行时类别
+TIPS
+
+在内建前端保留对象字段类型和方法签名，检查接口兼容性、构造器初始化、
+读写及调用。进入字节码时将结构归约为 JS_WHALE_OBJECT。结构兼容不代表
+运行时布局相同，仍需保留 JS 属性访问和类型保护。见 tests/ts/objects.ts。
+
+# <323>: 外部编译器与内置 TinyCC 的 libc 边界
+TIPS
+
+SDK 和生成的 C 使用同一份 AOT 声明。生成 C 时无需目标头文件，TinyCC
+产生的可重定位对象也不包含启动代码。最终链接必须选择同架构、同 libc
+的引擎和 AOT 运行库。tests/aot/verify_libc.py 分别核对 glibc 和 musl
+的 ELF 加载器、静态依赖及程序输出。见 doc-internal/aot-libc.md。

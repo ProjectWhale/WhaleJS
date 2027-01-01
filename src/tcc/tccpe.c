@@ -80,6 +80,7 @@
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
+typedef signed short SHORT;
 typedef unsigned int DWORD;
 typedef unsigned long long ULONGLONG;
 #pragma pack(push, 1)
@@ -812,7 +813,7 @@ static void pe_build_imports(struct pe_info *pe)
     if (whale_dbg_env("WHALE_JIT_DUMP"))
         fprintf(stderr, "[pe] build_imports: ndlls=%d sym_cnt=%d data_offset=%u sh_addr=%p imagebase=%p\n",
                 ndlls, sym_cnt, (unsigned)pe->thunk->data_offset,
-                (void*)pe->thunk->sh_addr, (void*)pe->imagebase);
+                (void*)(uintptr_t)pe->thunk->sh_addr, (void*)(uintptr_t)pe->imagebase);
 
     if (0 == sym_cnt)
         return;

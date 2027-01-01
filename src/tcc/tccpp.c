@@ -155,7 +155,8 @@ typedef struct TinyAlloc {
 } TinyAlloc;
 
 typedef struct tal_header_t {
-    unsigned  size;
+    /* TokenSym includes host pointers, including in a cross compiler. */
+    _Alignas(void *) unsigned size;
 #ifdef TAL_DEBUG
     int     line_num; /* negative line_num used for double free check */
     char    file_name[TAL_DEBUG_FILE_LEN + 1];
@@ -244,7 +245,8 @@ static void *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_
     tal_header_t *header;
     void *ret;
     int is_own;
-    unsigned adj_size = (size + 3) & -4;
+    const unsigned align = _Alignof(tal_header_t);
+    unsigned adj_size = (size + align - 1) & ~(align - 1);
     TinyAlloc *al = *pal;
 
 tail_call:
@@ -263,7 +265,7 @@ tail_call:
             al->p += adj_size + sizeof(tal_header_t);
             if (is_own) {
                 header = (((tal_header_t *)p) - 1);
-                memcpy(ret, p, header->size);
+                memcpy(ret, p, header->size < adj_size ? header->size : adj_size);
 #ifdef TAL_DEBUG
                 header->line_num = -header->line_num;
 #endif
@@ -282,7 +284,7 @@ tail_call:
             al->nb_allocs--;
             ret = tal_realloc(*pal, 0, size);
             header = (((tal_header_t *)p) - 1);
-            memcpy(ret, p, header->size);
+            memcpy(ret, p, header->size < size ? header->size : size);
 #ifdef TAL_DEBUG
             header->line_num = -header->line_num;
 #endif

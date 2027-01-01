@@ -945,7 +945,7 @@ int main(void)
         eval_and_check_string(ctx,
             "var d = WebAssembly.instantiate(__divmod, {}).instance.exports;\n"
             "function t(f) { try { f(); return 'none'; }\n"
-            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "  catch (e) { return e instanceof WebAssembly.RuntimeError ? 'trap' : 'wrong'; } }\n"
             "t(function(){ d.divs(1, 0) }) + ' ' + t(function(){ d.divu(1, 0) })",
             "trap trap", "i32 division by zero traps");
 
@@ -953,7 +953,7 @@ int main(void)
         eval_and_check_string(ctx,
             "var d = WebAssembly.instantiate(__divmod, {}).instance.exports;\n"
             "function t(f) { try { f(); return 'none'; }\n"
-            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "  catch (e) { return e instanceof WebAssembly.RuntimeError ? 'trap' : 'wrong'; } }\n"
             "t(function(){ d.divs(-2147483648, -1) })",
             "trap", "i32 INT_MIN / -1 traps");
 
@@ -969,7 +969,7 @@ int main(void)
         eval_and_check_string(ctx,
             "var b = WebAssembly.instantiate(__boundmod, {}).instance.exports;\n"
             "function t(f) { try { f(); return 'none'; }\n"
-            "  catch (e) { return e instanceof TypeError ? 'trap' : 'wrong'; } }\n"
+            "  catch (e) { return e instanceof WebAssembly.RuntimeError ? 'trap' : 'wrong'; } }\n"
             "t(function(){ b.ld8(65535) }) + ' ' + t(function(){ b.ld8(65536) }) +\n"
             "' ' + t(function(){ b.ld8(65537) }) + ' ' + t(function(){ b.ld32(65532) }) +\n"
             "' ' + t(function(){ b.ld32(65533) }) + ' ' + t(function(){ b.st8(65536, 1) })",

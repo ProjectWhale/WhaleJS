@@ -988,8 +988,14 @@ typedef struct JSFunctionBytecode {
 
     /* WhaleJS: JIT/AOT 状��（零初始化，�?? src/whalejs.h�?*/
     uint32_t whale_call_count; /* 调用次数，用于热点判�?*/
+    uint32_t whale_arg_hints;  /* four bits per argument, low nibble first */
+    int whale_local_count;
+    JSWhaleLocalInfo *whale_locals;
+    JSWhaleNumericFn whale_aot;
+    JSWhaleConservativeFn whale_safe;
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
+    uint8_t whale_needs_interpreter;
     void *whale_jit_tcc;       /* owning TCCState (keeps the code alive) */
 void *whale_jit_entry2;    /* the other reading of a closure-slot call target */
 int whale_deopt_count;     /* refusals seen before the entry was retired */
@@ -2852,8 +2858,6 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     init_list_head(&rt->job_list);
 
-    JS_RunGC(rt);
-
     /* WhaleJS struct free list: chained-off objects hold a shape reference
        and a column block each. They are already unlinked from every GC list,
        so release them directly (free_object would re-chain them, and its
@@ -2896,6 +2900,11 @@ void JS_FreeRuntime(JSRuntime *rt)
     /* The JIT's small-integer concatenation cache holds string values; they are
        owned here, not by any object, so the runtime has to release them. */
     JS_WhaleConcatCacheFree(rt);
+
+    /* A cached shell is outside gc_obj_list, but still owns its shape.
+       Its prototype can keep an entire realm alive. Drop those roots before
+       the final cycle collection. in_free prevents refilling either list. */
+    JS_RunGC(rt);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     /* leaking objects */
@@ -3234,7 +3243,7 @@ static int whale_str_stat_on(void)
     static int on = -1;
 
     if (on < 0)
-        on = whale_dbg_env("WHALE_STR_STAT") != NULL;
+        on = whale_dbg_env("WHALE_STR_STAT");
     return on;
 }
 
@@ -3340,7 +3349,9 @@ int JS_WhaleStructNew(JSContext *ctx, const int *atoms, int nslots, int slot)
     ws->magic = WHALE_STRUCT_MAGIC;
     ws->nslots = (uint32_t)nslots;
     JS_VALUE_GET_OBJ(obj)->u.opaque = ws;
-    whale_frame_obj_slots(ctx)[slot] = obj;   /* the slot takes the reference */
+    /* A dead stack value can still own a reference in this reused slot.
+       In an iterator return() that value may be the receiver's metrics. */
+    JS_WhaleObjSlot(ctx, slot, obj);
     return 1;
 }
 
@@ -3545,7 +3556,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
     ctx = JS_NewContextRaw(rt);
     if (!ctx)
         return NULL;
-    ctx->whale.jit_mode = JS_JIT_LAZY; /* WhaleJS: JIT on by default (lazy) */
+    JS_WhaleSetJitMode(ctx, JS_JIT_LAZY);
 
     if (JS_AddIntrinsicBaseObjects(ctx) ||
         JS_AddIntrinsicDate(ctx) ||
@@ -3597,6 +3608,9 @@ void JS_WhaleSetJitMode(JSContext *ctx, JSJitMode mode)
         return;
     if (mode < JS_JIT_OFF || mode > JS_JIT_AOT)
         return;
+#ifdef WHALE_JIT_OFF
+    mode = JS_JIT_OFF;
+#endif
     ctx->whale.jit_mode = (int)mode;
 }
 
@@ -3884,7 +3898,7 @@ void JS_WhaleDeoptNote(JSContext *ctx, int flag)
     /* Cached: this runs on every compiled call return, and a getenv per call
        was measurable all by itself (the CRT consults the process environment). */
     if (dbg < 0)
-        dbg = whale_dbg_env("WHALE_DEOPT_DBG") != NULL;
+        dbg = whale_dbg_env("WHALE_DEOPT_DBG");
     if (dbg) {
         JSFunctionBytecode *fb = NULL;
         JSStackFrame *sf = ctx ? ctx->rt->current_stack_frame : NULL;
@@ -3920,7 +3934,7 @@ void JS_WhaleDeoptWhy(JSContext *ctx, int code)
     else
         ctx->whale.stat_deopt_guard++;
     if (dbg < 0)
-        dbg = whale_dbg_env("WHALE_DEOPT_DBG") != NULL;
+        dbg = whale_dbg_env("WHALE_DEOPT_DBG");
     if (dbg)
         fprintf(stderr, "[deopt-why] code=%d (0=guard 1=shape 2=tag)\n", code);
 }
@@ -4064,6 +4078,29 @@ JSValue JS_WhaleObjGet(JSContext *ctx, int k)
     return js_dup(whale_frame_obj_slots(ctx)[k]);
 }
 
+static void whale_function_info(JSFunctionBytecode *b, JSWhaleFuncInfo *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->byte_code = b->byte_code_buf;
+    info->byte_code_len = b->byte_code_len;
+    info->prof = b->whale_prof;
+    info->is_normal = (b->func_kind == JS_FUNC_NORMAL);
+    info->arg_count = b->arg_count;
+    info->var_count = b->var_count;
+    info->stack_size = b->stack_size;
+    info->var_ref_count = b->var_ref_count;
+    info->closure_var_count = b->closure_var_count;
+    info->cpool_count = b->cpool_count;
+    info->cpool = b->cpool;
+    info->loops = b->whale_loops;
+    info->loop_count = b->whale_loop_count;
+    info->stack_level = b->whale_stack_level;
+    info->stack_level_len = b->whale_stack_level_len;
+    info->prefer_gcc = b->whale_jit_gcc;
+    info->local_types = b->whale_locals;
+    info->local_type_count = b->whale_local_count;
+}
+
 /* The bytecode behind a function literal in the constant pool. A cpool entry for
    a function literal holds the JSFunctionBytecode directly, so this is a straight
    unwrap - it exists because whale_jit.c deliberately knows nothing about quickjs
@@ -4096,6 +4133,8 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
     out->cpool_count = b->cpool_count;
     out->cpool = b->cpool;
     out->prefer_gcc = b->whale_jit_gcc;
+    out->local_types = b->whale_locals;
+    out->local_type_count = b->whale_local_count;
     return 1;
 }
 
@@ -4455,7 +4494,7 @@ typedef struct WhaleMemo WhaleMemo;
 static int whale_memo_lookup(WhaleMemo *m, int argc, const JSValue *argv, JSValue *out);
 static void whale_memo_insert(JSContext *ctx, WhaleMemo *m, int argc,
                               const JSValue *argv, JSValue ret);
-static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b);
+static void whale_memo_disable(JSRuntime *rt, JSFunctionBytecode *b);
 /* Version-table dispatch (defined below, used by both call paths). */
 static void *whale_ver_pick(JSContext *ctx, JSFunctionBytecode *b,
                             JSValue *arg_buf, int argc, int *is_gen);
@@ -4650,7 +4689,7 @@ static int whale_fast_call_impl(JSContext *ctx, JSValue func, int argc,
             return 1;
         }
         if (memo_hit < 0)
-            whale_memo_disable(ctx, b);
+            whale_memo_disable(rt, b);
     }
 
     whale_deopt = whale_nat_deopt;
@@ -4879,6 +4918,8 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     out->stack_level = b->whale_stack_level;
     out->stack_level_len = b->whale_stack_level_len;
     out->prefer_gcc = b->whale_jit_gcc;
+    out->local_types = b->whale_locals;
+    out->local_type_count = b->whale_local_count;
     if (fn_out)
         *fn_out = JS_VALUE_GET_PTR(v);
     return 1;
@@ -5487,7 +5528,7 @@ static void whale_memo_free(JSRuntime *rt, WhaleMemo *m)
    what the callers already test, so clearing it stops the table being
    consulted or filled from here on, and the memory goes back now instead of at
    bytecode free. */
-static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
+static void whale_memo_disable(JSRuntime *rt, JSFunctionBytecode *b)
 {
     WhaleMemo *m = b->whale_memo;
 
@@ -5496,12 +5537,9 @@ static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
                 m ? m->probe_hits : 0, m ? m->probe_lookups : 0);
     b->whale_pure = 0;
     b->whale_memo = NULL;
-    /* Not freed here: the caller that got -1 is still inside a call whose
-       frame was built on the assumption that this table lives until the
-       bytecode is freed, and whale_memo_discard already owns that release.
-       Clearing the pointer is what stops it being consulted. */
-    (void)m;
-    (void)ctx;
+    /* Lookup has returned. Both call paths recheck whale_pure before
+       insertion, including callers above a recursive invocation. */
+    whale_memo_free(rt, m);
 }
 
 /* Drop what has not been used for a while. Entries are numeric, so there is
@@ -5678,6 +5716,8 @@ static int whale_hot_threshold(JSFunctionBytecode *b)
     }
     if (forced)
         return forced;
+    if (b->whale_arg_hints)
+        return WHALE_PROFILE_CALLS;
     if (b->whale_loop_count >= 2)
         return 10;
     if (b->whale_loop_count == 1)
@@ -6125,24 +6165,7 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
                 victim = i;
         }
     }
-    memset(&info, 0, sizeof(info));
-    info.byte_code = b->byte_code_buf;
-    info.byte_code_len = b->byte_code_len;
-    info.prof = b->whale_prof;
-    info.is_normal = (b->func_kind == JS_FUNC_NORMAL);
-    info.arg_count = b->arg_count;
-    info.var_count = b->var_count;
-    info.stack_size = b->stack_size;
-    info.var_ref_count = b->var_ref_count;
-    info.closure_var_count = b->closure_var_count;
-    info.cpool_count = b->cpool_count;
-    info.cpool = b->cpool;
-    info.loops = b->whale_loops;
-    info.loop_count = b->whale_loop_count;
-    info.stack_level = b->whale_stack_level;
-    info.stack_level_len = b->whale_stack_level_len;
-    info.prefer_gcc = b->whale_jit_gcc;
-    info.generic = 0;
+    whale_function_info(b, &info);
     if (!JS_WhaleJitCompileFunction(ctx, &info, &entry, &handle))
         return;
     /* A specialised version can need object slots where the first compile did
@@ -6166,28 +6189,45 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
         fprintf(stderr, "whale jit: version table parked slot %d (miss key)\n", victim);
 }
 
-/* Compile `b` now if it is worth compiling before its first call runs.
+/* The interpreter owns direct eval's live bindings and the declaration
+   checks in a global script prologue. Mark the containing bytecode during
+   existing walks, without penalizing the functions it defines. */
+static bool whale_requires_interpreter(int op)
+{
+    return op == OP_eval || op == OP_apply_eval || op == OP_check_define_var;
+}
 
-   Called from JS_CallInternal BEFORE the frame is sized, so the compiling call
-   can go on to run the native entry itself. Returns 1 when this call compiled
-   the function (the caller then sizes the frame from the new whale_needs_obj
-   and skips the counting path), 0 otherwise.
+static int whale_hints_match(uint32_t types, JSValue *args, int argc)
+{
+    for (int i = 0; types; i++, types >>= 4) {
+        if (i >= argc)
+            return 0;
+        switch (types & 15) {
+        case JS_WHALE_UNKNOWN: continue;
+        case JS_WHALE_NUMBER:  if (JS_IsNumber(args[i])) continue; break;
+        case JS_WHALE_BOOLEAN: if (JS_IsBool(args[i])) continue; break;
+        case JS_WHALE_STRING:  if (JS_IsString(args[i])) continue; break;
+        case JS_WHALE_OBJECT:  if (JS_IsObject(args[i])) continue; break;
+        case JS_WHALE_BIGINT:  if (JS_IsBigInt(args[i])) continue; break;
+        }
+        return 0;
+    }
+    return 1;
+}
 
-   The candidate is a function that contains a loop and is big enough that the
-   ~1 ms compile is repaid by the iterations it is about to run - see
-   whale_eager_compile. Everything the normal compile path needs is reachable
-   here: whale_on_call does the work, and jumping whale_call_count to the
-   threshold is how it is asked to. */
 static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                            JSValue *arg_buf, int argc)
 {
     JSWhaleContext *w = &ctx->whale;
     uintptr_t call_key = 0;
 
-    if (w->jit_mode == JS_JIT_OFF)
+    if (w->jit_mode == JS_JIT_OFF || b->whale_needs_interpreter)
         return 0;
 
     w->stat_requests++;
+    if (b->whale_arg_hints && !b->whale_jit_tried && arg_buf &&
+        !whale_hints_match(b->whale_arg_hints, arg_buf, argc))
+        b->whale_arg_hints = 0;
     b->whale_call_count++;
     /* Eager compile: a function with a loop, called for the first time, big
        enough that the compile pays for itself - see whale_eager_compile.
@@ -6313,25 +6353,7 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
         JSWhaleFuncInfo info;
         void *entry = NULL, *handle = NULL;
 
-        memset(&info, 0, sizeof(info));
-        info.byte_code = b->byte_code_buf;
-        info.byte_code_len = b->byte_code_len;
-        info.prof = b->whale_prof;
-        info.is_normal = (b->func_kind == JS_FUNC_NORMAL);
-        info.arg_count = b->arg_count;
-        info.var_count = b->var_count;
-        info.stack_size = b->stack_size;
-        info.var_ref_count = b->var_ref_count;
-        info.closure_var_count = b->closure_var_count;
-        info.cpool_count = b->cpool_count;
-        info.cpool = b->cpool;
-        /* The loops the compiler found (see WhaleLoop). Opaque to the generator,
-           which only reads head/back/exit/kind through the struct it shares. */
-        info.loops = b->whale_loops;
-        info.loop_count = b->whale_loop_count;
-        info.stack_level = b->whale_stack_level;
-        info.stack_level_len = b->whale_stack_level_len;
-        info.prefer_gcc = b->whale_jit_gcc;
+        whale_function_info(b, &info);
         /* A closure slot that feeds a call is either this very function
            (self-recursion) or an enclosing closure's value, and the bytecode
            does not say which - only the entry check does. So compile both
@@ -6518,7 +6540,8 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
    whale_jit_tried short-circuits it. */
 static void whale_note_backedge(JSContext *ctx, JSFunctionBytecode *b)
 {
-    if (b->whale_jit_tried)     /* compiled, or tried and gave up */
+    if (b->whale_jit_tried || b->whale_needs_interpreter ||
+        ctx->whale.jit_mode == JS_JIT_OFF)
         return;
     /* the back edge is what pushes a looping function to the threshold, so the
        observation window has to open here as well as in whale_on_call */
@@ -10094,6 +10117,322 @@ static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val)
     return p->u.func.function_bytecode;
 }
 
+/* Owner and variable atoms are interned by the same runtime as the code.
+   Sorting once lets us resolve all annotations in a single tree walk. */
+typedef struct {
+    JSAtom owner;
+    JSWhaleLocalInfo info;
+    JSFunctionBytecode *target;
+    bool ambiguous;
+} WhaleLocalRow;
+
+static int whale_compare_local(const void *lhs, const void *rhs)
+{
+    const WhaleLocalRow *a = lhs, *b = rhs;
+    if (a->owner != b->owner)
+        return a->owner < b->owner ? -1 : 1;
+    return (a->info.name > b->info.name) - (a->info.name < b->info.name);
+}
+
+/* Return the first match, or NULL. The first row for an owner holds the
+   resolution for the entire group. */
+static WhaleLocalRow *whale_find_local(WhaleLocalRow *rows, int count,
+                                       JSAtom atom, bool by_owner)
+{
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int i = lo + (hi - lo) / 2;
+        JSAtom key = by_owner ? rows[i].owner : rows[i].info.name;
+        if (key < atom)
+            lo = i + 1;
+        else
+            hi = i;
+    }
+    if (lo == count || (by_owner ? rows[lo].owner : rows[lo].info.name) != atom)
+        return NULL;
+    return &rows[lo];
+}
+
+static void whale_free_locals(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    for (int i = 0; i < b->whale_local_count; ++i)
+        JS_FreeAtomRT(rt, b->whale_locals[i].name);
+    js_free_rt(rt, b->whale_locals);
+}
+
+/* Walk the bytecode graph without instantiating closures or running user
+   code. A constant pool stores tagged bytecode, not a JS function object. */
+typedef struct WhaleWalk {
+    const JSWhaleTypeHint *hints;
+    size_t count;
+    int matches;
+    JSWhaleFunctionVisitor visit;
+    JSWhaleAOTVisitor visit_aot;
+    WhaleLocalRow *locals;
+    int local_count;
+    void *opaque;
+} WhaleWalk;
+
+/* Anonymous functions get their runtime names from the enclosing code.
+   Recover static method names, class constructors and bound arrows without
+   instantiating the closures or changing the functions' observable names.
+   The atoms are borrowed from the parent during this walk only. */
+static void whale_child_names(JSFunctionBytecode *b, JSAtom *names)
+{
+    const uint8_t *pc = b->byte_code_buf;
+    int len = b->byte_code_len;
+    for (int pos = 0; pos < len;) {
+        int op = pc[pos];
+        if (op >= OP_COUNT)
+            break;
+        int size = JS_WhaleOpSize(op);
+        if (size <= 0 || size > len - pos)
+            break;
+        int next = pos + size;
+        if (len - next >= 5 &&
+            (((op == OP_fclosure || op == OP_fclosure8) &&
+              (pc[next] == OP_set_name || pc[next] == OP_define_method)) ||
+             ((op == OP_push_const || op == OP_push_const8) && pc[next] == OP_define_class))) {
+            uint32_t index = size == 2 ? pc[pos+1] : get_u32(pc + pos + 1);
+            if (index < (uint32_t)b->cpool_count)
+                names[index] = get_u32(pc + next + 1);
+        }
+        pos = next;
+    }
+}
+
+static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
+                                WhaleWalk *walk, bool root, JSAtom inferred_name)
+{
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    JSAtom owner = b->func_name ? b->func_name : inferred_name;
+    if (walk->locals && (root || owner)) {
+        WhaleLocalRow *row = whale_find_local(walk->locals, walk->local_count,
+                                               root ? JS_ATOM_NULL : owner, true);
+        if (row) {
+            if (row->target)
+                row->ambiguous = true;
+            row->target = b;
+        }
+    }
+    if (walk->visit_aot || (walk->visit && !root)) {
+        JSWhaleFuncInfo info;
+        whale_function_info(b, &info);
+        if (walk->visit_aot) {
+            if (walk->visit_aot(walk->opaque, ctx, &info, b->whale_arg_hints,
+                                &b->whale_aot, &b->whale_safe) < 0)
+                return -1;
+        } else if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
+                               &b->whale_aot) < 0)
+            return -1;
+    }
+    if (walk->count && owner && !b->whale_jit_tried) {
+        const char *name = JS_AtomToCString(ctx, owner);
+        uint32_t packed = 0;
+        bool matched = false;
+        if (!name)
+            return -1;
+        for (size_t i = 0; i < walk->count; i++) {
+            const JSWhaleTypeHint *h = &walk->hints[i];
+            if (h->argc != b->arg_count || strcmp(name, h->name))
+                continue;
+            if (matched) {
+                packed = 0;
+                break;
+            }
+            matched = true;
+            for (int j = 0; j < h->argc && j < 8; j++)
+                packed |= (uint32_t)h->args[j] << (4 * j);
+        }
+        JS_FreeCString(ctx, name);
+        if (packed) {
+            b->whale_arg_hints = packed;
+            walk->matches++;
+        }
+    }
+    JSAtom *names = NULL;
+    for (int i = 0; i < b->cpool_count; i++) {
+        JSValue child = b->cpool[i];
+        if (JS_VALUE_GET_TAG(child) != JS_TAG_FUNCTION_BYTECODE)
+            continue;
+        JSFunctionBytecode *fn = JS_VALUE_GET_PTR(child);
+        if (!names && !fn->func_name && (walk->locals || walk->count)) {
+            names = js_mallocz(ctx, (size_t)b->cpool_count * sizeof(*names));
+            if (!names)
+                return -1;
+            whale_child_names(b, names);
+        }
+        if (whale_walk_functions(ctx, fn, walk, false, names ? names[i] : JS_ATOM_NULL) < 0) {
+            js_free(ctx, names);
+            return -1;
+        }
+    }
+    js_free(ctx, names);
+    return 0;
+}
+
+static int whale_visit_compiled(JSContext *ctx, JSValueConst code, WhaleWalk *walk)
+{
+    if (JS_VALUE_GET_TAG(code) == JS_TAG_MODULE)
+        code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
+    JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
+        ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
+    if (!b || !(walk->visit || walk->visit_aot || walk->locals)) {
+        JS_ThrowTypeError(ctx, "expected compiled code and visitor");
+        return -1;
+    }
+    return whale_walk_functions(ctx, b, walk, true, JS_ATOM_NULL);
+}
+
+int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
+                           JSWhaleFunctionVisitor visit, void *opaque)
+{
+    WhaleWalk walk = { .visit = visit, .opaque = opaque };
+    return whale_visit_compiled(ctx, code, &walk);
+}
+
+int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst code,
+                              JSWhaleAOTVisitor visit, void *opaque)
+{
+    WhaleWalk walk = { .visit_aot = visit, .opaque = opaque };
+    return whale_visit_compiled(ctx, code, &walk);
+}
+
+int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
+                           const JSWhaleTypeHint *hints, size_t count)
+{
+    WhaleWalk walk = { .hints = hints, .count = count };
+    if (JS_VALUE_GET_TAG(code) == JS_TAG_MODULE)
+        code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
+    JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
+        ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
+    if (!b || (count && !hints))
+        goto invalid;
+    for (size_t i = 0; i < count; i++) {
+        const JSWhaleTypeHint *h = &hints[i];
+        if (!h->name || h->argc < 0 || (h->argc && !h->args))
+            goto invalid;
+        for (int j = 0; j < h->argc && j < 8; j++)
+            if ((unsigned)h->args[j] > JS_WHALE_BIGINT)
+                goto invalid;
+    }
+    if (whale_walk_functions(ctx, b, &walk, true, JS_ATOM_NULL) < 0)
+        return -1;
+    return walk.matches;
+invalid:
+    JS_ThrowTypeError(ctx, "invalid bytecode or type hint");
+    return -1;
+}
+
+/* Only a unique vardef can supply a physical slot. Script globals and module
+   bindings are addressable by name even when they are outside the frame. */
+static int whale_install_locals(JSContext *ctx, WhaleLocalRow *rows, int n)
+{
+    JSFunctionBytecode *b = rows->target;
+    if (!b || rows->ambiguous)
+        return 0;
+    if (b->vardefs) {
+        for (int i = 0; i < b->arg_count + b->var_count; ++i) {
+            WhaleLocalRow *row = whale_find_local(rows, n, b->vardefs[i].var_name, false);
+            if (row)
+                row->info.slot = i < b->arg_count || row->info.slot != -1
+                               ? -2 : i - b->arg_count;
+        }
+    }
+    JSWhaleLocalInfo *info = js_malloc(ctx, n * sizeof(*info));
+    if (!info)
+        return -1;
+    int matched = 0;
+    for (int i = 0; i < n; ++i) {
+        JSWhaleLocalInfo *v = &rows[i].info;
+        if (v->type == JS_WHALE_UNKNOWN || v->slot == -2 ||
+            (v->slot < 0 && rows->owner != JS_ATOM_NULL) ||
+            (i && rows[i-1].info.name == v->name) ||
+            (i+1 < n && rows[i+1].info.name == v->name))
+            continue;
+        info[matched++] = *v;
+        JS_DupAtom(ctx, v->name);
+    }
+    whale_free_locals(ctx->rt, b);
+    b->whale_locals = info;
+    b->whale_local_count = matched;
+    return matched;
+}
+
+int JS_WhaleApplyLocalTypes(JSContext *ctx, JSValueConst code,
+                            const JSWhaleLocalType *locals, size_t count)
+{
+    if (!count)
+        return 0;
+    if (!locals || count > INT_MAX || count > SIZE_MAX / sizeof(WhaleLocalRow)) {
+        JS_ThrowTypeError(ctx, "invalid local types");
+        return -1;
+    }
+    WhaleLocalRow *rows = js_mallocz(ctx, count * sizeof(*rows));
+    if (!rows)
+        return -1;
+    int rc = -1, matches = 0;
+    WhaleWalk walk = { .locals = rows, .local_count = (int)count };
+    for (size_t i = 0; i < count; ++i) {
+        const JSWhaleLocalType *l = &locals[i];
+        if (!l->name || !*l->name || (l->owner && !*l->owner) ||
+            (unsigned)l->type > JS_WHALE_BIGINT) {
+            JS_ThrowTypeError(ctx, "invalid local type");
+            goto done;
+        }
+        if (l->owner && !(rows[i].owner = JS_NewAtom(ctx, l->owner)))
+            goto done;
+        rows[i].info = (JSWhaleLocalInfo){ JS_NewAtom(ctx, l->name), -1, l->type };
+        if (!rows[i].info.name)
+            goto done;
+    }
+    qsort(rows, count, sizeof(*rows), whale_compare_local);
+    if (whale_visit_compiled(ctx, code, &walk) < 0)
+        goto done;
+    for (int i = 0, end; i < walk.local_count; i = end) {
+        end = i + 1;
+        while (end < walk.local_count && rows[end].owner == rows[i].owner)
+            ++end;
+        int n = whale_install_locals(ctx, rows + i, end - i);
+        if (n < 0)
+            goto done;
+        matches += n;
+    }
+    rc = matches;
+done:
+    for (size_t i = 0; i < count; ++i) {
+        JS_FreeAtom(ctx, rows[i].owner);
+        JS_FreeAtom(ctx, rows[i].info.name);
+    }
+    js_free(ctx, rows);
+    return rc;
+}
+
+int JS_WhaleGetLocalTypes(JSContext *ctx, JSValueConst code,
+                          const char *owner, const JSWhaleLocalInfo **out)
+{
+    if (!out || (owner && !*owner)) {
+        JS_ThrowTypeError(ctx, "invalid local type query");
+        return -1;
+    }
+    *out = NULL;
+    WhaleLocalRow row = {0};
+    if (owner && !(row.owner = JS_NewAtom(ctx, owner)))
+        return -1;
+    WhaleWalk walk = { .locals = &row, .local_count = 1 };
+    int rc = whale_visit_compiled(ctx, code, &walk);
+    JS_FreeAtom(ctx, row.owner);
+    if (rc < 0)
+        return -1;
+    if (!row.target || row.ambiguous)
+        return 0;
+    *out = row.target->whale_locals;
+    return row.target->whale_local_count;
+}
+
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
                                       JSValue home_obj)
 {
@@ -11217,9 +11556,11 @@ int JS_WhaleObjFieldVal(JSContext *ctx, int slot, int atom,
        made every method call on a string deopt: the re-run then met a field the
        earlier part of the same call had already written back (measured: a
        `this.i++` executed twice, `start` one too large). JS_GetProperty is the
-       interpreter's own answer for exactly this case, so a primitive receiver
-       costs one call and stays correct. */
-    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT) {
+       interpreter's own answer for exactly this case. Native constructors
+       such as Object also need it for methods like defineProperty. Replaying
+       that call would repeat an earlier computed key's coercion. */
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_C_FUNCTION) {
         int tag = JS_VALUE_GET_TAG(o);
         JSValue r;
 
@@ -12087,6 +12428,20 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             int i;
             for(i = 0; i < b->cpool_count; i++) {
                 JS_MarkValue(rt, b->cpool[i], mark_func);
+            }
+            /* Mirror every js_dup_shape in whale_prof_record. An unvisited
+               edge looks like an external root, pinning the shape, its
+               prototype and possibly this function's own realm. */
+            if (b->whale_prof) {
+                for (i = 0; i < WHALE_PROFILE_SITES; i++) {
+                    WhaleProfSite *site = &b->whale_prof[i];
+                    int j;
+
+                    if (site->n == 0xff)
+                        continue;
+                    for (j = 0; j < site->n; j++)
+                        mark_func(rt, &site->shape[j]->header);
+                }
             }
             if (b->realm)
                 mark_func(rt, &b->realm->header);
@@ -23702,6 +24057,8 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+#include "whale_conservative.inc"
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -23819,7 +24176,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        a few lines below - "is this the first call of an eager candidate?" - and
        the two agree, which is what makes the reservation line up with the
        compile. */
-    whale_eager_here = (!b->whale_needs_obj && !b->whale_jit_tried &&
+    whale_eager_here = (!b->whale_safe && !b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
     /* Every compiled entry of this function may park objects in frame slots.
        whale_needs_obj is sticky (set by any compile, never cleared) and a frame
@@ -23835,6 +24192,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
+    /* Offline leaves have no frame, side effects or escaping values.
+       A type mismatch must run the original JS, including string addition. */
+    if (unlikely(b->whale_aot) &&
+        argc == b->arg_count && argc <= 8 && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+        double numbers[8];
+        int deopt = 0;
+        for (i = 0; i < argc && JS_IsNumber(argv[i]); i++)
+            JS_ToFloat64(b->realm, &numbers[i], argv[i]);
+        if (i == argc) {
+            double value = b->whale_aot(numbers, &deopt);
+            if (!deopt)
+                return JS_NewFloat64(b->realm, value);
+        }
+    }
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     arg_buf = (JSValue *)argv;
@@ -23869,7 +24240,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         if (memo_hit > 0)
             return memo_ret;
         if (memo_hit < 0)
-            whale_memo_disable(ctx, b);
+            whale_memo_disable(rt, b);
     }
 
     local_buf = alloca(alloca_size);
@@ -23931,6 +24302,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
+    if (unlikely(b->whale_safe))
+        goto restart;
     whale_jit_ready = !whale_on_call(ctx, b, arg_buf, whale_argc);
     /* A compile (or version re-JIT) on this very call can turn whale_needs_obj
        on after the frame was sized. The frame above has no object slots then,
@@ -24147,2764 +24520,41 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
 
  restart:
+    if (unlikely(b->whale_safe)) {
+        WhaleSafeFrame frame = {
+            caller_ctx, ctx, b, sf, var_refs, stack_buf, arg_buf, var_buf,
+            sp, argv, argc, this_obj, new_target, func_obj, JS_UNDEFINED, pc
+        };
+        int status = b->whale_safe(&frame);
+        sp = frame.sp;
+        pc = frame.pc;
+        if (status == WHALE_SAFE_THROW)
+            goto exception;
+        ret_val = frame.ret_val;
+        if (status == WHALE_SAFE_SUSPEND)
+            goto done_generator;
+        goto done;
+    }
     for(;;) {
         int call_argc;
         JSValue *call_argv;
 
         SWITCH(pc) {
-        CASE(OP_push_i32):
-            *sp++ = js_int32(get_u32(pc));
-            pc += 4;
-            BREAK;
-        CASE(OP_push_bigint_i32):
-            *sp++ = __JS_NewShortBigInt(ctx, (int)get_u32(pc));
-            pc += 4;
-            BREAK;
-        CASE(OP_push_const):
-            *sp++ = js_dup(b->cpool[get_u32(pc)]);
-            pc += 4;
-            BREAK;
-        CASE(OP_push_minus1):
-        CASE(OP_push_0):
-        CASE(OP_push_1):
-        CASE(OP_push_2):
-        CASE(OP_push_3):
-        CASE(OP_push_4):
-        CASE(OP_push_5):
-        CASE(OP_push_6):
-        CASE(OP_push_7):
-            *sp++ = js_int32(opcode - OP_push_0);
-            BREAK;
-        CASE(OP_push_i8):
-            *sp++ = js_int32(get_i8(pc));
-            pc += 1;
-            BREAK;
-        CASE(OP_push_i16):
-            *sp++ = js_int32(get_i16(pc));
-            pc += 2;
-            BREAK;
-        CASE(OP_push_const8):
-            *sp++ = js_dup(b->cpool[*pc++]);
-            BREAK;
-        CASE(OP_fclosure8):
-            *sp++ = js_closure(ctx, js_dup(b->cpool[*pc++]), var_refs, sf);
-            if (unlikely(JS_IsException(sp[-1])))
-                goto exception;
-            BREAK;
-        CASE(OP_push_empty_string):
-            *sp++ = js_empty_string(rt);
-            BREAK;
-        CASE(OP_get_length):
-            {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = JS_ATOM_length;
-
-                obj = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    /* WhaleJS: only while this function is being profiled, which is
-                       the last few calls before it is compiled. pc has already moved
-                       past the atom operand, so pc - 4 is the site's offset - the
-                       same key the generator uses. */
-                    if (unlikely(b->whale_prof_on))
-                        whale_prof_record(rt, b, (uint32_t)(pc - 4 - b->byte_code_buf), p->shape);
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_length_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
-                        }
-                        if (unlikely(p->is_exotic)) {
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_length_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
-                        }
-                    }
-                } else {
-                get_length_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
-                    if (unlikely(JS_IsException(val)))
-                        goto exception;
-                }
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = val;
-            }
-            BREAK;
-        CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
-            pc += 4;
-            BREAK;
-        CASE(OP_undefined):
-            *sp++ = JS_UNDEFINED;
-            BREAK;
-        CASE(OP_null):
-            *sp++ = JS_NULL;
-            BREAK;
-        CASE(OP_push_this):
-            /* OP_push_this is only called at the start of a function */
-            {
-                JSValue val;
-                if (!b->is_strict_mode) {
-                    uint32_t tag = JS_VALUE_GET_TAG(this_obj);
-                    if (likely(tag == JS_TAG_OBJECT))
-                        goto normal_this;
-                    if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
-                        val = js_dup(ctx->global_obj);
-                    } else {
-                        val = JS_ToObject(ctx, this_obj);
-                        if (JS_IsException(val))
-                            goto exception;
-                    }
-                } else {
-                normal_this:
-                    val = js_dup(this_obj);
-                }
-                *sp++ = val;
-            }
-            BREAK;
-        CASE(OP_push_false):
-            *sp++ = JS_FALSE;
-            BREAK;
-        CASE(OP_push_true):
-            *sp++ = JS_TRUE;
-            BREAK;
-        CASE(OP_object):
-            *sp++ = JS_NewObject(ctx);
-            if (unlikely(JS_IsException(sp[-1])))
-                goto exception;
-            BREAK;
-        CASE(OP_special_object):
-            {
-                int arg = *pc++;
-                switch(arg) {
-                case OP_SPECIAL_OBJECT_ARGUMENTS:
-                    *sp++ = js_build_arguments(ctx, argc, argv);
-                    if (unlikely(JS_IsException(sp[-1])))
-                        goto exception;
-                    break;
-                case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
-                    *sp++ = js_build_mapped_arguments(ctx, argc, argv,
-                                                      sf, min_int(argc, b->arg_count));
-                    if (unlikely(JS_IsException(sp[-1])))
-                        goto exception;
-                    break;
-                case OP_SPECIAL_OBJECT_THIS_FUNC:
-                    *sp++ = js_dup(sf->cur_func);
-                    break;
-                case OP_SPECIAL_OBJECT_NEW_TARGET:
-                    *sp++ = js_dup(new_target);
-                    break;
-                case OP_SPECIAL_OBJECT_HOME_OBJECT:
-                    {
-                        JSObject *p1;
-                        p1 = p->u.func.home_object;
-                        if (unlikely(!p1))
-                            *sp++ = JS_UNDEFINED;
-                        else
-                            *sp++ = js_dup(JS_MKPTR(JS_TAG_OBJECT, p1));
-                    }
-                    break;
-                case OP_SPECIAL_OBJECT_VAR_OBJECT:
-                    *sp++ = JS_NewObjectProto(ctx, JS_NULL);
-                    if (unlikely(JS_IsException(sp[-1])))
-                        goto exception;
-                    break;
-                case OP_SPECIAL_OBJECT_IMPORT_META:
-                    *sp++ = js_import_meta(ctx);
-                    if (unlikely(JS_IsException(sp[-1])))
-                        goto exception;
-                    break;
-                case OP_SPECIAL_OBJECT_NULL_PROTO:
-                    *sp++ = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
-                    if (unlikely(JS_IsException(sp[-1])))
-                        goto exception;
-                    break;
-                default:
-                    abort();
-                }
-            }
-            BREAK;
-        CASE(OP_rest):
-            {
-                int i, n, first = get_u16(pc);
-                pc += 2;
-                i = min_int(first, argc);
-                n = argc - i;
-                *sp++ = js_create_array(ctx, n, n ? &argv[i] : NULL);
-                if (unlikely(JS_IsException(sp[-1])))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_drop):
-            JS_FreeValue(ctx, sp[-1]);
-            sp--;
-            BREAK;
-        CASE(OP_nip):
-            JS_FreeValue(ctx, sp[-2]);
-            sp[-2] = sp[-1];
-            sp--;
-            BREAK;
-        CASE(OP_nip1): /* a b c -> b c */
-            JS_FreeValue(ctx, sp[-3]);
-            sp[-3] = sp[-2];
-            sp[-2] = sp[-1];
-            sp--;
-            BREAK;
-        CASE(OP_dup):
-            sp[0] = js_dup(sp[-1]);
-            sp++;
-            BREAK;
-        CASE(OP_dup2): /* a b -> a b a b */
-            sp[0] = js_dup(sp[-2]);
-            sp[1] = js_dup(sp[-1]);
-            sp += 2;
-            BREAK;
-        CASE(OP_dup3): /* a b c -> a b c a b c */
-            sp[0] = js_dup(sp[-3]);
-            sp[1] = js_dup(sp[-2]);
-            sp[2] = js_dup(sp[-1]);
-            sp += 3;
-            BREAK;
-        CASE(OP_dup1): /* a b -> a a b */
-            sp[0] = sp[-1];
-            sp[-1] = js_dup(sp[-2]);
-            sp++;
-            BREAK;
-        CASE(OP_insert2): /* obj a -> a obj a (dup_x1) */
-            sp[0] = sp[-1];
-            sp[-1] = sp[-2];
-            sp[-2] = js_dup(sp[0]);
-            sp++;
-            BREAK;
-        CASE(OP_insert3): /* obj prop a -> a obj prop a (dup_x2) */
-            sp[0] = sp[-1];
-            sp[-1] = sp[-2];
-            sp[-2] = sp[-3];
-            sp[-3] = js_dup(sp[0]);
-            sp++;
-            BREAK;
-        CASE(OP_insert4): /* this obj prop a -> a this obj prop a */
-            sp[0] = sp[-1];
-            sp[-1] = sp[-2];
-            sp[-2] = sp[-3];
-            sp[-3] = sp[-4];
-            sp[-4] = js_dup(sp[0]);
-            sp++;
-            BREAK;
-        CASE(OP_perm3): /* obj a b -> a obj b (213) */
-            {
-                JSValue tmp;
-                tmp = sp[-2];
-                sp[-2] = sp[-3];
-                sp[-3] = tmp;
-            }
-            BREAK;
-        CASE(OP_rot3l): /* x a b -> a b x (231) */
-            {
-                JSValue tmp;
-                tmp = sp[-3];
-                sp[-3] = sp[-2];
-                sp[-2] = sp[-1];
-                sp[-1] = tmp;
-            }
-            BREAK;
-        CASE(OP_rot4l): /* x a b c -> a b c x */
-            {
-                JSValue tmp;
-                tmp = sp[-4];
-                sp[-4] = sp[-3];
-                sp[-3] = sp[-2];
-                sp[-2] = sp[-1];
-                sp[-1] = tmp;
-            }
-            BREAK;
-        CASE(OP_rot5l): /* x a b c d -> a b c d x */
-            {
-                JSValue tmp;
-                tmp = sp[-5];
-                sp[-5] = sp[-4];
-                sp[-4] = sp[-3];
-                sp[-3] = sp[-2];
-                sp[-2] = sp[-1];
-                sp[-1] = tmp;
-            }
-            BREAK;
-        CASE(OP_rot3r): /* a b x -> x a b (312) */
-            {
-                JSValue tmp;
-                tmp = sp[-1];
-                sp[-1] = sp[-2];
-                sp[-2] = sp[-3];
-                sp[-3] = tmp;
-            }
-            BREAK;
-        CASE(OP_perm4): /* obj prop a b -> a obj prop b */
-            {
-                JSValue tmp;
-                tmp = sp[-2];
-                sp[-2] = sp[-3];
-                sp[-3] = sp[-4];
-                sp[-4] = tmp;
-            }
-            BREAK;
-        CASE(OP_perm5): /* this obj prop a b -> a this obj prop b */
-            {
-                JSValue tmp;
-                tmp = sp[-2];
-                sp[-2] = sp[-3];
-                sp[-3] = sp[-4];
-                sp[-4] = sp[-5];
-                sp[-5] = tmp;
-            }
-            BREAK;
-        CASE(OP_swap): /* a b -> b a */
-            {
-                JSValue tmp;
-                tmp = sp[-2];
-                sp[-2] = sp[-1];
-                sp[-1] = tmp;
-            }
-            BREAK;
-        CASE(OP_swap2): /* a b c d -> c d a b */
-            {
-                JSValue tmp1, tmp2;
-                tmp1 = sp[-4];
-                tmp2 = sp[-3];
-                sp[-4] = sp[-2];
-                sp[-3] = sp[-1];
-                sp[-2] = tmp1;
-                sp[-1] = tmp2;
-            }
-            BREAK;
-
-        CASE(OP_fclosure):
-            {
-                JSValue bfunc = js_dup(b->cpool[get_u32(pc)]);
-                pc += 4;
-                *sp++ = js_closure(ctx, bfunc, var_refs, sf);
-                if (unlikely(JS_IsException(sp[-1])))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_call0):
-        CASE(OP_call1):
-        CASE(OP_call2):
-        CASE(OP_call3):
-            call_argc = opcode - OP_call0;
-            goto has_call_argc;
-        CASE(OP_call):
-        CASE(OP_tail_call):
-            {
-                call_argc = get_u16(pc);
-                pc += 2;
-                goto has_call_argc;
-            has_call_argc:
-                call_argv = sp - call_argc;
-                sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                if (opcode == OP_tail_call)
-                    goto done;
-                for(i = -1; i < call_argc; i++)
-                    JS_FreeValue(ctx, call_argv[i]);
-                sp -= call_argc + 1;
-                *sp++ = ret_val;
-            }
-            BREAK;
-        CASE(OP_call_constructor):
-            {
-                call_argc = get_u16(pc);
-                pc += 2;
-                call_argv = sp - call_argc;
-                sf->cur_pc = pc;
-                ret_val = JS_CallConstructorInternal(ctx, call_argv[-2],
-                                                     call_argv[-1], call_argc,
-                                                     vc(call_argv), 0);
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                for(i = -2; i < call_argc; i++)
-                    JS_FreeValue(ctx, call_argv[i]);
-                sp -= call_argc + 2;
-                *sp++ = ret_val;
-            }
-            BREAK;
-        CASE(OP_call_method):
-        CASE(OP_tail_call_method):
-            {
-                call_argc = get_u16(pc);
-                pc += 2;
-                call_argv = sp - call_argc;
-                sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                if (opcode == OP_tail_call_method)
-                    goto done;
-                for(i = -2; i < call_argc; i++)
-                    JS_FreeValue(ctx, call_argv[i]);
-                sp -= call_argc + 2;
-                *sp++ = ret_val;
-            }
-            BREAK;
-        CASE(OP_array_from):
-            {
-                call_argc = get_u16(pc);
-                pc += 2;
-                call_argv = sp - call_argc;
-                ret_val = JS_NewArrayFrom(ctx, call_argc, call_argv);
-                sp -= call_argc;
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                *sp++ = ret_val;
-            }
-            BREAK;
-
-        CASE(OP_apply):
-            {
-                int magic;
-                magic = get_u16(pc);
-                pc += 2;
-                sf->cur_pc = pc;
-
-                ret_val = js_function_apply(ctx, sp[-3], 2, vc(&sp[-2]), magic);
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-3]);
-                JS_FreeValue(ctx, sp[-2]);
-                JS_FreeValue(ctx, sp[-1]);
-                sp -= 3;
-                *sp++ = ret_val;
-            }
-            BREAK;
-        CASE(OP_return):
-            ret_val = *--sp;
-            goto done;
-        CASE(OP_return_undef):
-            ret_val = JS_UNDEFINED;
-            goto done;
-
-        CASE(OP_check_ctor_return):
-            /* return true if 'this' should be returned */
-            if (!JS_IsObject(sp[-1])) {
-                if (!JS_IsUndefined(sp[-1])) {
-                    JS_ThrowTypeError(caller_ctx, "derived class constructor must return an object or undefined");
-                    goto exception;
-                }
-                sp[0] = JS_TRUE;
-            } else {
-                sp[0] = JS_FALSE;
-            }
-            sp++;
-            BREAK;
-        CASE(OP_check_ctor):
-            if (JS_IsUndefined(new_target)) {
-            non_ctor_call:
-                JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
-                goto exception;
-            }
-            BREAK;
-        CASE(OP_init_ctor):
-            {
-                JSValue super, ret;
-                sf->cur_pc = pc;
-                if (JS_IsUndefined(new_target))
-                    goto non_ctor_call;
-                super = JS_GetPrototype(ctx, func_obj);
-                if (JS_IsException(super))
-                    goto exception;
-                ret = JS_CallConstructor2(ctx, super, new_target, argc, argv);
-                JS_FreeValue(ctx, super);
-                if (JS_IsException(ret))
-                    goto exception;
-                *sp++ = ret;
-            }
-            BREAK;
-        CASE(OP_check_brand):
-            {
-                int ret = JS_CheckBrand(ctx, sp[-2], sp[-1]);
-                if (ret < 0)
-                    goto exception;
-                if (!ret) {
-                    JS_ThrowTypeError(ctx, "invalid brand on object");
-                    goto exception;
-                }
-            }
-            BREAK;
-        CASE(OP_add_brand):
-            if (JS_AddBrand(ctx, sp[-2], sp[-1]) < 0)
-                goto exception;
-            JS_FreeValue(ctx, sp[-2]);
-            JS_FreeValue(ctx, sp[-1]);
-            sp -= 2;
-            BREAK;
-
-        CASE(OP_throw):
-            JS_Throw(ctx, *--sp);
-            goto exception;
-
-        CASE(OP_throw_error):
-#define JS_THROW_VAR_RO             0
-#define JS_THROW_VAR_REDECL         1
-#define JS_THROW_VAR_UNINITIALIZED  2
-#define JS_THROW_ERROR_DELETE_SUPER   3
-#define JS_THROW_ERROR_ITERATOR_THROW 4
-            {
-                JSAtom atom;
-                int type;
-                atom = get_u32(pc);
-                type = pc[4];
-                pc += 5;
-                if (type == JS_THROW_VAR_RO)
-                    JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, atom);
-                else
-                if (type == JS_THROW_VAR_REDECL)
-                    JS_ThrowSyntaxErrorVarRedeclaration(ctx, atom);
-                else
-                if (type == JS_THROW_VAR_UNINITIALIZED)
-                    JS_ThrowReferenceErrorUninitialized(ctx, atom);
-                else
-                if (type == JS_THROW_ERROR_DELETE_SUPER)
-                    JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
-                else
-                if (type == JS_THROW_ERROR_ITERATOR_THROW)
-                    JS_ThrowTypeError(ctx, "iterator does not have a throw method");
-                else
-                    JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
-            }
-            goto exception;
-
-        CASE(OP_eval):
-            {
-                JSValue obj;
-                int scope_idx;
-                call_argc = get_u16(pc);
-                scope_idx = get_u16(pc + 2) - 1;
-                pc += 4;
-                call_argv = sp - call_argc;
-                sf->cur_pc = pc;
-                if (js_same_value(ctx, call_argv[-1], ctx->eval_obj)) {
-                    if (call_argc >= 1)
-                        obj = call_argv[0];
-                    else
-                        obj = JS_UNDEFINED;
-                    ret_val = JS_EvalObject(ctx, JS_UNDEFINED, obj,
-                                            JS_EVAL_TYPE_DIRECT, scope_idx);
-                } else {
-                    ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                              JS_UNDEFINED, call_argc,
-                                              vc(call_argv), 0);
-                }
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                for(i = -1; i < call_argc; i++)
-                    JS_FreeValue(ctx, call_argv[i]);
-                sp -= call_argc + 1;
-                *sp++ = ret_val;
-            }
-            BREAK;
-            /* could merge with OP_apply */
-        CASE(OP_apply_eval):
-            {
-                int scope_idx;
-                uint32_t len;
-                JSValue *tab;
-                JSValue obj;
-
-                scope_idx = get_u16(pc) - 1;
-                pc += 2;
-                sf->cur_pc = pc;
-                tab = build_arg_list(ctx, &len, sp[-1]);
-                if (!tab)
-                    goto exception;
-                if (js_same_value(ctx, sp[-2], ctx->eval_obj)) {
-                    if (len >= 1)
-                        obj = tab[0];
-                    else
-                        obj = JS_UNDEFINED;
-                    ret_val = JS_EvalObject(ctx, JS_UNDEFINED, obj,
-                                            JS_EVAL_TYPE_DIRECT, scope_idx);
-                } else {
-                    ret_val = JS_Call(ctx, sp[-2], JS_UNDEFINED, len, vc(tab));
-                }
-                free_arg_list(ctx, tab, len);
-                if (unlikely(JS_IsException(ret_val)))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-2]);
-                JS_FreeValue(ctx, sp[-1]);
-                sp -= 2;
-                *sp++ = ret_val;
-            }
-            BREAK;
-
-        CASE(OP_regexp):
-            {
-                sp[-2] = js_regexp_constructor_internal(ctx, JS_UNDEFINED,
-                                                        sp[-2], sp[-1]);
-                sp--;
-                if (JS_IsException(sp[-1]))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_get_super):
-            {
-                JSValue proto;
-                proto = JS_GetPrototype(ctx, sp[-1]);
-                if (JS_IsException(proto))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = proto;
-            }
-            BREAK;
-
-        CASE(OP_import):
-            {
-                JSValue val;
-                sf->cur_pc = pc;
-                val = js_dynamic_import(ctx, sp[-2], sp[-1]);
-                if (JS_IsException(val))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-2]);
-                JS_FreeValue(ctx, sp[-1]);
-                sp--;
-                sp[-1] = val;
-            }
-            BREAK;
-
-        CASE(OP_get_var_undef):
-        CASE(OP_get_var):
-            {
-                JSValue val;
-                JSAtom atom;
-                atom = get_u32(pc);
-                pc += 4;
-                sf->cur_pc = pc;
-
-                val = JS_GetGlobalVar(ctx, atom, opcode - OP_get_var_undef);
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-                *sp++ = val;
-            }
-            BREAK;
-
-        CASE(OP_put_var):
-        CASE(OP_put_var_init):
-            {
-                int ret;
-                JSAtom atom;
-                atom = get_u32(pc);
-                pc += 4;
-                sf->cur_pc = pc;
-
-                ret = JS_SetGlobalVar(ctx, atom, sp[-1], opcode - OP_put_var);
-                sp--;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_check_define_var):
-            {
-                JSAtom atom;
-                int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
-                pc += 5;
-                if (JS_CheckDefineGlobalVar(ctx, atom, flags))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_define_var):
-            {
-                JSAtom atom;
-                int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
-                pc += 5;
-                if (JS_DefineGlobalVar(ctx, atom, flags))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_define_func):
-            {
-                JSAtom atom;
-                int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
-                pc += 5;
-                if (JS_DefineGlobalFunction(ctx, atom, sp[-1], flags))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp--;
-            }
-            BREAK;
-
-        CASE(OP_get_loc):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                sp[0] = js_dup(var_buf[idx]);
-                sp++;
-            }
-            BREAK;
-        CASE(OP_put_loc):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, &var_buf[idx], sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_set_loc):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, &var_buf[idx], js_dup(sp[-1]));
-            }
-            BREAK;
-        CASE(OP_get_arg):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                sp[0] = js_dup(arg_buf[idx]);
-                sp++;
-            }
-            BREAK;
-        CASE(OP_put_arg):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, &arg_buf[idx], sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_set_arg):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
-            }
-            BREAK;
-
-        CASE(OP_get_loc8): *sp++ = js_dup(var_buf[*pc++]); BREAK;
-        CASE(OP_put_loc8): set_value(ctx, &var_buf[*pc++], *--sp); BREAK;
-        CASE(OP_set_loc8): set_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
-
-        // Observation: get_loc0 and get_loc1 are individually very
-        // frequent opcodes _and_ they are very often paired together,
-        // making them ideal candidates for opcode fusion.
-        CASE(OP_get_loc0_loc1):
-            *sp++ = js_dup(var_buf[0]);
-            *sp++ = js_dup(var_buf[1]);
-            BREAK;
-
-        CASE(OP_get_loc0): *sp++ = js_dup(var_buf[0]); BREAK;
-        CASE(OP_get_loc1): *sp++ = js_dup(var_buf[1]); BREAK;
-        CASE(OP_get_loc2): *sp++ = js_dup(var_buf[2]); BREAK;
-        CASE(OP_get_loc3): *sp++ = js_dup(var_buf[3]); BREAK;
-        CASE(OP_put_loc0): set_value(ctx, &var_buf[0], *--sp); BREAK;
-        CASE(OP_put_loc1): set_value(ctx, &var_buf[1], *--sp); BREAK;
-        CASE(OP_put_loc2): set_value(ctx, &var_buf[2], *--sp); BREAK;
-        CASE(OP_put_loc3): set_value(ctx, &var_buf[3], *--sp); BREAK;
-        CASE(OP_set_loc0): set_value(ctx, &var_buf[0], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc1): set_value(ctx, &var_buf[1], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc2): set_value(ctx, &var_buf[2], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc3): set_value(ctx, &var_buf[3], js_dup(sp[-1])); BREAK;
-        CASE(OP_get_arg0): *sp++ = js_dup(arg_buf[0]); BREAK;
-        CASE(OP_get_arg1): *sp++ = js_dup(arg_buf[1]); BREAK;
-        CASE(OP_get_arg2): *sp++ = js_dup(arg_buf[2]); BREAK;
-        CASE(OP_get_arg3): *sp++ = js_dup(arg_buf[3]); BREAK;
-        CASE(OP_put_arg0): set_value(ctx, &arg_buf[0], *--sp); BREAK;
-        CASE(OP_put_arg1): set_value(ctx, &arg_buf[1], *--sp); BREAK;
-        CASE(OP_put_arg2): set_value(ctx, &arg_buf[2], *--sp); BREAK;
-        CASE(OP_put_arg3): set_value(ctx, &arg_buf[3], *--sp); BREAK;
-        CASE(OP_set_arg0): set_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_arg1): set_value(ctx, &arg_buf[1], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_arg2): set_value(ctx, &arg_buf[2], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_arg3): set_value(ctx, &arg_buf[3], js_dup(sp[-1])); BREAK;
-        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
-        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
-        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_refs[2]->pvalue); BREAK;
-        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_refs[3]->pvalue); BREAK;
-        CASE(OP_put_var_ref0): set_value(ctx, var_refs[0]->pvalue, *--sp); BREAK;
-        CASE(OP_put_var_ref1): set_value(ctx, var_refs[1]->pvalue, *--sp); BREAK;
-        CASE(OP_put_var_ref2): set_value(ctx, var_refs[2]->pvalue, *--sp); BREAK;
-        CASE(OP_put_var_ref3): set_value(ctx, var_refs[3]->pvalue, *--sp); BREAK;
-        CASE(OP_set_var_ref0): set_value(ctx, var_refs[0]->pvalue, js_dup(sp[-1])); BREAK;
-        CASE(OP_set_var_ref1): set_value(ctx, var_refs[1]->pvalue, js_dup(sp[-1])); BREAK;
-        CASE(OP_set_var_ref2): set_value(ctx, var_refs[2]->pvalue, js_dup(sp[-1])); BREAK;
-        CASE(OP_set_var_ref3): set_value(ctx, var_refs[3]->pvalue, js_dup(sp[-1])); BREAK;
-
-        CASE(OP_get_var_ref):
-            {
-                int idx;
-                JSValue val;
-                idx = get_u16(pc);
-                pc += 2;
-                val = *var_refs[idx]->pvalue;
-                sp[0] = js_dup(val);
-                sp++;
-            }
-            BREAK;
-        CASE(OP_put_var_ref):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_set_var_ref):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, var_refs[idx]->pvalue, js_dup(sp[-1]));
-            }
-            BREAK;
-        CASE(OP_get_var_ref_check):
-            {
-                int idx;
-                JSValue val;
-                idx = get_u16(pc);
-                pc += 2;
-                val = *var_refs[idx]->pvalue;
-                if (unlikely(JS_IsUninitialized(val))) {
-                    JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
-                    goto exception;
-                }
-                sp[0] = js_dup(val);
-                sp++;
-            }
-            BREAK;
-        CASE(OP_put_var_ref_check):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                if (unlikely(JS_IsUninitialized(*var_refs[idx]->pvalue))) {
-                    JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
-                    goto exception;
-                }
-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_put_var_ref_check_init):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                if (unlikely(!JS_IsUninitialized(*var_refs[idx]->pvalue))) {
-                    JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
-                    goto exception;
-                }
-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_set_loc_uninitialized):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                set_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
-            }
-            BREAK;
-        CASE(OP_get_loc_check):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                if (unlikely(JS_IsUninitialized(var_buf[idx]))) {
-                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, idx,
-                                                         false);
-                    goto exception;
-                }
-                sp[0] = js_dup(var_buf[idx]);
-                sp++;
-            }
-            BREAK;
-        CASE(OP_put_loc_check):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                if (unlikely(JS_IsUninitialized(var_buf[idx]))) {
-                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, idx,
-                                                         false);
-                    goto exception;
-                }
-                set_value(ctx, &var_buf[idx], sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_put_loc_check_init):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                if (unlikely(!JS_IsUninitialized(var_buf[idx]))) {
-                    JS_ThrowReferenceError(caller_ctx,
-                                           "'this' can be initialized only once");
-                    goto exception;
-                }
-                set_value(ctx, &var_buf[idx], sp[-1]);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_close_loc):
-            {
-                int idx;
-                idx = get_u16(pc);
-                pc += 2;
-                close_lexical_var(ctx, b, sf, idx);
-            }
-            BREAK;
-
-        CASE(OP_make_loc_ref):
-        CASE(OP_make_arg_ref):
-        CASE(OP_make_var_ref_ref):
-            {
-                JSVarRef *var_ref;
-                JSProperty *pr;
-                JSAtom atom;
-                int idx;
-                atom = get_u32(pc);
-                idx = get_u16(pc + 4);
-                pc += 6;
-                *sp++ = JS_NewObjectProto(ctx, JS_NULL);
-                if (unlikely(JS_IsException(sp[-1])))
-                    goto exception;
-                if (opcode == OP_make_var_ref_ref) {
-                    var_ref = var_refs[idx];
-                    JS_REF_COUNT(var_ref)++;
-                } else {
-                    var_ref = get_var_ref(ctx, sf, idx, opcode == OP_make_arg_ref);
-                    if (!var_ref)
-                        goto exception;
-                }
-                pr = add_property(ctx, JS_VALUE_GET_OBJ(sp[-1]), atom,
-                                  JS_PROP_WRITABLE | JS_PROP_VARREF);
-                if (!pr) {
-                    free_var_ref(rt, var_ref);
-                    goto exception;
-                }
-                pr->u.var_ref = var_ref;
-                *sp++ = JS_AtomToValue(ctx, atom);
-            }
-            BREAK;
-        CASE(OP_make_var_ref):
-            {
-                JSAtom atom;
-                atom = get_u32(pc);
-                pc += 4;
-
-                if (JS_GetGlobalVarRef(ctx, atom, sp))
-                    goto exception;
-                sp += 2;
-            }
-            BREAK;
-
-        CASE(OP_goto):
-            {
-                int32_t whale_d = (int32_t)get_u32(pc);
-                pc += whale_d;
-                if (whale_d < 0)            /* back edge: hot loop */
-                    whale_note_backedge(ctx, b);
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_goto16):
-            {
-                int32_t whale_d = (int16_t)get_u16(pc);
-                pc += whale_d;
-                if (whale_d < 0)
-                    whale_note_backedge(ctx, b);
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_goto8):
-            {
-                int32_t whale_d = (int8_t)pc[0];
-                pc += whale_d;
-                if (whale_d < 0)
-                    whale_note_backedge(ctx, b);
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_if_true):
-            {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
-                sp--;
-                if (res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
-                }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_if_false):
-            {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
-                sp--;
-                if (!res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
-                }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_if_true8):
-            {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
-                sp--;
-                if (res) {
-                    pc += (int8_t)pc[-1] - 1;
-                }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_if_false8):
-            {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
-                sp--;
-                if (!res) {
-                    pc += (int8_t)pc[-1] - 1;
-                }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_catch):
-            {
-                int32_t diff;
-                diff = get_u32(pc);
-                sp[0] = JS_NewCatchOffset(ctx, pc + diff - b->byte_code_buf);
-                sp++;
-                pc += 4;
-            }
-            BREAK;
-        CASE(OP_gosub):
-            {
-                int32_t diff;
-                diff = get_u32(pc);
-                /* XXX: should have a different tag to avoid security flaw */
-                sp[0] = js_int32(pc + 4 - b->byte_code_buf);
-                sp++;
-                pc += diff;
-            }
-            BREAK;
-        CASE(OP_ret):
-            {
-                JSValue op1;
-                uint32_t pos;
-                op1 = sp[-1];
-                if (unlikely(JS_VALUE_GET_TAG(op1) != JS_TAG_INT))
-                    goto ret_fail;
-                pos = JS_VALUE_GET_INT(op1);
-                if (unlikely(pos >= b->byte_code_len)) {
-                ret_fail:
-                    JS_ThrowInternalError(ctx, "invalid ret value");
-                    goto exception;
-                }
-                sp--;
-                pc = b->byte_code_buf + pos;
-            }
-            BREAK;
-
-        CASE(OP_for_in_start):
-            sf->cur_pc = pc;
-            if (js_for_in_start(ctx, sp))
-                goto exception;
-            BREAK;
-        CASE(OP_for_in_next):
-            sf->cur_pc = pc;
-            if (js_for_in_next(ctx, sp))
-                goto exception;
-            sp += 2;
-            BREAK;
-        CASE(OP_for_of_start):
-            sf->cur_pc = pc;
-            if (js_for_of_start(ctx, sp, false))
-                goto exception;
-            sp += 1;
-            *sp++ = JS_NewCatchOffset(ctx, 0);
-            BREAK;
-        CASE(OP_for_of_next):
-            {
-                int offset = -3 - pc[0];
-                pc += 1;
-                sf->cur_pc = pc;
-                if (js_for_of_next(ctx, sp, offset))
-                    goto exception;
-                sp += 2;
-            }
-            BREAK;
-        CASE(OP_for_await_of_start):
-            sf->cur_pc = pc;
-            if (js_for_of_start(ctx, sp, true))
-                goto exception;
-            sp += 1;
-            *sp++ = JS_NewCatchOffset(ctx, 0);
-            BREAK;
-        CASE(OP_iterator_get_value_done):
-            sf->cur_pc = pc;
-            if (js_iterator_get_value_done(ctx, sp))
-                goto exception;
-            sp += 1;
-            BREAK;
-        CASE(OP_check_object):
-            if (unlikely(!JS_IsObject(sp[-1]))) {
-                JS_ThrowTypeErrorNotAnObject(ctx);
-                goto exception;
-            }
-            BREAK;
-
-        CASE(OP_iterator_close):
-            /* iter_obj next catch_offset -> */
-            sp--; /* drop the catch offset to avoid getting caught by exception */
-            JS_FreeValue(ctx, sp[-1]); /* drop the next method */
-            sp--;
-            if (!JS_IsUndefined(sp[-1])) {
-                sf->cur_pc = pc;
-                if (JS_IteratorClose(ctx, sp[-1], false))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-            }
-            sp--;
-            BREAK;
-        CASE(OP_nip_catch):
-            {
-                JSValue ret_val;
-                /* catch_offset ... ret_val -> ret_eval */
-                ret_val = *--sp;
-                while (sp > stack_buf &&
-                       JS_VALUE_GET_TAG(sp[-1]) != JS_TAG_CATCH_OFFSET) {
-                    JS_FreeValue(ctx, *--sp);
-                }
-                if (unlikely(sp == stack_buf)) {
-                    JS_ThrowInternalError(ctx, "nip_catch");
-                    JS_FreeValue(ctx, ret_val);
-                    goto exception;
-                }
-                sp[-1] = ret_val;
-            }
-            BREAK;
-
-        CASE(OP_using_dispose_init):
-            sp[0] = JS_UNINITIALIZED;
-            sp++;
-            BREAK;
-
-        CASE(OP_using_dispose):
-            {
-                int idx;
-                JSValueConst val, method;
-                JSValue ret, error_state;
-
-                idx = get_u16(pc);
-                pc += 2;
-                val = var_buf[idx];
-                method = var_buf[idx + 1];
-                error_state = sp[-1];
-
-                if (JS_IsNull(val) || JS_IsUndefined(val) ||
-                    JS_IsUninitialized(val)) {
-                    /* null/undefined (spec-permitted) or uninitialized
-                       (declaration threw before assignment). */
-                    BREAK;
-                }
-                sf->cur_pc = pc;
-                ret = JS_Call(ctx, method, val, 0, NULL);
-                if (JS_IsException(ret)) {
-                    JSValue new_error = JS_GetException(ctx);
-                    if (!JS_IsUninitialized(error_state)) {
-                        JSValue se;
-                        se = js_new_suppressed_error(ctx, new_error,
-                                                     error_state);
-                        JS_FreeValue(ctx, new_error);
-                        JS_FreeValue(ctx, error_state);
-                        if (JS_IsException(se)) {
-                            sp[-1] = JS_GetException(ctx);
-                        } else {
-                            sp[-1] = se;
-                        }
-                    } else {
-                        sp[-1] = new_error;
-                    }
-                } else {
-                    JS_FreeValue(ctx, ret);
-                }
-            }
-            BREAK;
-
-        CASE(OP_using_dispose_async):
-            {
-                int idx;
-                JSValueConst val, method;
-                JSValue ret;
-
-                idx = get_u16(pc);
-                pc += 2;
-                val = var_buf[idx];
-                method = var_buf[idx + 1];
-
-                if (JS_IsNull(val) || JS_IsUndefined(val) ||
-                    JS_IsUninitialized(val)) {
-                    sp[0] = JS_UNDEFINED;
-                    sp++;
-                    BREAK;
-                }
-                sf->cur_pc = pc;
-                ret = JS_Call(ctx, method, val, 0, NULL);
-                if (JS_IsException(ret))
-                    goto exception;
-                sp[0] = ret;
-                sp++;
-            }
-            BREAK;
-
-        CASE(OP_using_dispose_merge):
-            {
-                JSValue new_error = sp[-1];
-                JSValue error_state = sp[-2];
-                sp--;
-                if (!JS_IsUninitialized(error_state)) {
-                    JSValue se = js_new_suppressed_error(ctx, new_error,
-                                                         error_state);
-                    JS_FreeValue(ctx, new_error);
-                    JS_FreeValue(ctx, error_state);
-                    if (JS_IsException(se)) {
-                        sp[-1] = JS_GetException(ctx);
-                    } else {
-                        sp[-1] = se;
-                    }
-                } else {
-                    sp[-1] = new_error;
-                }
-            }
-            BREAK;
-
-        CASE(OP_using_dispose_end):
-            {
-                JSValue error_state = sp[-1];
-                sp--;
-                if (!JS_IsUninitialized(error_state)) {
-                    JS_Throw(ctx, error_state);
-                    goto exception;
-                }
-            }
-            BREAK;
-
-        CASE(OP_using_check):
-            {
-                int hint = pc[0];
-                JSValue method;
-                pc += 1;
-                sf->cur_pc = pc;
-                if (js_op_using_check(ctx, sp[-1], hint, &method))
-                    goto exception;
-                sp[0] = method;
-                sp++;
-            }
-            BREAK;
-
-        CASE(OP_iterator_next):
-            /* stack: iter_obj next catch_offset val */
-            {
-                JSValue ret;
-                sf->cur_pc = pc;
-                ret = JS_Call(ctx, sp[-3], sp[-4], 1, vc(sp - 1));
-                if (JS_IsException(ret))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = ret;
-            }
-            BREAK;
-
-        CASE(OP_iterator_call):
-            /* stack: iter_obj next catch_offset val */
-            {
-                JSValue method, ret;
-                bool ret_flag;
-                int flags;
-                flags = *pc++;
-                sf->cur_pc = pc;
-                method = JS_GetProperty(ctx, sp[-4], (flags & 1) ?
-                                        JS_ATOM_throw : JS_ATOM_return);
-                if (JS_IsException(method))
-                    goto exception;
-                if (JS_IsUndefined(method) || JS_IsNull(method)) {
-                    ret_flag = true;
-                } else {
-                    if (flags & 2) {
-                        /* no argument */
-                        ret = JS_CallFree(ctx, method, sp[-4],
-                                          0, NULL);
-                    } else {
-                        ret = JS_CallFree(ctx, method, sp[-4],
-                                          1, vc(sp - 1));
-                    }
-                    if (JS_IsException(ret))
-                        goto exception;
-                    JS_FreeValue(ctx, sp[-1]);
-                    sp[-1] = ret;
-                    ret_flag = false;
-                }
-                sp[0] = js_bool(ret_flag);
-                sp += 1;
-            }
-            BREAK;
-
-        CASE(OP_lnot):
-            {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1) != 0;
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
-                sp[-1] = js_bool(!res);
-            }
-            BREAK;
-
-        CASE(OP_get_field):
-            {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
-                pc += 4;
-
-                obj = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    /* WhaleJS: only while this function is being profiled, which is
-                       the last few calls before it is compiled. pc has already moved
-                       past the atom operand, so pc - 4 is the site's offset - the
-                       same key the generator uses. */
-                    if (unlikely(b->whale_prof_on))
-                        whale_prof_record(rt, b, (uint32_t)(pc - 4 - b->byte_code_buf), p->shape);
-                    /* WhaleJS: an object built by compiled code keeps its fields in
-                       flat columns, not in `prop`, so find_own_property() below
-                       cannot see them. Hand it to the struct-aware path in
-                       JS_GetPropertyInternal - otherwise a struct that escaped to
-                       interpreted code reads back every field as undefined. */
-                    if (unlikely(p->class_id == JS_CLASS_WHALE_STRUCT))
-                        goto get_field_slow_path;
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_field_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
-                        }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_field_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
-                        }
-                    }
-                } else {
-                get_field_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
-                    if (unlikely(JS_IsException(val)))
-                        goto exception;
-                }
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = val;
-            }
-            BREAK;
-
-        CASE(OP_get_field2):
-            {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
-                pc += 4;
-
-                obj = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    /* WhaleJS: only while this function is being profiled, which is
-                       the last few calls before it is compiled. pc has already moved
-                       past the atom operand, so pc - 4 is the site's offset - the
-                       same key the generator uses. */
-                    if (unlikely(b->whale_prof_on))
-                        whale_prof_record(rt, b, (uint32_t)(pc - 4 - b->byte_code_buf), p->shape);
-                    /* WhaleJS: struct columns are not in `prop` - see OP_get_field. */
-                    if (unlikely(p->class_id == JS_CLASS_WHALE_STRUCT))
-                        goto get_field2_slow_path;
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_field2_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
-                        }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_field2_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
-                        }
-                    }
-                } else {
-                get_field2_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
-                    if (unlikely(JS_IsException(val)))
-                        goto exception;
-                }
-                *sp++ = val;
-            }
-            BREAK;
-
-        CASE(OP_put_field):
-            {
-                int ret;
-                JSValue obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
-                pc += 4;
-
-                obj = sp[-2];
-                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property(&pr, p, atom);
-                    if (!prs)
-                        goto put_field_slow_path;
-                    if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
-                                              JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
-                        /* fast path */
-                        set_value(ctx, &pr->u.value, sp[-1]);
-                    } else {
-                        goto put_field_slow_path;
-                    }
-                    JS_FreeValue(ctx, obj);
-                    sp -= 2;
-                } else {
-                put_field_slow_path:
-                    sf->cur_pc = pc;
-                    ret = JS_SetPropertyInternal2(ctx, obj, atom, sp[-1], obj,
-                                                  JS_PROP_THROW_STRICT);
-                    JS_FreeValue(ctx, obj);
-                    sp -= 2;
-                    if (unlikely(ret < 0))
-                        goto exception;
-                }
-            }
-            BREAK;
-
-        CASE(OP_private_symbol):
-            {
-                JSAtom atom;
-                JSValue val;
-
-                atom = get_u32(pc);
-                pc += 4;
-                val = JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE);
-                if (JS_IsException(val))
-                    goto exception;
-                *sp++ = val;
-            }
-            BREAK;
-
-        CASE(OP_get_private_field):
-            {
-                JSValue val;
-                sf->cur_pc = pc;
-                val = JS_GetPrivateField(ctx, sp[-2], sp[-1]);
-                JS_FreeValue(ctx, sp[-1]);
-                JS_FreeValue(ctx, sp[-2]);
-                sp[-2] = val;
-                sp--;
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_put_private_field):
-            {
-                int ret;
-                sf->cur_pc = pc;
-                ret = JS_SetPrivateField(ctx, sp[-3], sp[-1], sp[-2]);
-                JS_FreeValue(ctx, sp[-3]);
-                JS_FreeValue(ctx, sp[-1]);
-                sp -= 3;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_define_private_field):
-            {
-                int ret;
-                ret = JS_DefinePrivateField(ctx, sp[-3], sp[-2], sp[-1]);
-                JS_FreeValue(ctx, sp[-2]);
-                sp -= 2;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_define_field):
-            {
-                int ret;
-                JSAtom atom;
-                atom = get_u32(pc);
-                pc += 4;
-
-                ret = JS_DefinePropertyValue(ctx, sp[-2], atom, sp[-1],
-                                             JS_PROP_C_W_E | JS_PROP_THROW);
-                sp--;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_set_name):
-            {
-                int ret;
-                JSAtom atom;
-                atom = get_u32(pc);
-                pc += 4;
-
-                ret = JS_DefineObjectName(ctx, sp[-1], atom, JS_PROP_CONFIGURABLE);
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_set_name_computed):
-            {
-                int ret;
-                ret = JS_DefineObjectNameComputed(ctx, sp[-1], sp[-2], JS_PROP_CONFIGURABLE);
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-        CASE(OP_set_proto):
-            {
-                JSValue proto;
-                proto = sp[-1];
-                if (JS_IsObject(proto) || JS_IsNull(proto)) {
-                    if (JS_SetPrototypeInternal(ctx, sp[-2], proto, true) < 0)
-                        goto exception;
-                }
-                JS_FreeValue(ctx, proto);
-                sp--;
-            }
-            BREAK;
-        CASE(OP_set_home_object):
-            js_method_set_home_object(ctx, sp[-1], sp[-2]);
-            BREAK;
-        CASE(OP_define_method):
-        CASE(OP_define_method_computed):
-            {
-                JSValue getter, setter, value;
-                JSValue obj;
-                JSAtom atom;
-                int flags, ret, op_flags;
-                bool is_computed;
-#define OP_DEFINE_METHOD_METHOD 0
-#define OP_DEFINE_METHOD_GETTER 1
-#define OP_DEFINE_METHOD_SETTER 2
-#define OP_DEFINE_METHOD_ENUMERABLE 4
-
-                is_computed = (opcode == OP_define_method_computed);
-                if (is_computed) {
-                    atom = JS_ValueToAtom(ctx, sp[-2]);
-                    if (unlikely(atom == JS_ATOM_NULL))
-                        goto exception;
-                    opcode += OP_define_method - OP_define_method_computed;
-                } else {
-                    atom = get_u32(pc);
-                    pc += 4;
-                }
-                op_flags = *pc++;
-
-                obj = sp[-2 - is_computed];
-                flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE |
-                    JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
-                if (op_flags & OP_DEFINE_METHOD_ENUMERABLE)
-                    flags |= JS_PROP_ENUMERABLE;
-                op_flags &= 3;
-                value = JS_UNDEFINED;
-                getter = JS_UNDEFINED;
-                setter = JS_UNDEFINED;
-                if (op_flags == OP_DEFINE_METHOD_METHOD) {
-                    value = sp[-1];
-                    flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
-                } else if (op_flags == OP_DEFINE_METHOD_GETTER) {
-                    getter = sp[-1];
-                    flags |= JS_PROP_HAS_GET;
-                } else {
-                    setter = sp[-1];
-                    flags |= JS_PROP_HAS_SET;
-                }
-                ret = js_method_set_properties(ctx, sp[-1], atom, flags, obj);
-                if (ret >= 0) {
-                    ret = JS_DefineProperty(ctx, obj, atom, value,
-                                            getter, setter, flags);
-                }
-                JS_FreeValue(ctx, sp[-1]);
-                if (is_computed) {
-                    JS_FreeAtom(ctx, atom);
-                    JS_FreeValue(ctx, sp[-2]);
-                }
-                sp -= 1 + is_computed;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_define_class):
-        CASE(OP_define_class_computed):
-            {
-                int class_flags;
-                JSAtom atom;
-
-                atom = get_u32(pc);
-                class_flags = pc[4];
-                pc += 5;
-                if (js_op_define_class(ctx, sp, atom, class_flags,
-                                       var_refs, sf,
-                                       (opcode == OP_define_class_computed)) < 0)
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_get_array_el):
-            {
-                JSValue val;
-
-                /* fast path: regular/typed array element by int index */
-                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT &&
-                           JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_INT)) {
-                    JSObject *p = JS_VALUE_GET_OBJ(sp[-2]);
-                    uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
-                    if (likely(p->class_id == JS_CLASS_ARRAY &&
-                               idx < p->u.array.count)) {
-                        val = js_dup(p->u.array.u.values[idx]);
-                        JS_FreeValue(ctx, sp[-2]);
-                        sp[-2] = val;
-                        sp--;
-                        BREAK;
-                    }
-                    if (js_get_fast_array_element(ctx, p, idx, &val)) {
-                        JS_FreeValue(ctx, sp[-2]);
-                        sp[-2] = val;
-                        sp--;
-                        BREAK;
-                    }
-                }
-                sf->cur_pc = pc;
-                val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
-                JS_FreeValue(ctx, sp[-2]);
-                sp[-2] = val;
-                sp--;
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_get_array_el2):
-            {
-                JSValue val;
-
-                /* fast path: regular/typed array element by int index */
-                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT &&
-                           JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_INT)) {
-                    JSObject *p = JS_VALUE_GET_OBJ(sp[-2]);
-                    uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
-                    if (likely(p->class_id == JS_CLASS_ARRAY &&
-                               idx < p->u.array.count)) {
-                        sp[-1] = js_dup(p->u.array.u.values[idx]);
-                        BREAK;
-                    }
-                    if (js_get_fast_array_element(ctx, p, idx, &val)) {
-                        sp[-1] = val;
-                        BREAK;
-                    }
-                }
-                sf->cur_pc = pc;
-                val = JS_GetPropertyValue(ctx, sp[-2], sp[-1]);
-                sp[-1] = val;
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_get_ref_value):
-            {
-                JSValue val;
-                sf->cur_pc = pc;
-                if (unlikely(JS_IsUndefined(sp[-2]))) {
-                    JSAtom atom = JS_ValueToAtom(ctx, sp[-1]);
-                    if (atom != JS_ATOM_NULL) {
-                        JS_ThrowReferenceErrorNotDefined(ctx, atom);
-                        JS_FreeAtom(ctx, atom);
-                    }
-                    goto exception;
-                }
-                val = JS_GetPropertyValue(ctx, sp[-2],
-                                          js_dup(sp[-1]));
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-                sp[0] = val;
-                sp++;
-            }
-            BREAK;
-
-        CASE(OP_get_super_value):
-            {
-                JSValue val;
-                JSAtom atom;
-                sf->cur_pc = pc;
-                atom = JS_ValueToAtom(ctx, sp[-1]);
-                if (unlikely(atom == JS_ATOM_NULL))
-                    goto exception;
-                val = JS_GetPropertyInternal(ctx, sp[-2], atom, sp[-3], false);
-                JS_FreeAtom(ctx, atom);
-                if (unlikely(JS_IsException(val)))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                JS_FreeValue(ctx, sp[-2]);
-                JS_FreeValue(ctx, sp[-3]);
-                sp[-3] = val;
-                sp -= 2;
-            }
-            BREAK;
-
-        CASE(OP_put_array_el):
-            {
-                int ret;
-                JSValue val;
-                uint32_t idx;
-                JSObject *p;
-
-                val = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_INT)) {
-                    idx = JS_VALUE_GET_INT(sp[-2]);
-                    if (likely(JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT)) {
-                        p = JS_VALUE_GET_OBJ(sp[-3]);
-                        if (likely(p->class_id == JS_CLASS_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count)) {
-                            set_value(ctx, &p->u.array.u.values[idx], val);
-                            JS_FreeValue(ctx, sp[-3]);
-                            sp -= 3;
-                            BREAK;
-                        }
-                        if (likely(p->class_id == JS_CLASS_ARRAY &&
-                                   idx == (uint32_t)p->u.array.count &&
-                                   p->fast_array &&
-                                   p->extensible &&
-                                   p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
-                                   ctx->std_array_prototype)) {
-                            /* fast path to add an element */
-                            uint32_t array_len;
-                            if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
-                                uint32_t new_len = idx + 1;
-                                array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
-                                if (likely(new_len <= p->u.array.u1.size)) {
-                                    p->u.array.u.values[idx] = val;
-                                    p->u.array.count = new_len;
-                                    if (new_len > array_len)
-                                        p->prop[0].u.value = js_int32(new_len);
-                                    JS_FreeValue(ctx, sp[-3]);
-                                    sp -= 3;
-                                    BREAK;
-                                }
-                            }
-                        }
-                    }
-                }
-                sf->cur_pc = pc;
-                ret = JS_SetPropertyValue(ctx, sp[-3], sp[-2], sp[-1], JS_PROP_THROW_STRICT);
-                JS_FreeValue(ctx, sp[-3]);
-                sp -= 3;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_put_ref_value):
-            {
-                int ret, flags;
-                sf->cur_pc = pc;
-                flags = JS_PROP_THROW_STRICT;
-                if (unlikely(JS_IsUndefined(sp[-3]))) {
-                    if (is_strict_mode(ctx)) {
-                        JSAtom atom = JS_ValueToAtom(ctx, sp[-2]);
-                        if (atom != JS_ATOM_NULL) {
-                            JS_ThrowReferenceErrorNotDefined(ctx, atom);
-                            JS_FreeAtom(ctx, atom);
-                        }
-                        goto exception;
-                    } else {
-                        sp[-3] = js_dup(ctx->global_obj);
-                    }
-                } else {
-                    if (is_strict_mode(ctx))
-                        flags |= JS_PROP_NO_ADD;
-                }
-                ret = JS_SetPropertyValue(ctx, sp[-3], sp[-2], sp[-1], flags);
-                JS_FreeValue(ctx, sp[-3]);
-                sp -= 3;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_put_super_value):
-            {
-                int ret;
-                JSAtom atom;
-                sf->cur_pc = pc;
-                if (JS_VALUE_GET_TAG(sp[-3]) != JS_TAG_OBJECT) {
-                    JS_ThrowTypeErrorNotAnObject(ctx);
-                    goto exception;
-                }
-                atom = JS_ValueToAtom(ctx, sp[-2]);
-                if (unlikely(atom == JS_ATOM_NULL))
-                    goto exception;
-                ret = JS_SetPropertyInternal2(ctx,
-                                              sp[-3], atom,
-                                              sp[-1], sp[-4],
-                                              JS_PROP_THROW_STRICT);
-                JS_FreeAtom(ctx, atom);
-                JS_FreeValue(ctx, sp[-4]);
-                JS_FreeValue(ctx, sp[-3]);
-                JS_FreeValue(ctx, sp[-2]);
-                sp -= 4;
-                if (ret < 0)
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_define_array_el):
-            {
-                int ret;
-                ret = JS_DefinePropertyValueValue(ctx, sp[-3], js_dup(sp[-2]), sp[-1],
-                                                  JS_PROP_C_W_E | JS_PROP_THROW);
-                sp -= 1;
-                if (unlikely(ret < 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_append):    /* array pos enumobj -- array pos */
-            {
-                sf->cur_pc = pc;
-                if (js_append_enumerate(ctx, sp))
-                    goto exception;
-                JS_FreeValue(ctx, *--sp);
-            }
-            BREAK;
-
-        CASE(OP_copy_data_properties):    /* target source excludeList */
-            {
-                /* stack offsets (-1 based):
-                   2 bits for target,
-                   3 bits for source,
-                   2 bits for exclusionList */
-                int mask;
-
-                mask = *pc++;
-                sf->cur_pc = pc;
-                if (JS_CopyDataProperties(ctx, sp[-1 - (mask & 3)],
-                                          sp[-1 - ((mask >> 2) & 7)],
-                                          sp[-1 - ((mask >> 5) & 7)], 0))
-                    goto exception;
-            }
-            BREAK;
-
-        CASE(OP_add):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int64_t r;
-                    r = (int64_t)JS_VALUE_GET_INT(op1) + JS_VALUE_GET_INT(op2);
-                    if (unlikely(r < INT32_MIN || r > INT32_MAX))
-                        sp[-2] = js_float64(r);
-                    else
-                        sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(JS_VALUE_GET_FLOAT64(op1) +
-                                        JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto add_slow_case;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(d1 + d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                add_slow_case:
-                    sf->cur_pc = pc;
-                    if (js_add_slow(ctx, sp))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_add_loc):
-            {
-                JSValue *pv;
-                int idx;
-                idx = *pc;
-                pc += 1;
-
-                pv = &var_buf[idx];
-                if (likely(JS_VALUE_IS_BOTH_INT(*pv, sp[-1]))) {
-                    int64_t r;
-                    r = (int64_t)JS_VALUE_GET_INT(*pv) +
-                        JS_VALUE_GET_INT(sp[-1]);
-                    if (unlikely((int)r != r))
-                        *pv = __JS_NewFloat64((double)r);
-                    else
-                        *pv = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_GET_TAG(*pv) == JS_TAG_STRING) {
-                    JSValue op1;
-                    op1 = sp[-1];
-                    sp--;
-                    sf->cur_pc = pc;
-                    op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
-                    if (JS_IsException(op1))
-                        goto exception;
-                    op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
-                    if (JS_IsException(op1))
-                        goto exception;
-                    set_value(ctx, pv, op1);
-                } else {
-                    JSValue ops[2];
-                    /* In case of exception, js_add_slow frees ops[0]
-                       and ops[1], so we must duplicate *pv */
-                    sf->cur_pc = pc;
-                    ops[0] = js_dup(*pv);
-                    ops[1] = sp[-1];
-                    sp--;
-                    if (js_add_slow(ctx, ops + 2))
-                        goto exception;
-                    set_value(ctx, pv, ops[0]);
-                }
-            }
-            BREAK;
-        CASE(OP_sub):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int64_t r;
-                    r = (int64_t)JS_VALUE_GET_INT(op1) - JS_VALUE_GET_INT(op2);
-                    if (unlikely((int)r != r))
-                        sp[-2] = __JS_NewFloat64((double)r);
-                    else
-                        sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(JS_VALUE_GET_FLOAT64(op1) -
-                                        JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_float64(d1 - d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
-        CASE(OP_mul):
-            {
-                JSValue op1, op2;
-                double d;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int32_t v1, v2;
-                    int64_t r;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2);
-                    r = (int64_t)v1 * v2;
-                    if (unlikely((int)r != r)) {
-                        d = (double)r;
-                        goto mul_fp_res;
-                    }
-                    /* need to test zero case for -0 result */
-                    if (unlikely(r == 0 && (v1 | v2) < 0)) {
-                        d = -0.0;
-                        goto mul_fp_res;
-                    }
-                    sp[-2] = js_int32(r);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    d = JS_VALUE_GET_FLOAT64(op1) * JS_VALUE_GET_FLOAT64(op2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                mul_fp_res:
-                    sp[-2] = js_float64(d);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    d = d1 * d2;
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    goto mul_fp_res;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
-        CASE(OP_div):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int v1, v2;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2);
-                    sp[-2] = js_number((double)v1 / (double)v2);
-                    sp--;
-                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_number(JS_VALUE_GET_FLOAT64(op1) /
-                                       JS_VALUE_GET_FLOAT64(op2));
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op1)) ||
-                           JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(op2))) {
-                    /* mixed int/float; the BOTH_FLOAT fast path above is unchanged */
-                    double d1, d2;
-                    if (!js_arith_to_float64(op1, &d1) ||
-                        !js_arith_to_float64(op2, &d2))
-                        goto binary_arith_slow;
-                    JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                    sp[-2] = js_number(d1 / d2);
-                    JS_X87_FPCW_RESTORE(fpcw);
-                    sp--;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
-        CASE(OP_mod):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    int v1, v2, r;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2);
-                    /* We must avoid v2 = 0, v1 = INT32_MIN and v2 =
-                       -1 and the cases where the result is -0. */
-                    if (unlikely(v1 < 0 || v2 <= 0))
-                        goto binary_arith_slow;
-                    r = v1 % v2;
-                    sp[-2] = js_int32(r);
-                    sp--;
-                } else {
-                    goto binary_arith_slow;
-                }
-            }
-            BREAK;
-        CASE(OP_pow):
-        binary_arith_slow:
-            sf->cur_pc = pc;
-            if (js_binary_arith_slow(ctx, sp, opcode))
-                goto exception;
-            sp--;
-            BREAK;
-
-        CASE(OP_plus):
-            {
-                JSValue op1;
-                uint32_t tag;
-                op1 = sp[-1];
-                tag = JS_VALUE_GET_TAG(op1);
-                if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag)) {
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_unary_arith_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-            }
-            BREAK;
-        CASE(OP_neg):
-            {
-                JSValue op1;
-                uint32_t tag;
-                int val;
-                double d;
-                op1 = sp[-1];
-                tag = JS_VALUE_GET_TAG(op1);
-                if (tag == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    /* Note: -0 cannot be expressed as integer */
-                    if (unlikely(val == 0)) {
-                        d = -0.0;
-                        goto neg_fp_res;
-                    }
-                    if (unlikely(val == INT32_MIN)) {
-                        d = -(double)val;
-                        goto neg_fp_res;
-                    }
-                    sp[-1] = js_int32(-val);
-                } else if (JS_TAG_IS_FLOAT64(tag)) {
-                    d = -JS_VALUE_GET_FLOAT64(op1);
-                neg_fp_res:
-                    sp[-1] = js_float64(d);
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_unary_arith_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-            }
-            BREAK;
-        CASE(OP_inc):
-            {
-                JSValue op1;
-                int val;
-                op1 = sp[-1];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MAX))
-                        goto inc_slow;
-                    sp[-1] = js_int32(val + 1);
-                } else {
-                inc_slow:
-                    sf->cur_pc = pc;
-                    if (js_unary_arith_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-            }
-            BREAK;
-        CASE(OP_dec):
-            {
-                JSValue op1;
-                int val;
-                op1 = sp[-1];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MIN))
-                        goto dec_slow;
-                    sp[-1] = js_int32(val - 1);
-                } else {
-                dec_slow:
-                    sf->cur_pc = pc;
-                    if (js_unary_arith_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-            }
-            BREAK;
-        CASE(OP_post_inc):
-            {
-                JSValue op1;
-                int val;
-                op1 = sp[-1];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MAX))
-                        goto post_inc_slow;
-                    sp[0] = js_int32(val + 1);
-                } else {
-                post_inc_slow:
-                    sf->cur_pc = pc;
-                    if (js_post_inc_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-                sp++;
-            }
-            BREAK;
-        CASE(OP_post_dec):
-            {
-                JSValue op1;
-                int val;
-                op1 = sp[-1];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MIN))
-                        goto post_dec_slow;
-                    sp[0] = js_int32(val - 1);
-                } else {
-                post_dec_slow:
-                    sf->cur_pc = pc;
-                    if (js_post_inc_slow(ctx, sp, opcode))
-                        goto exception;
-                }
-                sp++;
-            }
-            BREAK;
-        CASE(OP_inc_loc):
-            {
-                JSValue op1;
-                int val;
-                int idx;
-                idx = *pc;
-                pc += 1;
-
-                op1 = var_buf[idx];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MAX))
-                        goto inc_loc_slow;
-                    var_buf[idx] = js_int32(val + 1);
-                } else {
-                inc_loc_slow:
-                    sf->cur_pc = pc;
-                    /* must duplicate otherwise the variable value may
-                       be destroyed before JS code accesses it */
-                    op1 = js_dup(op1);
-                    if (js_unary_arith_slow(ctx, &op1 + 1, OP_inc))
-                        goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
-                }
-            }
-            BREAK;
-        CASE(OP_dec_loc):
-            {
-                JSValue op1;
-                int val;
-                int idx;
-                idx = *pc;
-                pc += 1;
-
-                op1 = var_buf[idx];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    val = JS_VALUE_GET_INT(op1);
-                    if (unlikely(val == INT32_MIN))
-                        goto dec_loc_slow;
-                    var_buf[idx] = js_int32(val - 1);
-                } else {
-                dec_loc_slow:
-                    sf->cur_pc = pc;
-                    /* must duplicate otherwise the variable value may
-                       be destroyed before JS code accesses it */
-                    op1 = js_dup(op1);
-                    if (js_unary_arith_slow(ctx, &op1 + 1, OP_dec))
-                        goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
-                }
-            }
-            BREAK;
-        CASE(OP_not):
-            {
-                JSValue op1;
-                op1 = sp[-1];
-                if (JS_VALUE_GET_TAG(op1) == JS_TAG_INT) {
-                    sp[-1] = js_int32(~JS_VALUE_GET_INT(op1));
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_not_slow(ctx, sp))
-                        goto exception;
-                }
-            }
-            BREAK;
-
-        CASE(OP_shl):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    uint32_t v1, v2;
-                    v1 = JS_VALUE_GET_INT(op1);
-                    v2 = JS_VALUE_GET_INT(op2) & 0x1f;
-                    sp[-2] = js_int32(v1 << v2);
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_binary_logic_slow(ctx, sp, opcode))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_shr):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    uint32_t v2;
-                    v2 = JS_VALUE_GET_INT(op2);
-                    v2 &= 0x1f;
-                    sp[-2] = js_uint32((uint32_t)JS_VALUE_GET_INT(op1) >> v2);
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_shr_slow(ctx, sp))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_sar):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    uint32_t v2;
-                    v2 = JS_VALUE_GET_INT(op2);
-                    if (unlikely(v2 > 0x1f)) {
-                        v2 &= 0x1f;
-                    }
-                    sp[-2] = js_int32((int)JS_VALUE_GET_INT(op1) >> v2);
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_binary_logic_slow(ctx, sp, opcode))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_and):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    sp[-2] = js_int32(JS_VALUE_GET_INT(op1) & JS_VALUE_GET_INT(op2));
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_binary_logic_slow(ctx, sp, opcode))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_or):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    sp[-2] = js_int32(JS_VALUE_GET_INT(op1) | JS_VALUE_GET_INT(op2));
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_binary_logic_slow(ctx, sp, opcode))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-        CASE(OP_xor):
-            {
-                JSValue op1, op2;
-                op1 = sp[-2];
-                op2 = sp[-1];
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
-                    sp[-2] = js_int32(JS_VALUE_GET_INT(op1) ^ JS_VALUE_GET_INT(op2));
-                    sp--;
-                } else {
-                    sf->cur_pc = pc;
-                    if (js_binary_logic_slow(ctx, sp, opcode))
-                        goto exception;
-                    sp--;
-                }
-            }
-            BREAK;
-
-
-#define OP_CMP(opcode, binary_op, slow_call)              \
-            CASE(opcode):                                 \
-                {                                         \
-                JSValue op1, op2;                         \
-                op1 = sp[-2];                             \
-                op2 = sp[-1];                                   \
-                if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {           \
-                    sp[-2] = js_bool(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
-                    sp--;                                               \
-                } else {                                                \
-                    sf->cur_pc = pc;                                    \
-                    if (slow_call)                                      \
-                        goto exception;                                 \
-                    sp--;                                               \
-                }                                                       \
-                }                                                       \
-            BREAK
-
-            OP_CMP(OP_lt, <, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_lte, <=, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_gt, >, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
-            OP_CMP(OP_strict_eq, ==, js_strict_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_strict_neq, !=, js_strict_eq_slow(ctx, sp, 1));
-
-        CASE(OP_in):
-            sf->cur_pc = pc;
-            if (js_operator_in(ctx, sp))
-                goto exception;
-            sp--;
-            BREAK;
-        CASE(OP_private_in):
-            if (js_operator_private_in(ctx, sp))
-                goto exception;
-            sp--;
-            BREAK;
-        CASE(OP_instanceof):
-            sf->cur_pc = pc;
-            if (js_operator_instanceof(ctx, sp))
-                goto exception;
-            sp--;
-            BREAK;
-        CASE(OP_typeof):
-            {
-                JSValue op1;
-                JSAtom atom;
-
-                op1 = sp[-1];
-                atom = js_operator_typeof(ctx, op1);
-                JS_FreeValue(ctx, op1);
-                sp[-1] = JS_AtomToString(ctx, atom);
-            }
-            BREAK;
-        CASE(OP_delete):
-            sf->cur_pc = pc;
-            if (js_operator_delete(ctx, sp))
-                goto exception;
-            sp--;
-            BREAK;
-        CASE(OP_delete_var):
-            {
-                JSAtom atom;
-                int ret;
-
-                atom = get_u32(pc);
-                pc += 4;
-
-                sf->cur_pc = pc;
-                ret = JS_DeleteGlobalVar(ctx, atom);
-                if (unlikely(ret < 0))
-                    goto exception;
-                *sp++ = js_bool(ret);
-            }
-            BREAK;
-
-        CASE(OP_to_object):
-            if (JS_VALUE_GET_TAG(sp[-1]) != JS_TAG_OBJECT) {
-                sf->cur_pc = pc;
-                ret_val = JS_ToObject(ctx, sp[-1]);
-                if (JS_IsException(ret_val))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = ret_val;
-            }
-            BREAK;
-
-        CASE(OP_to_propkey):
-            switch (JS_VALUE_GET_TAG(sp[-1])) {
-            case JS_TAG_INT:
-            case JS_TAG_STRING:
-            case JS_TAG_SYMBOL:
-                break;
-            default:
-                sf->cur_pc = pc;
-                ret_val = JS_ToPropertyKey(ctx, sp[-1]);
-                if (JS_IsException(ret_val))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = ret_val;
-                break;
-            }
-            BREAK;
-
-        CASE(OP_to_propkey2):
-            /* must be tested first */
-            if (unlikely(JS_IsUndefined(sp[-2]) || JS_IsNull(sp[-2]))) {
-                JS_ThrowTypeError(ctx, "value has no property");
-                goto exception;
-            }
-            switch (JS_VALUE_GET_TAG(sp[-1])) {
-            case JS_TAG_INT:
-            case JS_TAG_STRING:
-            case JS_TAG_SYMBOL:
-                break;
-            default:
-                sf->cur_pc = pc;
-                ret_val = JS_ToPropertyKey(ctx, sp[-1]);
-                if (JS_IsException(ret_val))
-                    goto exception;
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = ret_val;
-                break;
-            }
-            BREAK;
-        CASE(OP_with_get_var):
-        CASE(OP_with_put_var):
-        CASE(OP_with_delete_var):
-        CASE(OP_with_make_ref):
-        CASE(OP_with_get_ref):
-        CASE(OP_with_get_ref_undef):
-            {
-                JSAtom atom;
-                int32_t diff;
-                JSValue obj, val;
-                int ret, is_with;
-                atom = get_u32(pc);
-                diff = get_u32(pc + 4);
-                is_with = pc[8];
-                pc += 9;
-                sf->cur_pc = pc;
-
-                obj = sp[-1];
-                ret = JS_HasProperty(ctx, obj, atom);
-                if (unlikely(ret < 0))
-                    goto exception;
-                if (ret) {
-                    if (is_with) {
-                        ret = js_has_unscopable(ctx, obj, atom);
-                        if (unlikely(ret < 0))
-                            goto exception;
-                        if (ret)
-                            goto no_with;
-                    }
-                    switch (opcode) {
-                    case OP_with_get_var:
-                        val = JS_GetProperty(ctx, obj, atom);
-                        if (unlikely(JS_IsException(val)))
-                            goto exception;
-                        set_value(ctx, &sp[-1], val);
-                        break;
-                    case OP_with_put_var:
-                        /* XXX: check if strict mode */
-                        ret = JS_SetPropertyInternal(ctx, obj, atom, sp[-2],
-                                                     JS_PROP_THROW_STRICT);
-                        JS_FreeValue(ctx, sp[-1]);
-                        sp -= 2;
-                        if (unlikely(ret < 0))
-                            goto exception;
-                        break;
-                    case OP_with_delete_var:
-                        ret = JS_DeleteProperty(ctx, obj, atom, 0);
-                        if (unlikely(ret < 0))
-                            goto exception;
-                        JS_FreeValue(ctx, sp[-1]);
-                        sp[-1] = js_bool(ret);
-                        break;
-                    case OP_with_make_ref:
-                        /* produce a pair object/propname on the stack */
-                        *sp++ = JS_AtomToValue(ctx, atom);
-                        break;
-                    case OP_with_get_ref:
-                        /* produce a pair object/method on the stack */
-                        val = JS_GetProperty(ctx, obj, atom);
-                        if (unlikely(JS_IsException(val)))
-                            goto exception;
-                        *sp++ = val;
-                        break;
-                    case OP_with_get_ref_undef:
-                        /* produce a pair undefined/function on the stack */
-                        val = JS_GetProperty(ctx, obj, atom);
-                        if (unlikely(JS_IsException(val)))
-                            goto exception;
-                        JS_FreeValue(ctx, sp[-1]);
-                        sp[-1] = JS_UNDEFINED;
-                        *sp++ = val;
-                        break;
-                    }
-                    pc += diff - 5;
-                } else {
-                no_with:
-                    /* if not jumping, drop the object argument */
-                    JS_FreeValue(ctx, sp[-1]);
-                    sp--;
-                }
-            }
-            BREAK;
-
-        CASE(OP_await):
-            ret_val = js_int32(FUNC_RET_AWAIT);
-            goto done_generator;
-        CASE(OP_yield):
-            ret_val = js_int32(FUNC_RET_YIELD);
-            goto done_generator;
-        CASE(OP_yield_star):
-        CASE(OP_async_yield_star):
-            ret_val = js_int32(FUNC_RET_YIELD_STAR);
-            goto done_generator;
-        CASE(OP_return_async):
-        CASE(OP_initial_yield):
-            ret_val = JS_UNDEFINED;
-            goto done_generator;
-
-        CASE(OP_nop):
-            BREAK;
-        CASE(OP_is_undefined_or_null):
-            if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED ||
-                JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_NULL) {
-                goto set_true;
-            } else {
-                goto free_and_set_false;
-            }
-        CASE(OP_is_undefined):
-            if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED) {
-                goto set_true;
-            } else {
-                goto free_and_set_false;
-            }
-        CASE(OP_is_null):
-            if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_NULL) {
-                goto set_true;
-            } else {
-                goto free_and_set_false;
-            }
-            /* XXX: could merge to a single opcode */
-        CASE(OP_typeof_is_undefined):
-            /* different from OP_is_undefined because of isHTMLDDA */
-            if (js_operator_typeof(ctx, sp[-1]) == JS_ATOM_undefined) {
-                goto free_and_set_true;
-            } else {
-                goto free_and_set_false;
-            }
-        CASE(OP_typeof_is_function):
-            if (js_operator_typeof(ctx, sp[-1]) == JS_ATOM_function) {
-                goto free_and_set_true;
-            } else {
-                goto free_and_set_false;
-            }
-        free_and_set_true:
-            JS_FreeValue(ctx, sp[-1]);
-        set_true:
-            sp[-1] = JS_TRUE;
-            BREAK;
-        free_and_set_false:
-            JS_FreeValue(ctx, sp[-1]);
-            sp[-1] = JS_FALSE;
-            BREAK;
+#define WHALE_BEGIN(name)
+#define WHALE_END(name)
+#define WHALE_ALIAS(name, group)
+#define WHALE_IMM(value) (value)
+#define WHALE_EXTRA(value) (value)
+#define WHALE_READ8() (*pc++)
+#define WHALE_BACKEDGE(ctx, b) whale_note_backedge(ctx, b)
+#include "whale_operations.inc"
+#undef WHALE_BEGIN
+#undef WHALE_END
+#undef WHALE_ALIAS
+#undef WHALE_IMM
+#undef WHALE_EXTRA
+#undef WHALE_READ8
+#undef WHALE_BACKEDGE
         CASE(OP_invalid):
         DEFAULT:
             JS_ThrowInternalError(ctx, "invalid opcode: pc=%u opcode=0x%02x",
@@ -28403,6 +26053,7 @@ typedef struct JSFunctionDef {
        js_create_function. Stored here rather than returned because the stack-size
        pass is where the graph is walked and a backward jump is recognised. */
     uint16_t whale_loop_count;
+    bool whale_needs_interpreter;
     WhaleLoopInfo whale_loops[WHALE_LOOP_TABLE_MAX];
     /* Per-position stack depth from compute_stack_size, handed to the bytecode
        so the generator can read it. */
@@ -28490,6 +26141,8 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
 #define short_opcode_info(op)           \
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
+
+#include "whale_conservative_emit.inc"
 
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
@@ -42834,6 +40487,8 @@ static __exception int compute_stack_size(JSContext *ctx,
         stack_len = s->stack_level_tab[pos];
         catch_pos = s->catch_pos_tab[pos];
         op = bc_buf[pos];
+        if (whale_requires_interpreter(op))
+            fd->whale_needs_interpreter = true;
         if (op == 0 || op >= OP_COUNT) {
             JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
             goto fail;
@@ -43168,6 +40823,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* The loops compute_stack_size found while walking the bytecode. Carried over
        here so the generator can read them off the function later. */
     b->whale_loop_count = fd->whale_loop_count;
+    b->whale_needs_interpreter = fd->whale_needs_interpreter;
     /* The per-position stack depth, same reason: the generator restores `sp` at
        a jump target from it. Ownership moves to the bytecode. */
     b->whale_stack_level = fd->whale_stack_level;
@@ -43304,6 +40960,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
     js_free_rt(rt, b->whale_stack_level);
+    whale_free_locals(rt, b);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
@@ -45723,6 +43380,8 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
+        if (whale_requires_interpreter(op))
+            b->whale_needs_interpreter = 1;
         len = short_opcode_info(op).size;
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
@@ -46065,7 +43724,6 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 static JSValue JS_ReadModule(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
-    JSValue obj;
     JSModuleDef *m = NULL;
     JSAtom module_name;
     int i;
@@ -46083,10 +43741,8 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m = js_new_module_def(ctx, module_name);
     if (!m)
         goto fail;
-    obj = js_dup(JS_MKPTR(JS_TAG_MODULE, m));
     if (bc_get_leb128_int(s, &m->req_module_entries_count))
         goto fail;
-    obj = JS_NewModuleValue(ctx, m);
     if (m->req_module_entries_count != 0) {
         m->req_module_entries_size = m->req_module_entries_count;
         m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
@@ -46179,7 +43835,7 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m->func_obj = JS_ReadObjectRec(s);
     if (JS_IsException(m->func_obj))
         goto fail;
-    return obj;
+    return JS_NewModuleValue(ctx, m);
  fail:
     if (m) {
         js_free_module_def(ctx, m);
@@ -71140,7 +68796,7 @@ static int whale_step_dbg_on(void)
     static int on = -1;
 
     if (on < 0)
-        on = whale_dbg_env("WHALE_STEP_DBG") != NULL;
+        on = whale_dbg_env("WHALE_STEP_DBG");
     return on;
 }
 

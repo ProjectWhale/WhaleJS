@@ -111,6 +111,45 @@ JS_EXTERN void      JS_WhaleSetJitMode(JSContext *ctx, JSJitMode mode);
 JS_EXTERN JSJitMode JS_WhaleGetJitMode(JSContext *ctx);
 JS_EXTERN void      JS_WhaleGetJitStats(JSContext *ctx, JSWhaleJitStats *out);
 
+/* Optional frontend hints. Only the first eight argument categories are
+   retained. No strings, pointers or JS objects are borrowed after return. */
+typedef enum {
+    JS_WHALE_UNKNOWN, JS_WHALE_NUMBER, JS_WHALE_STRING,
+    JS_WHALE_BOOLEAN, JS_WHALE_OBJECT, JS_WHALE_BIGINT
+} JSWhaleType;
+
+typedef struct JSWhaleTypeHint {
+    const char *name;
+    int argc;
+    const JSWhaleType *args;
+} JSWhaleTypeHint;
+
+/* Accepts a compile-only script, module or a JS bytecode function. Returns
+   the number of functions warmed, or -1 with a pending exception. */
+JS_EXTERN int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst compiled,
+                                    const JSWhaleTypeHint *hints, size_t count);
+
+/* Local types are advisory. A NULL owner means the input itself. */
+typedef struct JSWhaleLocalType {
+    const char *owner;
+    const char *name;
+    JSWhaleType type;
+} JSWhaleLocalType;
+
+typedef struct JSWhaleLocalInfo {
+    JSAtom name;
+    int slot; /* local index, or -1 for a global/module binding */
+    JSWhaleType type;
+} JSWhaleLocalInfo;
+
+/* Apply before evaluation. Ambiguous owners and shadowed slots are ignored.
+   Get returns a borrowed view valid while the bytecode lives and until the
+   next Apply. Both return record counts or -1 on error. */
+JS_EXTERN int JS_WhaleApplyLocalTypes(JSContext *ctx, JSValueConst compiled,
+                                     const JSWhaleLocalType *locals, size_t count);
+JS_EXTERN int JS_WhaleGetLocalTypes(JSContext *ctx, JSValueConst compiled,
+                                   const char *owner, const JSWhaleLocalInfo **out);
+
 /* Why the last compile fell back to the interpreter, as one line, and how many
    have fallen back so far in this process.
 

@@ -7,11 +7,14 @@
 -- 产物（本工程是**库**，不是专用解释器）：
 --   libwhalejs.a        静态库（引擎 + libc + TCC JIT 后端）
 --   libwhalejs-wasm.a  WebAssembly 扩展（可选，独立静态库，wasm3）
+--   libwhalejs-ts.a    TypeScript 扩展，含内建 C11 检查器与外部编译器桥
+--   libwhalejs-aot.a   离线编译与执行扩展
+--   whalec             同时链接上述两个扩展，构建三个 TinyCC 交叉编译器
 --   whalejs.dll/.so     动态库（Windows 另有导入库 whalejs.dll.a）
 --   whalejs(.exe)       CLI，兼作手工验证与 perftest 的引擎命令
 --   whale_test(.exe)    单元测试
 --   whale_demo(.exe)    嵌入示例（只依赖公开头文件 + 库，验证分发形态可用）
---   xmake whale_pack    按开源惯例把 include/lib/README 打成一个归档
+--   xmake whale_pack    分别生成开发包和预览包
 set_project("WhaleJS")
 -- WhaleJS 自己的版本，与 QuickJS-ng 解耦（上游升级不跟它的号）。
 -- MAJOR=接口/ABI 不兼容，MINOR=新优化/新覆盖，PATCH=修 bug。见 CHANGELOG.md。
@@ -27,64 +30,39 @@ option("whale_debug")
     set_description("Compile in the WHALE_* diagnostic switches (JIT dumps, helper counters)")
 option_end()
 
--- 打包：xmake whale_pack
--- 把 include/（公开头文件）与 lib/（库文件）按开源惯例打成一个 zip。
--- 刻意不放的东西：
---   * README —— 用户自备（见 temp/README.md 草稿），发布时再补；
---   * tcc-runtime —— 运行库已被宿主符号取代（生成的代码只引用宿主符号，
---     CRT 不链接），包里没有任何 tcc 相关文件，运行期也不搜索任何目录；
---   * demo/CLI exe —— 归档只有库，没有可执行文件。
--- 打包逻辑在 tools/whale_pack.lua（用 xmake l 跑，那里 io 完整可用，zip 纯 Lua
--- 写，不依赖外部 tar/zip）；task 只负责保证库已构建并传配置。
--- 导出表自检：whale_jit.h 里每个 JS_EXTERN 声明都必须在 DLL 的导出表里。
--- 生成的代码把这些名字当 host symbol 交给 TinyCC 解析，声明了却没导出会在
--- 编译中途报 `undefined symbol 'IAT.<name>'`，而且会污染共享的 TCC 状态、
--- 连带后面每一次编译都失败（JS_WhaleVarRefPval / JS_WhaleObjSlotNum 都是
--- 这么发现的）。跑法：xmake check_exports
--- 打包逻辑在 tools/whale_pack.lua（用 xmake l 跑，那里 io 完整可用，zip 纯 Lua
--- 写，不依赖外部 tar/zip）；task 只负责保证库已构建并传配置。
+option("jit")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Enable the native JIT on supported platforms")
+option_end()
+
 task("check_exports")
     set_menu {
-        usage  = "xmake check_exports",
-        description = "Verify every JS_EXTERN in whale_jit.h is exported by the DLL",
+        usage = "xmake check_exports",
+        description = "Verify the x64 JIT host symbols exported by the MinGW DLL",
     }
     on_run(function ()
         import("core.project.config")
-
-        local script = path.join(os.projectdir(), "tools", "check_exports.py")
-        local dll = path.join(os.projectdir(), "build", "mingw", "x86_64",
-                              "release", "whalejs.dll")
-        -- objdump comes from the mingw toolchain the build already uses; the
-        -- script takes it through the environment so it does not have to guess.
-        os.setenv("OBJDUMP", "C:/Program Files/mingw64/bin/objdump.exe")
-        -- The script writes its verdict to a file: xmake's os.exec/os.iorunv
-        -- return values differ between versions, and a task that reports the
-        -- wrong thing is worse than no task at all.
-        local stamp = path.join(os.tmpdir(), "whale_exports_ok")
-        os.tryrm(stamp)
-        os.exec("python \"%s\" --dll \"%s\" --stamp \"%s\"", script, dll, stamp)
-        if not os.isfile(stamp) then
-            raise("export table does not match whale_jit.h (run tools/check_exports.py for details)")
-        end
-        print("ok: every JS_EXTERN declaration is exported")
+        config.load()
+        local dll = path.join(config.builddir(), config.plat(), config.arch(),
+                              config.mode(), "whalejs.dll")
+        os.execv("python", {"tools/check_exports.py", "--dll", dll})
     end)
+task_end()
 
 task("whale_pack")
     set_menu {
-        usage  = "xmake whale_pack",
-        description = "Build a release archive (include/lib only) for WhaleJS",
+        usage = "xmake whale_pack",
+        description = "Build the WhaleJS development and preview archives",
     }
     on_run(function ()
         import("core.project.config")
-        import("core.project.task")
-
-        os.execv("xmake", { "build", "-y", "whalejs_static", "whalejs_shared" })
-        os.setenv("WHALE_PACK_PROJECT", os.projectdir())
-        os.setenv("WHALE_PACK_PLAT", config.get("plat") or os.host())
-        os.setenv("WHALE_PACK_ARCH", config.get("arch") or os.arch())
-        os.setenv("WHALE_PACK_MODE", config.get("mode") or "release")
-        os.setenv("WHALE_PACK_VER", "0.2.0")
-        os.execv("xmake", { "l", path.join(os.projectdir(), "tools", "whale_pack.lua") })
+        import("core.project.project")
+        os.execv(os.programfile(), {"build", "-P", os.projectdir(), "-y"})
+        config.load()
+        os.execv(is_host("windows") and "python" or "python3",
+                 {"tools/whale_pack.py", config.builddir(), config.plat(),
+                  config.arch(), config.mode(), project.version()})
     end)
 task_end()
 
@@ -99,48 +77,26 @@ end
 
 local qjs_defines = { "_GNU_SOURCE" }
 
--- TCC 的目标宏必须跟着构建目标走，不能写死。它同时决定两件事：
---   * TCC 生成哪个架构的代码（x86_64-gen.c / arm64-gen.c / ...）；
---   * TCC_IS_NATIVE 是否成立，即"宿主能不能直接执行生成的代码"。
--- 写死 x86_64 + PE 时交叉编译到 arm64 会同时炸两处：
---   * libtcc1.c 按宿主 aarch64 编译，却走进 32 位 x86 的除法辅助代码
---     （#error unsupported CPU type / udiv_qrnnd 未声明）；
---   * TCCState 里没有 runtime_main（TCC_IS_NATIVE 不成立），iface 编译失败。
--- tcc.h 自己也能从编译器预定义宏推断，但显式给出更可靠（MSVC/clang-cl 的
--- 预定义宏与 GCC 不同），而且构建系统本来就知道目标是什么。
---
--- 返回 nil 表示"这个平台/架构组合 TCC 后端不支持"。调用方据此**关闭 JIT**
--- （不编译 TCC、不定义 WHALE_JIT_AVAILABLE），引擎照常构建、走解释器：
--- 兼容性优先，绝不让一个 TCC 不支持的架构把整个库编译失败。
-local function tcc_target_defines()
-    if is_win() then
-        if is_arch("x86_64") then
-            return { "TCC_TARGET_PE", "TCC_TARGET_X86_64" }
-        elseif is_arch("i386", "x86") then
-            return { "TCC_TARGET_PE", "TCC_TARGET_I386" }
-        elseif is_arch("arm64", "arm64-v8a", "aarch64") then
-            -- Windows on ARM64: PE backend ported in tccpe.c/arm64-gen.c
-            return { "TCC_TARGET_PE", "TCC_TARGET_ARM64" }
-        end
-    else
-        if is_arch("x86_64") then
-            return { "TCC_TARGET_X86_64" }
-        elseif is_arch("arm64", "arm64-v8a", "aarch64") then
-            return { "TCC_TARGET_ARM64" }
-        elseif is_arch("arm", "armeabi-v7a") then
-            return { "TCC_TARGET_ARM", "TCC_ARM_EABI", "TCC_ARM_HARDFLOAT" }
-        end
-    end
-    return nil
+-- The generated wrapper passes a 16-byte JSValue by value. QuickJS uses
+-- an 8-byte NaN-boxed value on 32-bit targets, including Windows i386.
+-- Keep those targets interpreted until the wrapper supports their ABI.
+local tcc_defs
+if is_arch("x86_64", "x64") then
+    tcc_defs = {"TCC_TARGET_X86_64"}
+elseif is_arch("arm64", "arm64-v8a", "aarch64") then
+    tcc_defs = {"TCC_TARGET_ARM64"}
 end
-
--- Does the JIT exist on this target? Only the TCC backends above can produce
--- machine code for the host, so this is exactly "TCC has a target for it".
-local tcc_defs = tcc_target_defines()
-local jit_enabled = tcc_defs ~= nil
+local jit_enabled = has_config("jit") and tcc_defs ~= nil
+if jit_enabled and is_win() then
+    table.insert(tcc_defs, "TCC_TARGET_PE")
+elseif not jit_enabled then
+    table.insert(qjs_defines, "WHALE_JIT_OFF")
+end
 
 if is_win() then
     table.join2(qjs_defines, { "WIN32_LEAN_AND_MEAN", "_WIN32_WINNT=0x0601" })
+elseif is_plat("macosx") then
+    table.insert(qjs_defines, "_DARWIN_C_SOURCE")
 end
 
 -- 引擎源码（WhaleJS 的 JIT/AOT 接口实现内嵌在 quickjs.c 里，见 src/whalejs.h）
@@ -152,8 +108,10 @@ local engine_sources = {
 -- （wrapper 仍走 TCC，只有 numeric core 走这里）。
 --   whale_wwx64.c  —— 新后端：单遍字节码走一遍建成语句缓存，def/use 位置直接
 --                     来自它，再做扩展线性扫描分配寄存器，直接发机器码。
-if is_arch("x86_64") then
-    table.insert(engine_sources, SRC .. "/whale_emit_x64.c")
+if jit_enabled and is_arch("x86_64", "x64") then
+    if is_win() then
+        table.insert(engine_sources, SRC .. "/whale_emit_x64.c")
+    end
     table.insert(engine_sources, SRC .. "/whale_wwx64.c")
 end
 
@@ -195,11 +153,6 @@ local function engine_common()
         -- interpreter (the public API stays, it just reports no JIT).
         add_defines(tcc_defs)
         add_defines("WHALE_JIT_AVAILABLE")
-    else
-        -- Without TCC the JIT translation unit still has to exist (the engine
-        -- calls its entry points), but everything inside is compiled out; see
-        -- whale_jit.c's WHALE_JIT_AVAILABLE guard.
-        add_defines("WHALE_JIT_OFF")
     end
     add_includedirs(SRC, TCC, TCC_RT)
     add_defines(qjs_defines)
@@ -239,7 +192,13 @@ target("whalejs-wasm")
     -- 绑定层 + wasm3 本体。wasm3 不启用 WASI/uvwasi（需要额外依赖），
     -- 只用核心解释器：WASI 的 host 函数由嵌入方通过 imports 提供。
     add_files(SRC .. "/whale_wasm.c")
-    add_files(SRC .. "/whale_wasm_c.c")
+    -- Native Wasm translation crashes on Windows ARM64. Keep the JS JIT
+    -- and offline compilers, and execute Wasm through the metered wasm3 path.
+    if jit_enabled and not (is_win() and is_arch("arm64", "aarch64")) then
+        add_files(SRC .. "/whale_wasm_c.c")
+    else
+        add_defines("WHALE_WASM_INTERPRETER_ONLY")
+    end
     add_files(SRC .. "/whale_wasm_rt.c")
     add_files(wasm3_sources)
     add_includedirs(SRC, WASM3, { public = true })
@@ -287,7 +246,7 @@ target("whale_wasm_test")
     -- Pure C, like the whole project: no C++ runtime and no static
     -- initialisers in the test binary.
     set_languages("c11")
-    add_deps("whalejs_static", "whalejs-wasm")
+    add_deps("whalejs-wasm", "whalejs_static")
     add_files("tests/wasm/*.c")
     add_includedirs(SRC, WASM3)
     add_defines(qjs_defines)
@@ -300,7 +259,7 @@ target("whale_wasm_test")
 target("whale_wasm_demo")
     set_kind("binary")
     set_rundir("$(projectdir)")
-    add_deps("whalejs_static", "whalejs-wasm")
+    add_deps("whalejs-wasm", "whalejs_static")
     add_files("examples/wasm.c")
     add_includedirs(SRC)
     add_defines(qjs_defines)
@@ -322,7 +281,7 @@ target("whale_test")
     set_kind("binary")
     set_rundir("$(projectdir)")
     add_deps("whalejs_static")
-    add_files("tests/whale/*.c")
+    add_files(jit_enabled and "tests/whale/*.c" or "tests/interpreter/*.c")
     add_includedirs(SRC, TCC)
     add_defines(qjs_defines)
     link_whale(true)
@@ -352,7 +311,7 @@ target("whale_thread_test")
     link_whale(false)
 
 -- 嵌入示例：只 include 公开头文件、只链 libwhalejs.a，验证分发形态本身可用。
--- 不参与打包（归档里没有 demo exe）。
+-- 仅装入预览包。
 target("whale_demo")
     set_kind("binary")
     set_rundir("$(projectdir)")
@@ -361,3 +320,8 @@ target("whale_demo")
     add_includedirs(SRC)
     add_defines(qjs_defines)
     link_whale(false)
+
+-- xmake build whalejs-ts whalejs-aot 只构建两个独立静态库。
+-- xmake build whalec 还构建引擎和交叉工具，解释器模式同样可用。
+includes("extensions.lua")
+whale_extensions(link_whale, qjs_defines)

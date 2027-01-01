@@ -26,6 +26,9 @@
 #ifndef _WIN32
 # include <sys/mman.h>
 #endif
+#if defined(__APPLE__) && !defined(HAVE_SELINUX)
+# define TCC_RUN_WX
+#endif
 
 #ifdef CONFIG_TCC_BACKTRACE
 # ifndef _WIN32
@@ -85,10 +88,22 @@ LIBTCCAPI int tcc_relocate(TCCState *s1, void *ptr)
     dynarray_add(&s1->runtime_mem, &s1->nb_runtime_mem, prx);
     ptr_diff = (char*)prx - (char*)ptr;
 }
+#elif defined(TCC_RUN_WX)
+    /* Never change permissions on pages shared with the allocator. */
+    ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (ptr == MAP_FAILED)
+        return -1;
+    if (tcc_relocate_ex(s1, ptr, ptr_diff) < 0) {
+        munmap(ptr, size);
+        return -1;
+    }
+    dynarray_add(&s1->runtime_mem, &s1->nb_runtime_mem, (void*)(addr_t)size);
 #else
     ptr = tcc_malloc(size);
 #endif
+#ifndef TCC_RUN_WX
     tcc_relocate_ex(s1, ptr, ptr_diff); /* no more errors expected */
+#endif
     dynarray_add(&s1->runtime_mem, &s1->nb_runtime_mem, ptr);
     /* Every address tcc_get_symbol() handed out before this is now stale. */
     tcc_reloc_generation++;
@@ -100,9 +115,11 @@ ST_FUNC void tcc_run_free(TCCState *s1)
     int i;
 
     for (i = 0; i < s1->nb_runtime_mem; ++i) {
-#ifdef HAVE_SELINUX
+#if defined(HAVE_SELINUX) || defined(TCC_RUN_WX)
         unsigned size = (unsigned)(addr_t)s1->runtime_mem[i++];
+#ifdef HAVE_SELINUX
         munmap(s1->runtime_mem[i++], size);
+#endif
         munmap(s1->runtime_mem[i], size);
 #else
 #ifdef _WIN64
@@ -183,6 +200,11 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
     Section *s;
     unsigned offset, length, fill, i, k;
     addr_t mem;
+#ifdef TCC_RUN_WX
+    unsigned alignment = getpagesize() - 1, code_start, code_end = 0;
+#else
+    unsigned alignment = RUN_SECTION_ALIGNMENT;
+#endif
 
     if (NULL == ptr) {
         /* A state can be relocated more than once (WhaleJS drives several JIT
@@ -239,7 +261,10 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
     }
 
     offset = 0, mem = (addr_t)ptr;
-    fill = -mem & RUN_SECTION_ALIGNMENT;
+    fill = -mem & alignment;
+#ifdef TCC_RUN_WX
+    code_start = fill;
+#endif
 #ifdef _WIN64
     offset += sizeof (void*);
 #endif
@@ -265,7 +290,13 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
             offset += s->data_offset;
             fill = -(mem + offset) & 15;
         }
-#if RUN_SECTION_ALIGNMENT > 15
+#ifdef TCC_RUN_WX
+        if (k == 0) {
+            /* Keep mutable data off all pages shared by text and PLT. */
+            code_end = offset;
+            fill = -(mem + offset) & alignment;
+        }
+#elif RUN_SECTION_ALIGNMENT > 15
         /* To avoid that x86 processors would reload cached instructions each time
            when data is written in the near, we need to make sure that code and data
            do not share the same 64 byte unit */
@@ -279,7 +310,7 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
         return -1;
 
     if (0 == mem)
-        return offset + RUN_SECTION_ALIGNMENT;
+        return offset + alignment;
 
 #ifdef TCC_TARGET_PE
     s1->pe_imagebase = mem;
@@ -295,8 +326,6 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
         if (s->reloc)
             relocate_section(s1, s);
     }
-    relocate_plt(s1);
-
     for(i = 1; i < s1->nb_sections; i++) {
         s = s1->sections[i];
         if (0 == (s->sh_flags & SHF_ALLOC))
@@ -309,10 +338,30 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
             memset(ptr, 0, length);
         else
             memcpy(ptr, s->data, length);
-        /* mark executable sections as executable in memory */
+        /* The ELF PLT template stores GOT offsets. Patching that template in
+           place would turn them into displacements (x64) or instructions
+           (arm64) before the next JIT compilation. Patch only this image. */
+        if (s == s1->plt && length) {
+            unsigned char *template_data = s->data;
+            s->data = ptr;
+            relocate_plt(s1);
+            s->data = template_data;
+        }
+#ifndef TCC_RUN_WX
         if (s->sh_flags & SHF_EXECINSTR)
             set_pages_executable((char*)ptr + ptr_diff, length);
+#endif
     }
+
+#ifdef TCC_RUN_WX
+    /* Sections may share a page. Seal them after the last write. */
+    if (code_end > code_start) {
+        void *code = (void *)(mem + code_start);
+        if (mprotect(code, code_end - code_start, PROT_READ | PROT_EXEC))
+            return -1;
+        set_pages_executable(code, code_end - code_start);
+    }
+#endif
 
 #ifdef _WIN64
     *(void**)mem = win64_add_function_table(s1);
@@ -336,7 +385,7 @@ static void set_pages_executable(void *ptr, unsigned long length)
     FlushInstructionCache(GetCurrentProcess(), ptr, length);
 # endif
 #else
-# ifndef HAVE_SELINUX
+# if !defined(HAVE_SELINUX) && !defined(TCC_RUN_WX)
     addr_t start, end, pagesize;
 
     /* mprotect needs page-aligned addresses, and the page size is not 4096
@@ -780,11 +829,19 @@ static int rt_get_caller_pc(addr_t *paddr, ucontext_t *uc, int level)
     if (level < 0)
         return -1;
     else if (level == 0) {
+#if defined(__APPLE__)
+        *paddr = uc->uc_mcontext->__ss.__pc;
+#else
         *paddr = uc->uc_mcontext.pc;
+#endif
         return 0;
     }
     else {
+#if defined(__APPLE__)
+        addr_t *fp = (addr_t *)uc->uc_mcontext->__ss.__fp;
+#else
         addr_t *fp = (addr_t *)uc->uc_mcontext.regs[29];
+#endif
         int i;
         for (i = 1; i < level; i++)
             fp = (addr_t *)fp[0];
