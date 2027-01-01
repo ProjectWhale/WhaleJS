@@ -992,7 +992,7 @@ typedef struct JSFunctionBytecode {
     JSWhaleNumericFn whale_aot;
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
-    uint8_t whale_direct_eval; /* lexical access needs a live interpreter frame */
+    uint8_t whale_needs_interpreter;
     void *whale_jit_tcc;       /* owning TCCState (keeps the code alive) */
 void *whale_jit_entry2;    /* the other reading of a closure-slot call target */
 int whale_deopt_count;     /* refusals seen before the entry was retired */
@@ -4145,100 +4145,6 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
                               JSStackFrame *sf, bool is_computed_name);
 static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
                               JSStackFrame *sf, int var_idx);
-static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val);
-
-/* Walk the bytecode graph without instantiating closures or running user
-   code. A constant pool stores tagged bytecode, not a JS function object. */
-typedef struct WhaleWalk {
-    const JSWhaleTypeHint *hints;
-    size_t count;
-    int matches;
-    JSWhaleFunctionVisitor visit;
-    void *opaque;
-} WhaleWalk;
-
-static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
-                                WhaleWalk *walk, bool root)
-{
-    if (js_check_stack_overflow(ctx->rt, 0)) {
-        JS_ThrowStackOverflow(ctx);
-        return -1;
-    }
-    if (walk->visit && !root) {
-        JSWhaleFuncInfo info;
-        whale_function_info(b, &info);
-        if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
-                        &b->whale_aot) < 0)
-            return -1;
-    }
-    if (walk->count && b->func_name && !b->whale_jit_tried) {
-        const char *name = JS_AtomToCString(ctx, b->func_name);
-        uint32_t packed = 0;
-        if (!name)
-            return -1;
-        for (size_t i = 0; i < walk->count; i++) {
-            const JSWhaleTypeHint *h = &walk->hints[i];
-            if (h->argc != b->arg_count || strcmp(name, h->name))
-                continue;
-            if (packed) {
-                packed = 0;
-                break;
-            }
-            for (int j = 0; j < h->argc && j < 8; j++)
-                packed |= (uint32_t)h->args[j] << (4 * j);
-        }
-        JS_FreeCString(ctx, name);
-        if (packed) {
-            b->whale_arg_hints = packed;
-            walk->matches++;
-        }
-    }
-    for (int i = 0; i < b->cpool_count; i++) {
-        JSValue child = b->cpool[i];
-        if (JS_VALUE_GET_TAG(child) == JS_TAG_FUNCTION_BYTECODE &&
-            whale_walk_functions(ctx, JS_VALUE_GET_PTR(child), walk, false) < 0)
-            return -1;
-    }
-    return 0;
-}
-
-int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
-                            JSWhaleFunctionVisitor visit, void *opaque)
-{
-    WhaleWalk walk = { .visit = visit, .opaque = opaque };
-    if (!visit || JS_VALUE_GET_TAG(code) != JS_TAG_FUNCTION_BYTECODE) {
-        JS_ThrowTypeError(ctx, "expected a compile-only script and visitor");
-        return -1;
-    }
-    return whale_walk_functions(ctx, JS_VALUE_GET_PTR(code), &walk, true);
-}
-
-int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
-                           const JSWhaleTypeHint *hints, size_t count)
-{
-    WhaleWalk walk = { .hints = hints, .count = count };
-    if (JS_VALUE_GET_TAG(code) == JS_TAG_MODULE)
-        code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
-    JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
-        ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
-    if (!b || (count && !hints))
-        goto invalid;
-    for (size_t i = 0; i < count; i++) {
-        const JSWhaleTypeHint *h = &hints[i];
-        if (!h->name || h->argc < 0 || (h->argc && !h->args))
-            goto invalid;
-        for (int j = 0; j < h->argc && j < 8; j++)
-            if ((unsigned)h->args[j] > JS_WHALE_BIGINT)
-                goto invalid;
-    }
-    if (whale_walk_functions(ctx, b, &walk, true) < 0)
-        return -1;
-    return walk.matches;
-invalid:
-    JS_ThrowTypeError(ctx, "invalid bytecode or type hint");
-    return -1;
-}
-
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
                                       JSValue home_obj);
 static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
@@ -6274,6 +6180,14 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
         fprintf(stderr, "whale jit: version table parked slot %d (miss key)\n", victim);
 }
 
+/* The interpreter owns direct eval's live bindings and the declaration
+   checks in a global script prologue. Mark the containing bytecode during
+   existing walks, without penalizing the functions it defines. */
+static bool whale_requires_interpreter(int op)
+{
+    return op == OP_eval || op == OP_apply_eval || op == OP_check_define_var;
+}
+
 static int whale_hints_match(uint32_t types, JSValue *args, int argc)
 {
     for (int i = 0; types; i++, types >>= 4) {
@@ -6298,7 +6212,7 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
     JSWhaleContext *w = &ctx->whale;
     uintptr_t call_key = 0;
 
-    if (w->jit_mode == JS_JIT_OFF || b->whale_direct_eval)
+    if (w->jit_mode == JS_JIT_OFF || b->whale_needs_interpreter)
         return 0;
 
     w->stat_requests++;
@@ -6617,7 +6531,7 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
    whale_jit_tried short-circuits it. */
 static void whale_note_backedge(JSContext *ctx, JSFunctionBytecode *b)
 {
-    if (b->whale_jit_tried || b->whale_direct_eval ||
+    if (b->whale_jit_tried || b->whale_needs_interpreter ||
         ctx->whale.jit_mode == JS_JIT_OFF)
         return;
     /* the back edge is what pushes a looping function to the threshold, so the
@@ -10194,6 +10108,100 @@ static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val)
     return p->u.func.function_bytecode;
 }
 
+/* Walk the bytecode graph without instantiating closures or running user
+   code. A constant pool stores tagged bytecode, not a JS function object. */
+typedef struct WhaleWalk {
+    const JSWhaleTypeHint *hints;
+    size_t count;
+    int matches;
+    JSWhaleFunctionVisitor visit;
+    void *opaque;
+} WhaleWalk;
+
+static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
+                                WhaleWalk *walk, bool root)
+{
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    if (walk->visit && !root) {
+        JSWhaleFuncInfo info;
+        whale_function_info(b, &info);
+        if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
+                        &b->whale_aot) < 0)
+            return -1;
+    }
+    if (walk->count && b->func_name && !b->whale_jit_tried) {
+        const char *name = JS_AtomToCString(ctx, b->func_name);
+        uint32_t packed = 0;
+        bool matched = false;
+        if (!name)
+            return -1;
+        for (size_t i = 0; i < walk->count; i++) {
+            const JSWhaleTypeHint *h = &walk->hints[i];
+            if (h->argc != b->arg_count || strcmp(name, h->name))
+                continue;
+            if (matched) {
+                packed = 0;
+                break;
+            }
+            matched = true;
+            for (int j = 0; j < h->argc && j < 8; j++)
+                packed |= (uint32_t)h->args[j] << (4 * j);
+        }
+        JS_FreeCString(ctx, name);
+        if (packed) {
+            b->whale_arg_hints = packed;
+            walk->matches++;
+        }
+    }
+    for (int i = 0; i < b->cpool_count; i++) {
+        JSValue child = b->cpool[i];
+        if (JS_VALUE_GET_TAG(child) == JS_TAG_FUNCTION_BYTECODE &&
+            whale_walk_functions(ctx, JS_VALUE_GET_PTR(child), walk, false) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
+                            JSWhaleFunctionVisitor visit, void *opaque)
+{
+    WhaleWalk walk = { .visit = visit, .opaque = opaque };
+    if (!visit || JS_VALUE_GET_TAG(code) != JS_TAG_FUNCTION_BYTECODE) {
+        JS_ThrowTypeError(ctx, "expected a compile-only script and visitor");
+        return -1;
+    }
+    return whale_walk_functions(ctx, JS_VALUE_GET_PTR(code), &walk, true);
+}
+
+int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
+                           const JSWhaleTypeHint *hints, size_t count)
+{
+    WhaleWalk walk = { .hints = hints, .count = count };
+    if (JS_VALUE_GET_TAG(code) == JS_TAG_MODULE)
+        code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
+    JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
+        ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
+    if (!b || (count && !hints))
+        goto invalid;
+    for (size_t i = 0; i < count; i++) {
+        const JSWhaleTypeHint *h = &hints[i];
+        if (!h->name || h->argc < 0 || (h->argc && !h->args))
+            goto invalid;
+        for (int j = 0; j < h->argc && j < 8; j++)
+            if ((unsigned)h->args[j] > JS_WHALE_BIGINT)
+                goto invalid;
+    }
+    if (whale_walk_functions(ctx, b, &walk, true) < 0)
+        return -1;
+    return walk.matches;
+invalid:
+    JS_ThrowTypeError(ctx, "invalid bytecode or type hint");
+    return -1;
+}
+
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
                                       JSValue home_obj)
 {
@@ -11317,9 +11325,11 @@ int JS_WhaleObjFieldVal(JSContext *ctx, int slot, int atom,
        made every method call on a string deopt: the re-run then met a field the
        earlier part of the same call had already written back (measured: a
        `this.i++` executed twice, `start` one too large). JS_GetProperty is the
-       interpreter's own answer for exactly this case, so a primitive receiver
-       costs one call and stays correct. */
-    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT) {
+       interpreter's own answer for exactly this case. Native constructors
+       such as Object also need it for methods like defineProperty. Replaying
+       that call would repeat an earlier computed key's coercion. */
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_C_FUNCTION) {
         int tag = JS_VALUE_GET_TAG(o);
         JSValue r;
 
@@ -23933,7 +23943,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        a few lines below - "is this the first call of an eager candidate?" - and
        the two agree, which is what makes the reservation line up with the
        compile. */
-    whale_eager_here = (!b->whale_direct_eval && !b->whale_needs_obj && !b->whale_jit_tried &&
+    whale_eager_here = (!b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
     /* Every compiled entry of this function may park objects in frame slots.
        whale_needs_obj is sticky (set by any compile, never cleared) and a frame
@@ -28531,6 +28541,7 @@ typedef struct JSFunctionDef {
        js_create_function. Stored here rather than returned because the stack-size
        pass is where the graph is walked and a backward jump is recognised. */
     uint16_t whale_loop_count;
+    bool whale_needs_interpreter;
     WhaleLoopInfo whale_loops[WHALE_LOOP_TABLE_MAX];
     /* Per-position stack depth from compute_stack_size, handed to the bytecode
        so the generator can read it. */
@@ -42962,6 +42973,8 @@ static __exception int compute_stack_size(JSContext *ctx,
         stack_len = s->stack_level_tab[pos];
         catch_pos = s->catch_pos_tab[pos];
         op = bc_buf[pos];
+        if (whale_requires_interpreter(op))
+            fd->whale_needs_interpreter = true;
         if (op == 0 || op >= OP_COUNT) {
             JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
             goto fail;
@@ -43296,7 +43309,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* The loops compute_stack_size found while walking the bytecode. Carried over
        here so the generator can read them off the function later. */
     b->whale_loop_count = fd->whale_loop_count;
-    b->whale_direct_eval = fd->has_eval_call;
+    b->whale_needs_interpreter = fd->whale_needs_interpreter;
     /* The per-position stack depth, same reason: the generator restores `sp` at
        a jump target from it. Ownership moves to the bytecode. */
     b->whale_stack_level = fd->whale_stack_level;
@@ -45852,8 +45865,8 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
-        if (op == OP_eval || op == OP_apply_eval)
-            b->whale_direct_eval = 1;
+        if (whale_requires_interpreter(op))
+            b->whale_needs_interpreter = 1;
         len = short_opcode_info(op).size;
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:

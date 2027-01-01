@@ -289,6 +289,11 @@ typedef struct WasmCModule {
     int global_type[WASM_C_MAX_GLOBALS];        /* 1..4, or 0 = unsupported */
 } WasmCModule;
 
+enum {
+    N_LOCAL, N_CONST, N_TEMP, N_BINOP, N_CMP, N_CALL2, N_CALL1,
+    N_UNARY, N_LOAD, N_SELECT, N_GLOBAL, N_MEMSIZE, N_EXTEND, N_NOT
+};
+
 typedef struct FnCtx {
     const uint8_t *body;
     const uint8_t *body_start;
@@ -346,10 +351,6 @@ typedef struct FnCtx {
      *
      * stk_node[sp] is the node id on the stack; stk_reg[sp] is the temp
      * register it has been materialised into, or -1 until materialised. */
-    enum {
-        N_LOCAL, N_CONST, N_TEMP, N_BINOP, N_CMP, N_CALL2, N_CALL1,
-        N_UNARY, N_LOAD, N_SELECT, N_GLOBAL, N_MEMSIZE, N_EXTEND, N_NOT
-    };
     struct WNode {
         int kind;
         WType type;
@@ -1636,11 +1637,6 @@ static const char *store_type(int opcode)
     }
 }
 
-/* Load opcodes, same numbering:
- *   0x28 i32.load  0x29 i64.load  0x2a f32.load  0x2b f64.load
- *   0x2c i32.load8_s  0x2d i32.load8_u  0x2e i32.load16_s  0x2f i32.load16_u
- *   0x30 i64.load8_s  0x31 i64.load8_u  0x32 i64.load16_s  0x33 i64.load16_u
- *   0x34 i64.load32_s 0x35 i64.load32_u
 /* A loop back edge checks for an interrupt request. Without this, a translated
    `loop { br 0 }` runs forever: it is native code, so the engine's interrupt
    handler has no call site to reach. */

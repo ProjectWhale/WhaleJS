@@ -8,10 +8,15 @@
 #include "whale_ts.h"
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #define EXE ".exe"
 #else
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 extern char **environ;
 #define EXE ""
 #endif
@@ -57,6 +62,50 @@ static int path_join(char *dest, const char *a, const char *b)
     return n >= 0 && n < PATH_CAP;
 }
 
+/* Locate companion tools even when whalec was found through PATH. */
+static int binary_dir(char *bin, const char *arg0)
+{
+    char *base;
+#ifdef _WIN32
+    DWORD len = GetModuleFileNameA(NULL, bin, PATH_CAP);
+    if (!len || len >= PATH_CAP)
+        return 0;
+#elif defined(__APPLE__)
+    uint32_t size = PATH_CAP;
+    if (_NSGetExecutablePath(bin, &size))
+        return 0;
+#elif defined(__linux__)
+    ssize_t len = readlink("/proc/self/exe", bin, PATH_CAP);
+    if (len > 0 && len < PATH_CAP)
+        bin[len] = '\0';
+    else if (!path_join(bin, arg0, ""))
+        return 0;
+#else
+    if (!path_join(bin, arg0, ""))
+        return 0;
+#endif
+    (void)arg0;
+    base = strrchr(bin, '/');
+#ifdef _WIN32
+    char *win = strrchr(bin, '\\');
+    if (win && (!base || win > base))
+        base = win;
+#endif
+    if (!base)
+        return 0;
+    base[1] = '\0';
+    return 1;
+}
+
+static int readable(const char *name)
+{
+    FILE *f = fopen(name, "rb");
+    if (!f)
+        return 0;
+    fclose(f);
+    return 1;
+}
+
 static int build(char *c, const char *prefix, char *cc, const char *lib,
                  const char *bin, const char *target)
 {
@@ -88,7 +137,7 @@ static int build(char *c, const char *prefix, char *cc, const char *lib,
 static int usage(void)
 {
     fputs("usage: whalec input.js|input.ts -o prefix [--bridge file.cjs]\n"
-          "       [--cc gcc --libdir dir | --target x86_64|arm64|i386-pe]\n"
+          "       [--cc gcc [--libdir dir] | --target x86_64|arm64|i386-pe]\n"
           "Always emits prefix.c and prefix.h. --cc links an executable.\n"
           "--target links a relocatable object with the bundled TinyCC.\n", stderr);
     return 2;
@@ -97,7 +146,8 @@ static int usage(void)
 int main(int argc, char **argv)
 {
     const char *input = NULL, *prefix = NULL, *lib = NULL, *target = NULL, *bridge = NULL;
-    char *cc = NULL, *base;
+    char *cc = NULL;
+    char sdk_lib[PATH_CAP];
     char c[PATH_CAP], h[PATH_CAP], bin[PATH_CAP], tool[PATH_CAP];
     JSWhaleTSResult ts = {0};
     JSRuntime *rt;
@@ -124,26 +174,18 @@ int main(int argc, char **argv)
     if (!input || !prefix || *prefix == '-' || *prefix == '@' ||
         (target && (cc || (strcmp(target, "arm64") && strcmp(target, "x86_64") &&
                             strcmp(target, "i386-pe")))) ||
-        !path_join(bin, argv[0], "") || !path_join(c, prefix, ".c") ||
+        !binary_dir(bin, argv[0]) || !path_join(c, prefix, ".c") ||
         !path_join(h, prefix, ".h") || !strcmp(c, input) || !strcmp(h, input) ||
         (cc && !strcmp(input, prefix)))
         return usage();
-    base = strrchr(bin, '/');
-#ifdef _WIN32
-    char *win = strrchr(bin, '\\');
-    if (win && (!base || win > base))
-        base = win;
-#endif
-    if (base) base[1] = 0;
-    else bin[0] = 0;
-    if (!lib) lib = *bin ? bin : ".";
-    if (!bridge && path_join(tool, bin, "whale_ts.cjs")) {
-        FILE *f = fopen(tool, "rb");
-        if (f) {
-            fclose(f);
-            bridge = tool;
-        }
+    if (cc && !lib) {
+        if (!path_join(tool, bin, "libwhalejs-aot.a") ||
+            !path_join(sdk_lib, bin, "../lib"))
+            return usage();
+        lib = readable(tool) ? bin : sdk_lib;
     }
+    if (!bridge && path_join(tool, bin, "whale_ts.cjs") && readable(tool))
+        bridge = tool;
     rt = JS_NewRuntime();
     if (!rt)
         return 1;

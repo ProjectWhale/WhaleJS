@@ -82,6 +82,11 @@ jobs:
         run: xmake f -y -p ${{ matrix.plat }} -a ${{ matrix.arch }} -m release
       - name: Build all targets
         run: xmake -y
+      - name: Check DLL exports for the x64 JIT
+        if: runner.os == 'Windows' && matrix.arch == 'x86_64'
+        env:
+          OBJDUMP: llvm-objdump
+        run: xmake check_exports
 
       - name: Test engine and extensions
         shell: python
@@ -100,7 +105,7 @@ jobs:
         if: matrix.arch == 'x86_64'
         run: python tests/whale/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Verify AOT native execution and cross-compilation
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' || runner.os == 'Linux'
         run: python tests/aot/verify.py "${{ env.OUT }}"
       - name: Compare realistic JIT workloads against Node and the interpreter
         if: matrix.arch == 'x86_64'
@@ -146,3 +151,17 @@ jobs:
           for test in whale_test whale_promise_test whale_thread_test whale_wasm_test whale_demo; do
             qemu-riscv64 -L /usr/riscv64-linux-gnu "build/cross/riscv64/release/$test"
           done
+      - name: Package and test RISC-V SDK and previews under QEMU
+        run: |
+          xmake whale_pack
+          python3 tools/check_packages.py cross riscv64 riscv64-linux-gnu-gcc
+      - uses: actions/upload-artifact@v6
+        with:
+          name: whalejs-linux-riscv64-devel
+          path: build/package/*-cross-riscv64-devel.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: whalejs-linux-riscv64-preview
+          path: build/package/*-cross-riscv64-preview.zip
+          if-no-files-found: error

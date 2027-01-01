@@ -22,11 +22,14 @@ int main(void)
                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
     JSWhaleType types[] = {JS_WHALE_NUMBER, JS_WHALE_NUMBER};
     JSWhaleTypeHint hint = {"f", 2, types};
+    JSWhaleType unknown[] = {JS_WHALE_UNKNOWN, JS_WHALE_UNKNOWN};
+    JSWhaleTypeHint duplicates[] = {{"f", 2, unknown}, hint};
     JSWhaleAOTEntry entry = {0, 2, test_native};
     JSValue result;
     FILE *c = tmpfile(), *h = tmpfile();
     int n;
     CHECK(!JS_IsException(code) && c && h);
+    CHECK(JS_WhaleApplyTypeHints(ctx, code, duplicates, 2) == 0);
     CHECK(JS_WhaleApplyTypeHints(ctx, code, &hint, 1) == 1);
     n = JS_WhaleAOTEmit(ctx, code, c, h);
     CHECK(n == (JS_WhaleGetJitMode(ctx) == JS_JIT_OFF ? 0 : 1));

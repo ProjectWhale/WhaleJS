@@ -35,5 +35,18 @@ typescript 包。预览包只带命令行解释器、嵌入示例、Wasm 示例�
 打包时只接受当前目标目录的文件，缺失时立即失败。
 
 CI 对所有发布目标检查两个压缩包的 CRC、文件清单、可执行位、CPU 架构，
-从包中取出示例单独运行，并用开发包头文件和静态库重新编译嵌入示例。
-额外的 Linux RISC-V 任务在 QEMU 下测试无 JIT 路径。
+从包中取出示例单独运行，分别用开发包的静态库、动态库重新编译嵌入示例。
+再从临时目录调用开发包的 `bin/whalec` 读取 TS，使用 `--cc` 指定本机
+C 编译器，自动查找同一开发包内的 `lib/`，执行生成的程序并核对输出。
+
+Linux RISC-V 任务使用 `gcc-riscv64-linux-gnu` 和 `qemu-user`。无 JIT 目标
+也分成 `*-cross-riscv64-devel.zip` 和 `*-cross-riscv64-preview.zip`。
+测试确认 ELF 机器类型为 RISC-V，在 `qemu-riscv64 -L /usr/riscv64-linux-gnu`
+下运行所有预览程序、静态与动态链接的嵌入示例。该任务没有目标架构的
+Node.js，开发包中的编译工具只检查 CPU 类型，六个原生任务另测 TS 编译。
+
+```sh
+xmake f -y -p cross -a riscv64 --sdk=/usr --cross=riscv64-linux-gnu- -m release --jit=n
+xmake whale_pack
+python3 tools/check_packages.py cross riscv64 riscv64-linux-gnu-gcc
+```

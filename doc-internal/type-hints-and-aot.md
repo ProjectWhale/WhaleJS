@@ -31,3 +31,36 @@ Tests must prove compile-only isolation, native execution on the first call,
 incorrect-type fallback, safe handling of non-numeric functions, separate
 JS and TS inputs, cross-architecture object and linker output, and errors
 from the compiler. A non-JIT host may emit a bytecode-only artifact.
+
+## Using whalec
+
+For example, from the repository root on Linux x86-64 after `xmake -y`:
+
+```sh
+npm install --prefix temp --no-save --ignore-scripts typescript@5.9.3
+bin=build/linux/x86_64/release
+echo 'function twice(x: number) { return x * 2 } console.log(twice(21))' > temp/answer.ts
+"$bin/whalec" temp/answer.ts -o temp/answer --cc gcc
+./temp/answer
+"$bin/whalec" temp/answer.ts -o temp/answer-arm --target arm64
+```
+
+The first program prints `42`. The second invocation writes
+`answer-arm.c`, `answer-arm.h` and an AArch64 relocatable `answer-arm.o`.
+For JS input Node and TypeScript are unnecessary. For TS input see
+[the frontend](typescript.md) for compiler discovery and `--bridge` for
+the path to a custom bridge. The CLI accepts a single global script.
+Resolve ESM value imports in the host before passing a script to AOT.
+
+Without either compiler option the output is just C and a header. Include
+the header and call `whale_program(argc, argv)` from a C host, or define
+`WHALE_AOT_MAIN` when compiling the generated C for a standalone entry point.
+Link with `libwhalejs-aot.a` then `libwhalejs.a` for the destination ABI.
+`--cc` searches beside the driver and in the SDK's `../lib` directory.
+Use `--libdir` to select a different pair of archives. Use a matching build
+of the engine on both sides of a cross-compilation.
+
+`--target` runs a bundled `whale-tcc-*` driver with `-nostdlib -r`.
+Targets are `x86_64`, `arm64` and `i386-pe`. TinyCC uses an ELF intermediate
+even for i386 PE. Use the PE driver for the final Windows image. The SDK
+does not ship foreign system libraries or a target sysroot.

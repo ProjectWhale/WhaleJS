@@ -31,6 +31,7 @@ Exit status is 0 when the two sets agree, 1 otherwise.
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -60,15 +61,20 @@ def registered_symbols(path):
 def exported_symbols(dll):
     """Read the DLL's export table through objdump.
 
-    `objdump -p` prints the name table as
+    GNU `objdump -p` prints the name table as
 
         [Ordinal/Name Pointer] Table -- Ordinal Base 1
                   Ordinal   Hint Name
         [   0] +base[   1]  0000 JS_AddIntrinsicAToB
 
-    so the name is the last field of each `[  n] +base[  m]` line.
+    LLVM-MinGW's `llvm-objdump -p` instead prints
+
+        Ordinal      RVA  Name
+              1   0xce30  JS_AddIntrinsicAToB
     """
-    objdump = os.environ.get("OBJDUMP", "objdump")
+    # LLVM-MinGW also ships a POSIX shell script called objdump, which
+    # cannot be launched directly from a native Windows Python process.
+    objdump = os.environ.get("OBJDUMP") or shutil.which("llvm-objdump") or "objdump"
     try:
         out = subprocess.run([objdump, "-p", dll], capture_output=True,
                              text=True, timeout=120)
@@ -78,19 +84,22 @@ def exported_symbols(dll):
         sys.exit(f"objdump failed on {dll}:\n{out.stderr}")
 
     names = set()
-    in_table = False
+    entry = None
     for line in out.stdout.splitlines():
         if "[Ordinal/Name Pointer] Table" in line:
-            in_table = True
+            entry = re.compile(r"\s*\[\s*\d+\]\s+(?:\+base\[\s*\d+\]\s+\S+\s+)?(\S+)\s*$")
             continue
-        if not in_table:
+        if line.split() == ["Ordinal", "RVA", "Name"]:
+            entry = re.compile(r"\s*\d+\s+0x[\da-fA-F]+\s+(\S+)\s*$")
             continue
-        m = re.match(r"\s*\[\s*\d+\]\s+\+base\[\s*\d+\]\s+\S+\s+(\S+)\s*$", line)
+        if entry is None:
+            continue
+        m = entry.match(line)
         if m:
             names.add(m.group(1))
             continue
         if line.strip() == "":
-            in_table = False
+            entry = None
     return names
 
 

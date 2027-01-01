@@ -13,7 +13,9 @@ def check(engine, script, mode, options):
     diagnostics = result.stderr
     bad = any(marker in diagnostics for marker in
               ("[tokerr]", "[tcc-err]", "failed:", "Assertion failed", "error:"))
-    if script.name == "jit-lexical.js" and mode == "default":
+    if mode == "default" and script.name in {
+        "jit-big-frame.js", "jit-lexical.js", "jit-eval.js", "jit-iterator-properties.js"
+    }:
         bad |= "compilation(s) failed" in diagnostics
     if result.returncode or bad:
         sys.exit(f"{script.name} ({mode}) exited {result.returncode}\n"

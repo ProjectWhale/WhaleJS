@@ -723,8 +723,14 @@ static void whale_render_one(WhaleText *t, int tok, double num)
     if (tok == TOK_CDOUBLE) {
         /* The text path must retain the token's floating-point type, even
            for whole numbers (1 / 2 and -0 have different C semantics). */
-        snprintf(tmp, sizeof(tmp), "%#.17g ", num);
-        whale_text_puts(t, tmp);
+        if (isnan(num))
+            whale_text_puts(t, "(0.0 / 0.0) ");
+        else if (isinf(num))
+            whale_text_puts(t, num < 0 ? "(-1.0 / 0.0) " : "(1.0 / 0.0) ");
+        else {
+            snprintf(tmp, sizeof(tmp), "%#.17g ", num);
+            whale_text_puts(t, tmp);
+        }
         return;
     }
     if (tok >= TOK_IDENT) {

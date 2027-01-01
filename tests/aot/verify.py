@@ -1,6 +1,7 @@
 """Exercise the packaged compiler, its two independent inputs and both linkers."""
 import os
 from pathlib import Path
+import platform
 import struct
 import subprocess
 import sys
@@ -62,6 +63,17 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
             out.with_suffix(".o"), extra, "-o", linked)
         check_object(linked, machine)
         assert b"call\x00" in linked.read_bytes()
+        # Link a matching ELF output with the actual runtime and run it. This
+        # catches ABI and relocation bugs that header inspection cannot see.
+        native = {"x86_64": 62, "aarch64": 183}.get(platform.machine())
+        if sys.platform == "linux" and machine == native:
+            host = d / "main.c"
+            host.write_text(f'#include "{target}.h"\n'
+                            'int main(int n, char **v) { return whale_program(n, v); }')
+            exe = d / "native"
+            run("gcc", "-std=c11", "-no-pie", host, linked, BIN / "libwhalejs-aot.a",
+                BIN / "libwhalejs.a", "-lm", "-lpthread", "-ldl", "-o", exe)
+            assert run(exe) == "42"
         # A freestanding image exercises the final linker, including the
         # empty-GOT case. PE uses the target's _start and ELF exports a DSO.
         driver = BIN / ("whale-tcc-" + target + EXE)
@@ -78,9 +90,22 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
             run(driver, "-nostdlib", "-shared", extra, "-o", image)
             assert struct.unpack_from("<HH", image.read_bytes(), 16) == (3, machine)
 
+    js.write_text("""
+        function negativeZero() { return -0 }
+        function neg(x) { return -x }
+        function half() { return (1 + 2) / 2 }
+        function folded() { return (1 * 3) / 2 }
+        function infinity() { return 1 / 0 }
+        function nan() { return 0 / 0 }
+        function wide(x) { return 2147483647 * 2 + x }
+        console.log(Object.is(negativeZero(), -0), Object.is(neg(0), -0), half(), folded(),
+                    infinity() === Infinity, Number.isNaN(nan()), wide(1));
+    """)
+    assert "7 native" in run(COMPILER, js, "-o", dest, "--cc", "gcc")
+    assert run(str(dest) + EXE) == "true true 1.5 1.5 true true 4294967295"
     run(COMPILER, js, "-o", dest, "--cc", "whale-no-such-compiler", ok=False)
     js.write_text("throw Error('must not execute during compilation')")
-    assert "0 native" in run(COMPILER, js, "-o", dest, "--cc", "gcc", "--libdir", BIN)
+    assert "0 native" in run(COMPILER, js, "-o", dest, "--cc", "gcc")
     run(str(dest) + EXE, ok=False)
     js.write_text("function invalid(")
     run(COMPILER, js, "-o", dest, ok=False)

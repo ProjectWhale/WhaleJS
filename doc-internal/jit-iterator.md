@@ -1,7 +1,7 @@
 # Iteration, exceptions and JIT value flow
 
 The two nested Babel-style loops in `tests/whale/jit-big-frame.js` exercise
-three independent contracts. `tests/whale/jit-iterator.js` also checks the
+four independent contracts. `tests/whale/jit-iterator.js` also checks the
 smaller callback that can compile without creating a nested closure.
 
 1. `OP_catch` allocates a JSValue slot. Its initialization is a complete
@@ -22,8 +22,19 @@ smaller callback that can compile without creating a nested closure.
    work. Until captured locals are synchronized with interpreter cells,
    refuse `fclosure` and `fclosure8` inside an active handler when this
    frame has captured locals. Other callbacks can still compile.
+4. The property-copy helper branches around key conversion for nullish
+   receivers. At the join, both paths must name the same fresh key slot.
+   The original argument can still be live. The write consumes copies of
+   the receiver, key and value, and the expression returns the original
+   value. An undefined result is valid, so the wrapper reserves the internal
+   uninitialized tag for an unwritten result. When the property already
+   exists, the descriptor's value must retain its original JSValue as the
+   literal is materialized. A key conversion or setter that throws follows
+   the same handler path as a throwing call.
 
-Run the two scripts with normal dispatch and `WHALE_JIT_SKIP=*`. In a
+Run both scripts and `tests/whale/jit-iterator-properties.js` with normal
+dispatch and `WHALE_JIT_SKIP=*`. The property test observes 2,400 key
+conversions and 900 throws from coercions or proxy setters. In a
 diagnostic build use `WHALE_JIT_DUMP=2` and `WHALE_JIT_SRC_DUMP=<dir>` to
 inspect the read, copy and call. Check for both output mismatches and TinyCC
 token errors. With assertions enabled, also use `QJS_DUMP_FLAGS=4000` and
