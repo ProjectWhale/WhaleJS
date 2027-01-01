@@ -16,3 +16,9 @@ Python 仅用标准库。在独立进程中依次运行 Node、`WHALE_JIT_SKIP=*
 ## 旋转循环的两条边
 
 对 `for (const [account, balance] of balances)`，发码器先生成 continuation，再生成循环体。循环体末尾补出的 goto 和真实的 goto 都必须让局部变量回到目标快照所使用的存储位置。否则局部变量最初在 double 中，循环体却把合计写到 JSValue 槽，最终仍返回 0。对可能由迭代器值改变类型的累加器，在第一次 next 之前把它放入稳定的 JSValue 槽。如果迭代器已经推进，再因为一次非数值结果从头解释，会丢失一次性迭代器已读的记录。
+
+## x64 预热时的临时标签表
+
+`ww_emit_all` 在生成机器码时分配 `WWEmit.label_code`，用来回填分支偏移。该函数返回后，调用方 `whale_wwx64_try` 立即释放标签表，覆盖发码成功和中途失败两条路径。已发布的代码页独立持有机器码。
+
+在 Linux x86-64 上启用 JIT，以 `-fsanitize=address,undefined -fno-omit-frame-pointer` 编译和链接测试程序，运行 `whale_ts_test --simple`。其中 `simpleSquare` 的类型预热会触发数值函数编译。保留 LeakSanitizer 检查，确认进程退出时没有来自 `ww_emit_all` 的泄漏。

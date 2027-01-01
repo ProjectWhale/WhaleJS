@@ -4905,7 +4905,9 @@ int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out)
     ww_frame_build(&e, &fr);
     e.xmm_free = 0x3F;
     e.gpr_free = 0x3F;
-    if (!ww_emit_all(&e))
+    ok = ww_emit_all(&e);
+    free(e.label_code);
+    if (!ok)
         goto fail;
 
     /* final image: [code][pad16][vec16][doubles][int32s] */
