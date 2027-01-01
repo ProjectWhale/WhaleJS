@@ -580,11 +580,13 @@ static char whale_nat_name[40];
 
    When the emitter declines (a shape outside the numeric subset), the whole
    function goes through TinyCC as before. Correctness never depends on it. */
+#ifdef TCC_TARGET_X86_64
 int whale_wwx64_try(const JSWhaleFuncInfo *info, void **core_out);
 int whale_wwx64_last_id(void);
 int whale_wwx64_enabled(void);
 double whale_wwx64_call(int id, void *ctx, JSValue *args, double *An,
                         int *deopt, JSValue *ret_obj, void *var_refs);
+#endif
 /* Set when the current compile produced its core through whale_wwx64: the
    wrapper then calls the dispatcher instead of naming whale_jit_core_<n>. */
 static int whale_core_is_native;
@@ -746,16 +748,22 @@ static int whale_fn_arg_push(int op)
     return (n_pop == 0 && n_push == 1);
 }
 
-/* Is every read of `local` the callee of a call?
+/* A single local read. The caller has checked the instruction length. */
+static int whale_read_local(const uint8_t *pc, int pos)
+{
+    int op = pc[pos];
 
-   A function declaration is elided: `push_const M; fclosure; put_locN` becomes
-   nothing and the local is typed WHALE_T_FN, a type that carries no C variable
-   and can only be consumed by a call site. That is sound exactly while every
-   read of the local feeds a call - and whether it does is a property of the
-   whole body, not of the read. Checking it at the read site meant a single
-   non-call use (`return { m: g }`, `opaque(g)`, `return g`) threw the whole
-   function away; deciding it here instead makes the declaration emit the
-   closure as an ordinary value, which every consumer already handles. */
+    if (op >= OP_get_loc0 && op <= OP_get_loc3)
+        return op - OP_get_loc0;
+    if (op == OP_get_loc8)
+        return (int)pc[pos + 1];
+    if (op == OP_get_loc || op == OP_get_loc_check)
+        return (int)whale_get_u16(pc + pos + 1);
+    return -1;
+}
+
+/* A declaration can be elided only when every read is a call target.
+   Any other use needs the actual closure as a JSValue. */
 static int whale_loc_fn_call_only(const uint8_t *pc, int len, int local)
 {
     int pos;
@@ -763,17 +771,10 @@ static int whale_loc_fn_call_only(const uint8_t *pc, int len, int local)
     for (pos = 0; pos < len; ) {
         int op = (int)pc[pos];
         int sz = whale_op_size_of(op);
-        int r = -1;
 
         if (sz <= 0 || pos + sz > len)
             return 0;
-        if (op >= OP_get_loc0 && op <= OP_get_loc3) {
-            r = op - OP_get_loc0;
-        } else if (op == OP_get_loc8) {
-            r = (int)pc[pos + 1];
-        } else if (op == OP_get_loc || op == OP_get_loc_check) {
-            r = (int)whale_get_u16(pc + pos + 1);
-        } else if (op == OP_get_loc0_loc1) {
+        if (op == OP_get_loc0_loc1) {
             /* pushes two values: which of them a call consumes is not a
                question this walk can answer */
             if (local == 0 || local == 1)
@@ -782,7 +783,7 @@ static int whale_loc_fn_call_only(const uint8_t *pc, int len, int local)
             if ((int)pc[pos + 1] == local)
                 return 0;   /* read as a number, never as a callee */
         }
-        if (r == local) {
+        if (whale_read_local(pc, pos) == local) {
             int nargs = 0, qpos = pos + sz, ok = 0;
 
             while (qpos < len) {
@@ -978,6 +979,9 @@ static int whale_op_uses_value(int op, int idx)
         return idx != 1;    /* ...but the index is a number, not a value */
     case OP_define_field:   /* defined as a literal's value */
     case OP_typeof:         /* answered from the value, not from a double */
+    case OP_strict_eq:      /* compare the actual tag and identity, including
+                               a captured sentinel in a callback */
+    case OP_strict_neq:
     case OP_lnot:           /* `!x` is JS_ToBool - the arm has a parked-value
                                path, so the read that feeds it must stay parked.
                                `!(st = it.n()).done` is that shape: the field is
@@ -1017,6 +1021,7 @@ static int whale_ends_block(int op)
 static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
 {
     int above = 0;      /* stack slots pushed above the value since the read */
+    int local = -1;     /* an intervening put_loc took it off the stack */
     int hops = 0;
 
     while (k >= 0 && k < len && hops < 8) {
@@ -1025,6 +1030,25 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
         sz = whale_op_size_of(op);
         if (sz <= 0 || k + sz > len)
             return 2;
+        /* `var row = step.value; visit(row)` stores the value before the
+           callee is loaded. Follow the first reload in this basic block,
+           keeping the same walk budget. An overwrite ends this live range. */
+        if (local >= 0) {
+            if (whale_read_local(pc, k) == local) {
+                local = -1;
+                above = 0;
+            } else if (op == OP_get_loc0_loc1 && local <= 1) {
+                above = 1 - local;
+                local = -1;
+            } else if (whale_writes_local(op, pc, k) == local ||
+                       whale_ends_block(op) || op == OP_return ||
+                       op == OP_return_undef || op == OP_throw || op == OP_catch) {
+                return 0;
+            }
+            k += sz;
+            hops++;
+            continue;
+        }
         /* An unconditional jump does not touch the stack, so the value is
            still there at the target and the walk can follow it. Refusing here
            is what made `c ? o.s : 1` read `o.s` as an opaque value: the ternary
@@ -1083,7 +1107,12 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
                  op == OP_tail_call || op == OP_call_method ||
                  op == OP_tail_call_method || op == OP_call_constructor))
                 return 1;
-            return whale_op_uses_value(op, idx);
+            local = whale_store_local(pc, len, k, sz);
+            if (local < 0)
+                return whale_op_uses_value(op, idx);
+            k += sz;
+            hops++;
+            continue;
         }
         if (whale_ends_block(op))
             return 2;       /* it crosses an edge nothing here can follow */
@@ -1091,7 +1120,7 @@ static int whale_consumes_value_at(const uint8_t *pc, int len, int k)
         k += sz;
         hops++;
     }
-    return 2;
+    return local >= 0 ? 0 : 2;
 }
 /* Is operand `idx` of this opcode the *object* it operates on - the receiver of a
    property access, the array of a store? Narrower than whale_op_uses_value,
@@ -4253,6 +4282,16 @@ static int fold_mark(void)
     return JS_WhaleTokSinkLen();
 }
 
+/* Parked JSValues and struct columns are addressed by their type word.
+   A later CFG merge must find neither old expression tokens nor a numeric
+   temporary left by the previous occupant of this stack position. */
+static void fold_forget(int k)
+{
+    whale_vexpr[k] = (WhaleVExpr){0};
+    whale_vmat[k] = 0;
+    whale_vname[k] = -1;
+}
+
 /* A value whose expression grows past this many tokens is materialised right
    away. Without a ceiling, inlining a value used many times (a comparison
    inlined three times, say) could grow the function exponentially.
@@ -4544,6 +4583,22 @@ static int whale_backedge_convert(int k, whale_ty_t head, whale_ty_t back)
     }
     return 0;
 }
+
+/* Every numeric field path, including both polymorphic cache hits, must
+   leave the core on a tag miss. The cold helper sets deopt and returns a
+   placeholder zero. Using it could call a helper with the wrong argument,
+   write it back to a field or leak an owned return value on deopt. */
+static void whale_emit_field_number(int fc, int nm)
+{
+    wk(JS_WK_IF); wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
+    wt_arr("v", nm); wt('='); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64"); wt(';');
+    wk(JS_WK_ELSE); wk(JS_WK_IF); wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
+    wt_arr("v", nm); wt('='); wt('('); wk(JS_WK_DOUBLE); wt(')');
+    wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32"); wt(';');
+    wk(JS_WK_ELSE); wk(JS_WK_RETURN); wt_id("JS_WhaleObjValueNum"); wt('(');
+    wt_id("ctx"); wt(','); wt_arr("fp", fc); wt(','); wt_id("deopt"); wt(')'); wt(';');
+}
+
 static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
                                   int stable)
 {
@@ -4575,22 +4630,7 @@ static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
         wt_id("ctx"); wt(','); wt_int(os); wt(','); wt_int(atom); wt(','); wt('&'); wt_arr("fs", fc); wt(')'); wt(';');
         wk(JS_WK_IF); wt('('); wt('!'); wt_arr("fp", fc); wt(')'); wt('{');
         wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); whale_emit_deopt_why(1); wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
-        wt_arr("v", nm); wt('=');
-        wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
-        wt('?'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64");
-        wt(':'); wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
-        wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32");
-        wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(','); wt_arr("fp", fc); wt(','); wt_id("deopt"); wt(')');
-        wt(';');
-        /* The cold fallback above DEOPTS for a value that is not a number (it
-           sets *deopt and answers 0). Everything after it - the normalisation
-           write below - must not run in that case: it writes the 0 back into
-           the object's real field and flips its tag to float64, so the string
-           that was there is destroyed for every later call. Measured:
-           `function f(x) { return x.kind === 'a'; }` answered true on the
-           first ~20 calls and false for ever after, because the object's
-           `kind` had been overwritten with 0 by the call that deopted. */
-        wk(JS_WK_IF); wt('('); wt('*'); wt_id("deopt"); wt(')'); wk(JS_WK_RETURN); wt_int(0); wt(';');
+        whale_emit_field_number(fc, nm);
         /* normalise: the value just loaded is a number (anything else deopted
            inside the dispatch above), so writing it back as float64 makes the
            tag 8 for every later trip. One extra store on the first trip only. */
@@ -4616,23 +4656,13 @@ static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
         wk(JS_WK_IF); wt('(');
         wt_id("JS_WhaleObjShape"); wt('('); wt_id("ctx"); wt(','); wt_int(os); wt(')');
         wt_op(JS_OP_EQ); wt_arr("fs", fc); wt(')'); wt('{');
-        wt_arr("v", nm); wt('=');
-        wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
-        wt('?'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64");
-        wt(':'); wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
-        wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32");
-        wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(','); wt_arr("fp", fc); wt(','); wt_id("deopt"); wt(')');
-        wt(';'); wt('}'); wk(JS_WK_ELSE); wt('{');
+        whale_emit_field_number(fc, nm);
+        wt('}'); wk(JS_WK_ELSE); wt('{');
         wk(JS_WK_IF); wt('(');
         wt_id("JS_WhaleObjShape"); wt('('); wt_id("ctx"); wt(','); wt_int(os); wt(')');
         wt_op(JS_OP_EQ); wt_arr("fs", fc2); wt(')'); wt('{');
-        wt_arr("v", nm); wt('=');
-        wt('('); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
-        wt('?'); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64");
-        wt(':'); wt('('); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
-        wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')'); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32");
-        wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(','); wt_arr("fp", fc2); wt(','); wt_id("deopt"); wt(')');
-        wt(';'); wt('}'); wk(JS_WK_ELSE); wt('{');
+        whale_emit_field_number(fc2, nm);
+        wt('}'); wk(JS_WK_ELSE); wt('{');
         wt_arr("fp", fc2); wt('='); wt_id("JS_WhaleObjFieldPtr"); wt('(');
         wt_id("ctx"); wt(','); wt_int(os); wt(','); wt_int(atom); wt(','); wt('&'); wt_arr("fs", fc2); wt(')'); wt(';');
         wk(JS_WK_IF); wt('('); wt('!'); wt_arr("fp", fc2); wt(')'); wt('{');
@@ -4643,13 +4673,8 @@ static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
         wt_arr("fp", fc); wt('='); wt_arr("fp", fc2); wt(';');
         wt_arr("fs", fc); wt('='); wt_arr("fs", fc2); wt(';');
         wt('}');
-        wt_arr("v", nm); wt('=');
-        wt('('); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
-        wt('?'); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64");
-        wt(':'); wt('('); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
-        wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')'); wt_arr("fp", fc2); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32");
-        wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(','); wt_arr("fp", fc2); wt(','); wt_id("deopt"); wt(')');
-        wt(';'); wt('}'); wt('}');
+        whale_emit_field_number(fc2, nm);
+        wt('}'); wt('}');
         fold_commit(fm);
         return;
     }
@@ -4665,13 +4690,7 @@ static void fold_obj_field_load(int os, int atom, int fc, int fc2, int nm,
     wt('}');
     /* int32 or float64 inline; anything else hands off to the cold helper.
        Assignment, not a declaration: the prologue already declared every v<n>. */
-    wt_arr("v", nm); wt('=');
-    wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(8); wt(')');
-    wt('?'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("float64");
-    wt(':'); wt('('); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("tag"); wt_op(JS_OP_EQ); wt_int(0); wt(')');
-    wt('?'); wt('('); wk(JS_WK_DOUBLE); wt(')'); wt_arr("fp", fc); wt_op(JS_OP_ARROW); wt_id("u"); wt_op(JS_OP_DOT); wt_id("int32");
-    wt(':'); wt_id("JS_WhaleObjValueNum"); wt('('); wt_id("ctx"); wt(','); wt_arr("fp", fc); wt(','); wt_id("deopt"); wt(')');
-    wt(';');
+    whale_emit_field_number(fc, nm);
     fold_commit(fm);
 }
 
@@ -8431,7 +8450,8 @@ static void wt_core_call(const char *a0, const char *a1, const char *a2,
     wt(')');
 }
 
-static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
+static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info,
+                         int *offline_start)
 {
     whale_prof_now = info->prof;
     /* Generic (unspecialized) mode: force every speculation summary down so
@@ -9910,6 +9930,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        This has to sit after the loop analysis and before the preamble: the
        takeover truncates the token sink at core_out_save, and the preamble has
        to be committed first either way. */
+#ifdef TCC_TARGET_X86_64
     if (whale_wwx64_enabled() && !info->prefer_gcc
         && !whale_generic_mode && !whale_int_worth
         && !whale_gen_has_closure
@@ -9925,6 +9946,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                 whale_gen_self_ref);
     }
 
+#endif
     /* preamble: types only. JSValue must match quickjs.h exactly, because it is
        passed *by value* across the JIT/host boundary (function arguments and
        return values). quickjs.h uses the {union, int64_t tag} form on 64-bit,
@@ -10371,7 +10393,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
        The preamble above is committed first: it is structural and belongs to
        the unit either way, and leaving it in the sink would put it *after*
        core_out_save and discard it along with the core. */
-    if (whale_core_is_native) {
+    if (whale_core_is_native || offline_start) {
         fold_commit(0);
         JS_WhaleTokSinkTruncate(0);
     }
@@ -11745,6 +11767,12 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
             break;
         case OP_fclosure:
         case OP_fclosure8:
+            /* The JIT keeps locals in scalars or parked slots. A child
+               capturing this frame needs the interpreter's live cells.
+               Replaying the try body when the pool lookup fails would
+               repeat calls (including iterator.next) already committed. */
+            if (whale_catch_depth > 0 && info->var_ref_count > 0)
+                { whale_out_line = __LINE__; goto out; }
             /* A function *declaration* is `push_const M; fclosure; put_locN`,
                and the pre-scan recorded which pool entry that local ends up
                holding - so the whole sequence can be elided, because a later
@@ -13793,6 +13821,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                             wt('{'); wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';');
                             wk(JS_WK_RETURN); wt_int(0); wt(';'); wt('}');
                             fold_commit(fm);
+                            fold_forget(sp - 1);
                             cur[var_count + sp - 1] = WHALE_VAL_T(os);
                             break;
                         }
@@ -13846,6 +13875,8 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                    surviving an inlined factory's return. */
                                 wt(')');
                                 wt(';');
+                                wk(JS_WK_IF); wt('('); wt('*'); wt_id("deopt"); wt(')');
+                                wk(JS_WK_RETURN); wt_int(0); wt(';');
                                 fold_commit(fm);
                             }
                             whale_vname[sp - 1] = nm;
@@ -13886,10 +13917,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        that object's slot, so a following `.x` resolves to its
                        column - no allocation and no helper. */
                     if (whale_col_struct[col] >= 0) {
-                        whale_vname[sp - 1] = -1;
-                        whale_vmat[sp - 1] = 0;
-                        whale_vexpr[sp - 1].len = 0;
-                        whale_vexpr[sp - 1].inv = 0;
+                        fold_forget(sp - 1);
                         cur[var_count + sp - 1] = WHALE_STRUCT_T(whale_col_struct[col]);
                         break;
                     }
@@ -13917,10 +13945,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                        needed - the consumer sees a VAL and reads a field of it or
                        stores it. `v.props` is the shape this exists for. */
                     if (whale_str_vslot[col] >= 0) {
-                        whale_vname[sp - 1] = -1;
-                        whale_vmat[sp - 1] = 0;
-                        whale_vexpr[sp - 1].len = 0;
-                        whale_vexpr[sp - 1].inv = 0;
+                        fold_forget(sp - 1);
                         cur[var_count + sp - 1] = WHALE_VAL_T(whale_str_vslot[col]);
                         break;
                     }
@@ -16045,10 +16070,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                            "there is a variable to load" flag,
                                            and marking it with no name emitted
                                            `v-1`. */
-                                        whale_vexpr[func_slot].len = 0;
-                                        whale_vexpr[func_slot].inv = 0;
-                                        whale_vmat[func_slot] = 0;
-                                        whale_vname[func_slot] = -1;
+                                        fold_forget(func_slot);
                                     }
                                 }
                             }
@@ -16118,10 +16140,7 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
                                 whale_vmat[func_slot] = whale_vmat[r];
                                 whale_vname[func_slot] = whale_vname[r];
                             } else if (r >= 0 && r != func_slot) {
-                                whale_vexpr[func_slot].len = 0;
-                                whale_vexpr[func_slot].inv = 0;
-                                whale_vmat[func_slot] = 0;
-                                whale_vname[func_slot] = -1;
+                                fold_forget(func_slot);
                             }
                         }
                         cur[var_count + func_slot] = (whale_ty_t)rtype;
@@ -17452,11 +17471,10 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
 
                     wt_id("JS_WhaleObjSlotUndef"); wt('('); wt_id("ctx"); wt(',');
                     wt_int(os); wt(')'); wt(';');
-                    /* fold_set, not fold_commit: the slot's fold state has to say it
-                       is materialised, or a later op inlining stack slot `sp` gets an
-                       empty expression - `v[0] = () ;`, which TinyCC refuses.
-                       An object slot, never a number: invariance is moot. */
-                    fold_set(sp, fm, 0);
+                    /* The initialization is a statement. The slot itself is
+                       the value, including on the handler's incoming edge. */
+                    fold_commit(fm);
+                    fold_forget(sp);
                     cur[var_count + sp] = WHALE_VAL_T(os);
                     whale_catch_slot[whale_catch_depth] = os;
                 }
@@ -17812,6 +17830,14 @@ static int whale_jit_gen(JSContext *ctx, const JSWhaleFuncInfo *info)
     tail_mark = fold_mark();
     wt('*'); wt_id("deopt"); wt('='); wt_int(1); wt(';'); wk(JS_WK_RETURN); wt_int(0); wt(';');
     wt('}');
+    if (offline_start) {
+        /* Just the arithmetic core, with no wrapper, dispatch id or host
+           declarations. Its caller will guard the unboxed argument vector. */
+        fold_commit(tail_mark);
+        *offline_start = core_out_save;
+        ret = whale_gen_nat && !whale_core_is_native && !JS_WhaleTokSinkOverflowed();
+        goto out;
+    }
     /* The core's text is complete here. When the direct emitter produced it as
        machine code, TCC has nothing to compile for it - drop the whole
        function, signature and all. It ran anyway because the same walk is what
@@ -18172,7 +18198,7 @@ static void whale_gen_cb(void *unused)
        it bails on an opcode it cannot lower, the tokens emitted so far are a
        truncated function; letting TinyCC parse them would report a bogus syntax
        error, so the interface skips the parse instead. */
-    whale_gen_ok = whale_jit_gen(whale_gen_ctx, whale_gen_info);
+    whale_gen_ok = whale_jit_gen(whale_gen_ctx, whale_gen_info, NULL);
 }
 
 typedef struct WhaleHostSym {
@@ -18255,11 +18281,9 @@ WHALE_HOST_SYM(JS_WhaleVarRefIsFn),
     WHALE_HOST_SYM(JS_WhaleDeoptNote),
     WHALE_HOST_SYM(JS_WhaleDeoptWhy),
     WHALE_HOST_SYM(JS_WhaleCoreRet),
-    /* The x86-64 direct emitter's core dispatcher. Only referenced when that
-       emitter produced the core, but registering it unconditionally is free
-       and keeps the table the one place that lists what generated code may
-       call. */
+#ifdef TCC_TARGET_X86_64
     WHALE_HOST_SYM(whale_wwx64_call),
+#endif
     WHALE_HOST_SYM(JS_WhaleGetGlobalNum),
     WHALE_HOST_SYM(JS_WhaleObjSlot),
     WHALE_HOST_SYM(JS_WhaleObjGet),
@@ -18437,8 +18461,6 @@ static void whale_tcc_error_reset(void)
 
 /* Rendered on the TinyCC side, which is a separate translation unit: the token
    spellings are TinyCC's, so that is where the renderer lives. */
-int JS_WhaleRenderStream(const int *tok, const double *num, int n, char **out);
-void JS_WhaleRenderFree(char *p);
 int JS_WhaleRenderStream(const int *tok, const double *num, int n, char **out);
 void JS_WhaleRenderFree(char *p);
 
@@ -18861,7 +18883,7 @@ static int whale_gcc_compile(JSContext *ctx, const char *src, void **entry_out, 
     /* The generator alone: TinyCC's parser is not driven, because the consumer
        on this path reads text. The tokens are already in final order in
        go_tok/go_num when it returns. */
-    if (!whale_jit_gen(ctx, whale_gen_info))
+    if (!whale_jit_gen(ctx, whale_gen_info, NULL))
         return 0;
     n = JS_WhaleRenderStream(go_tok, go_num, go_len, &text);
     if (!text)
@@ -19214,14 +19236,96 @@ done:
     return ok;
 }
 
+/* Offline artifacts may move between processes and CPUs. Never embed
+   process-local atom numbers, shapes, dispatch ids or closure references.
+   The small allowlist also excludes calls and any observable side effect. */
+static int whale_numeric_leaf(const JSWhaleFuncInfo *info)
+{
+    if (!info->is_normal || info->closure_var_count || info->var_ref_count ||
+        info->arg_count > 8 || info->byte_code_len > 4096)
+        return 0;
+    for (int i = 0; i < info->byte_code_len;) {
+        int op = info->byte_code[i], size = whale_op_size_of(op);
+        if (size <= 0 || size > info->byte_code_len - i)
+            return 0;
+        switch (op) {
+        case OP_get_arg: case OP_get_arg0: case OP_get_arg1:
+        case OP_get_arg2: case OP_get_arg3:
+        case OP_push_minus1: case OP_push_0: case OP_push_1: case OP_push_2:
+        case OP_push_3: case OP_push_4: case OP_push_5: case OP_push_6:
+        case OP_push_7: case OP_push_i8: case OP_push_i16: case OP_push_i32:
+        case OP_neg: case OP_mul: case OP_div: case OP_add: case OP_sub:
+            break;
+        case OP_return:
+            return i + size == info->byte_code_len;
+        default:
+            return 0;
+        }
+        i += size;
+    }
+    return 0;
+}
+
+int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
+                          unsigned index, char **source)
+{
+    JSWhaleFuncInfo local = *info;
+    int start, n, result = 0;
+    char *text = NULL;
+    *source = NULL;
+    if (!whale_numeric_leaf(info) || !JS_WhaleJitCompileEnter())
+        return 0;
+    if (!whale_jit_state_ensure())
+        goto done;
+    local.prefer_gcc = 1; /* retain the C core on direct-emitter hosts */
+    snprintf(whale_core_name, sizeof(whale_core_name), "whale_core_%u", index);
+    if (!whale_jit_gen(ctx, &local, &start))
+        goto done;
+    n = JS_WhaleRenderStream(go_tok + start, go_num + start, go_len - start, &text);
+    if (text && n > 0) {
+        *source = js_malloc(ctx, (size_t)n + 1);
+        if (*source) {
+            memcpy(*source, text, n);
+            (*source)[n] = 0;
+            result = 1;
+        } else {
+            result = -1;
+        }
+    }
+    JS_WhaleRenderFree(text);
+done:
+    JS_WhaleJitCompileLeave();
+    return result;
+}
+
 #else /* !WHALE_JIT_AVAILABLE ------------------------------------------------ */
 
-/* The build target has no TinyCC backend (TCC supports x86, x86-64, ARM and
- * ARM64 - anything else, e.g. RISC-V, gets an interpreter-only engine). The
- * engine still calls these entry points, so they exist and answer "no JIT":
- * every function keeps running interpreted, which is exactly the semantics
- * JS_WhaleSetJitMode(JS_JIT_OFF) has. Keeping the API surface identical is
- * what lets the same embedder code work on every target. */
+int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
+                          unsigned index, char **source)
+{
+    (void)ctx; (void)info; (void)index;
+    *source = NULL;
+    return 0;
+}
+
+/* Interpreter-only builds keep the same API. Even unoptimised builds must
+   link the per-compilation results referenced by the interpreter. */
+_Thread_local int whale_gen_pure;
+_Thread_local int whale_gen_objs;
+_Thread_local int whale_gen_self_ref;
+_Thread_local int whale_assume_self;
+
+void JS_WhaleJitSpeculative(int on) { (void)on; }
+void JS_WhaleJitFailUndo(void) {}
+int JS_WhaleJitFailureCount(void) { return 0; }
+unsigned JS_WhaleJitGeneration(void) { return 0; }
+
+int JS_WhaleGetLastJitFailure(char *buf, int len)
+{
+    if (buf && len > 0)
+        *buf = '\0';
+    return 0;
+}
 
 int JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
                                void **entry_out, void **handle_out)

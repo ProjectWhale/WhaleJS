@@ -1,98 +1,137 @@
 name: build
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ master, main ]
+    branches: [master, main, 'ci/**']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: ${{ matrix.os }} ${{ matrix.arch }}
+    name: ${{ matrix.plat }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            arch: x86_64
-            plat: mingw
-          - os: ubuntu-latest
-            arch: x86_64
-            plat: linux
-          - os: macos-latest
-            arch: arm64
-            plat: macos
-          # Windows on ARM64: the PE backend for it was ported into the bundled
-          # TinyCC (tccpe.c/arm64-gen.c/arm64-link.c), so the JIT runs there too.
-          # windows-11-arm is the GitHub-hosted ARM64 runner.
-          - os: windows-11-arm
-            arch: arm64
-            plat: windows
-          # Native Linux ARM64 (no cross toolchain needed): exercises the
-          # ELF/ARM64 backend on real hardware.
-          - os: ubuntu-24.04-arm
-            arch: arm64
-            plat: linux
+          - { os: windows-latest, plat: mingw, arch: x86_64, cc: x86_64-w64-mingw32-gcc }
+          - { os: windows-latest, plat: mingw, arch: i386, cc: i686-w64-mingw32-gcc }
+          - { os: windows-11-arm, plat: mingw, arch: arm64, cc: aarch64-w64-mingw32-gcc }
+          - { os: ubuntu-latest, plat: linux, arch: x86_64, cc: gcc }
+          - { os: ubuntu-24.04-arm, plat: linux, arch: arm64, cc: gcc }
+          - { os: macos-latest, plat: macosx, arch: arm64, cc: clang }
+    env:
+      OUT: build/${{ matrix.plat }}/${{ matrix.arch }}/release
+      WHALE_TYPESCRIPT: ${{ github.workspace }}/temp/node_modules/typescript
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install TypeScript compiler
+        run: npm install --prefix temp --no-fund --no-audit --ignore-scripts typescript@5.9.3
+      - uses: xmake-io/github-action-setup-xmake@v1
+        if: runner.os != 'Windows'
+        with:
+          xmake-version: '3.1.3'
 
-      - name: Install xmake (Windows)
+      - name: Install xmake and LLVM-MinGW
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          iwr -useb https://xmake.io/psget.ps1 | iex
-          echo "$env:USERPROFILE\scoop\shims" | Out-File -FilePath $env:GITHUB_PATH -Append
+          # Each LLVM-MinGW archive includes all three Windows targets.
+          $xmake = 'xmake-v3.1.3.win64'
+          $toolchain = 'llvm-mingw-20250910-ucrt-x86_64'
+          $xmakeHash = '8f16f3753b4df38b2f5dc45c106d7ff853dbd8cffc406b6c70c7eda909e5eb3f'
+          $toolchainHash = 'bd88084d7a3b95906fa295453399015a1fdd7b90a38baa8f78244bd234303737'
+          if ($env:RUNNER_ARCH -eq 'ARM64') {
+            $xmake = 'xmake-v3.1.3.arm64'
+            $toolchain = 'llvm-mingw-20250910-ucrt-aarch64'
+            $xmakeHash = '83af05f04048314355a94fca7b9c99cea81174b6f3eaf11c6384fef3851c58e1'
+            $toolchainHash = '881c77afafb1ecc4b93c0d403280a4d297e48043ca1d76d0d6b21490bf515c8b'
+          }
+          Set-Location $env:RUNNER_TEMP
+          Invoke-WebRequest "https://github.com/xmake-io/xmake/releases/download/v3.1.3/$xmake.zip" -OutFile xmake.zip
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20250910/$toolchain.zip" -OutFile mingw.zip
+          if ((Get-FileHash xmake.zip).Hash -ne $xmakeHash -or (Get-FileHash mingw.zip).Hash -ne $toolchainHash) {
+            throw 'Unexpected toolchain checksum'
+          }
+          tar.exe -xf xmake.zip
+          tar.exe -xf mingw.zip
+          "$PWD\xmake" >> $env:GITHUB_PATH
+          "$PWD\$toolchain\bin" >> $env:GITHUB_PATH
+          "MINGW_ROOT=$PWD\$toolchain" >> $env:GITHUB_ENV
 
-      - name: Install xmake (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          curl -fsSL https://xmake.io/shget.text | bash
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Install xmake (macOS)
-        if: runner.os == 'macOS'
-        run: brew install xmake
-
-      - name: Install MinGW (Windows x64)
-        if: matrix.plat == 'mingw'
-        shell: pwsh
-        run: |
-          choco install mingw --version=13.2.0 -y
-          echo "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-
-      - name: Install build deps (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc g++ make python3
-
-      - name: Install build deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install python
-
-      - name: Configure
-        run: xmake f -y -p ${{ matrix.plat }} -m release -a ${{ matrix.arch }}
-
-      - name: Build
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        run: xmake f -y -p mingw -a ${{ matrix.arch }} -m release "--mingw=$env:MINGW_ROOT"
+      - name: Configure Unix
+        if: runner.os != 'Windows'
+        run: xmake f -y -p ${{ matrix.plat }} -a ${{ matrix.arch }} -m release
+      - name: Build all targets
         run: xmake -y
 
-      - name: Unit tests
-        shell: bash
+      - name: Test engine and extensions
+        shell: python
         run: |
-          ./build/${{ matrix.plat }}/${{ matrix.arch }}/release/whale_test
-
+          import os, pathlib, subprocess
+          out = pathlib.Path(os.environ['OUT'])
+          suffix = '.exe' if os.name == 'nt' else ''
+          for name in ('whale_test', 'whale_promise_test', 'whale_thread_test',
+                       'whale_wasm_test', 'whale_ts_test', 'whale_aot_test'):
+              subprocess.run([out / (name + suffix)], check=True, timeout=120)
+          subprocess.run([out / ('whalejs' + suffix), 'tests/whale/fib.js'], check=True, timeout=120)
+      - name: Verify AOT native execution and cross-compilation
+        if: matrix.arch == 'x86_64'
+        run: python tests/aot/verify.py "${{ env.OUT }}"
+      - name: Compare realistic JIT workloads against Node and the interpreter
+        if: matrix.arch == 'x86_64'
+        run: python tests/stress/verify.py "${{ env.OUT }}/whalejs${{ runner.os == 'Windows' && '.exe' || '' }}"
       - name: Perftest
+        if: matrix.arch == 'x86_64'
         shell: bash
         run: |
-          export PATH="$PWD/build/${{ matrix.plat }}/${{ matrix.arch }}/release:$PATH"
+          export PATH="$PWD/$OUT:$PATH"
           node perftest/main.js --engines=node,whalejs
-
-      - name: Pack
+      - name: Build development and preview packages
         run: xmake whale_pack
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Test installed packages
+        run: python tools/check_packages.py ${{ matrix.plat }} ${{ matrix.arch }} ${{ matrix.cc }}
+      - uses: actions/upload-artifact@v6
         with:
-          name: whalejs-${{ matrix.plat }}-${{ matrix.arch }}
-          path: |
-            build/package/*.zip
+          name: whalejs-${{ matrix.plat }}-${{ matrix.arch }}-devel
+          path: build/package/*-devel.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: whalejs-${{ matrix.plat }}-${{ matrix.arch }}-preview
+          path: build/package/*-preview.zip
+          if-no-files-found: error
+
+  riscv:
+    name: Linux riscv64 interpreter
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.3'
+      - name: Install RISC-V cross compiler and emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user
+      - name: Cross-build and run without a native JIT
+        run: |
+          xmake f -y -p cross -a riscv64 --sdk=/usr --cross=riscv64-linux-gnu- -m release --jit=n
+          xmake -y
+          for test in whale_test whale_promise_test whale_thread_test whale_wasm_test whale_demo; do
+            qemu-riscv64 -L /usr/riscv64-linux-gnu "build/cross/riscv64/release/$test"
+          done

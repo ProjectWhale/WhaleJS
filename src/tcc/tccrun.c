@@ -295,8 +295,6 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
         if (s->reloc)
             relocate_section(s1, s);
     }
-    relocate_plt(s1);
-
     for(i = 1; i < s1->nb_sections; i++) {
         s = s1->sections[i];
         if (0 == (s->sh_flags & SHF_ALLOC))
@@ -309,6 +307,15 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
             memset(ptr, 0, length);
         else
             memcpy(ptr, s->data, length);
+        /* The ELF PLT template stores GOT offsets. Patching that template in
+           place would turn them into displacements (x64) or instructions
+           (arm64) before the next JIT compilation. Patch only this image. */
+        if (s == s1->plt && length) {
+            unsigned char *template_data = s->data;
+            s->data = ptr;
+            relocate_plt(s1);
+            s->data = template_data;
+        }
         /* mark executable sections as executable in memory */
         if (s->sh_flags & SHF_EXECINSTR)
             set_pages_executable((char*)ptr + ptr_diff, length);
@@ -780,11 +787,19 @@ static int rt_get_caller_pc(addr_t *paddr, ucontext_t *uc, int level)
     if (level < 0)
         return -1;
     else if (level == 0) {
+#if defined(__APPLE__)
+        *paddr = uc->uc_mcontext->__ss.__pc;
+#else
         *paddr = uc->uc_mcontext.pc;
+#endif
         return 0;
     }
     else {
+#if defined(__APPLE__)
+        addr_t *fp = (addr_t *)uc->uc_mcontext->__ss.__fp;
+#else
         addr_t *fp = (addr_t *)uc->uc_mcontext.regs[29];
+#endif
         int i;
         for (i = 1; i < level; i++)
             fp = (addr_t *)fp[0];

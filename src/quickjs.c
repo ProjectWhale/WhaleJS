@@ -988,6 +988,8 @@ typedef struct JSFunctionBytecode {
 
     /* WhaleJS: JIT/AOT 状��（零初始化，�?? src/whalejs.h�?*/
     uint32_t whale_call_count; /* 调用次数，用于热点判�?*/
+    uint32_t whale_arg_hints;  /* four bits per argument, low nibble first */
+    JSWhaleNumericFn whale_aot;
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
     void *whale_jit_tcc;       /* owning TCCState (keeps the code alive) */
@@ -2852,8 +2854,6 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     init_list_head(&rt->job_list);
 
-    JS_RunGC(rt);
-
     /* WhaleJS struct free list: chained-off objects hold a shape reference
        and a column block each. They are already unlinked from every GC list,
        so release them directly (free_object would re-chain them, and its
@@ -2896,6 +2896,11 @@ void JS_FreeRuntime(JSRuntime *rt)
     /* The JIT's small-integer concatenation cache holds string values; they are
        owned here, not by any object, so the runtime has to release them. */
     JS_WhaleConcatCacheFree(rt);
+
+    /* A cached shell is outside gc_obj_list, but still owns its shape.
+       Its prototype can keep an entire realm alive. Drop those roots before
+       the final cycle collection. in_free prevents refilling either list. */
+    JS_RunGC(rt);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     /* leaking objects */
@@ -3545,7 +3550,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
     ctx = JS_NewContextRaw(rt);
     if (!ctx)
         return NULL;
-    ctx->whale.jit_mode = JS_JIT_LAZY; /* WhaleJS: JIT on by default (lazy) */
+    JS_WhaleSetJitMode(ctx, JS_JIT_LAZY);
 
     if (JS_AddIntrinsicBaseObjects(ctx) ||
         JS_AddIntrinsicDate(ctx) ||
@@ -3597,6 +3602,9 @@ void JS_WhaleSetJitMode(JSContext *ctx, JSJitMode mode)
         return;
     if (mode < JS_JIT_OFF || mode > JS_JIT_AOT)
         return;
+#ifdef WHALE_JIT_OFF
+    mode = JS_JIT_OFF;
+#endif
     ctx->whale.jit_mode = (int)mode;
 }
 
@@ -4064,6 +4072,27 @@ JSValue JS_WhaleObjGet(JSContext *ctx, int k)
     return js_dup(whale_frame_obj_slots(ctx)[k]);
 }
 
+static void whale_function_info(JSFunctionBytecode *b, JSWhaleFuncInfo *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->byte_code = b->byte_code_buf;
+    info->byte_code_len = b->byte_code_len;
+    info->prof = b->whale_prof;
+    info->is_normal = (b->func_kind == JS_FUNC_NORMAL);
+    info->arg_count = b->arg_count;
+    info->var_count = b->var_count;
+    info->stack_size = b->stack_size;
+    info->var_ref_count = b->var_ref_count;
+    info->closure_var_count = b->closure_var_count;
+    info->cpool_count = b->cpool_count;
+    info->cpool = b->cpool;
+    info->loops = b->whale_loops;
+    info->loop_count = b->whale_loop_count;
+    info->stack_level = b->whale_stack_level;
+    info->stack_level_len = b->whale_stack_level_len;
+    info->prefer_gcc = b->whale_jit_gcc;
+}
+
 /* The bytecode behind a function literal in the constant pool. A cpool entry for
    a function literal holds the JSFunctionBytecode directly, so this is a straight
    unwrap - it exists because whale_jit.c deliberately knows nothing about quickjs
@@ -4113,6 +4142,100 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
                               JSStackFrame *sf, bool is_computed_name);
 static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
                               JSStackFrame *sf, int var_idx);
+static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val);
+
+/* Walk the bytecode graph without instantiating closures or running user
+   code. A constant pool stores tagged bytecode, not a JS function object. */
+typedef struct WhaleWalk {
+    const JSWhaleTypeHint *hints;
+    size_t count;
+    int matches;
+    JSWhaleFunctionVisitor visit;
+    void *opaque;
+} WhaleWalk;
+
+static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
+                                WhaleWalk *walk, bool root)
+{
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    if (walk->visit && !root) {
+        JSWhaleFuncInfo info;
+        whale_function_info(b, &info);
+        if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
+                        &b->whale_aot) < 0)
+            return -1;
+    }
+    if (walk->count && b->func_name && !b->whale_jit_tried) {
+        const char *name = JS_AtomToCString(ctx, b->func_name);
+        uint32_t packed = 0;
+        if (!name)
+            return -1;
+        for (size_t i = 0; i < walk->count; i++) {
+            const JSWhaleTypeHint *h = &walk->hints[i];
+            if (h->argc != b->arg_count || strcmp(name, h->name))
+                continue;
+            if (packed) {
+                packed = 0;
+                break;
+            }
+            for (int j = 0; j < h->argc && j < 8; j++)
+                packed |= (uint32_t)h->args[j] << (4 * j);
+        }
+        JS_FreeCString(ctx, name);
+        if (packed) {
+            b->whale_arg_hints = packed;
+            walk->matches++;
+        }
+    }
+    for (int i = 0; i < b->cpool_count; i++) {
+        JSValue child = b->cpool[i];
+        if (JS_VALUE_GET_TAG(child) == JS_TAG_FUNCTION_BYTECODE &&
+            whale_walk_functions(ctx, JS_VALUE_GET_PTR(child), walk, false) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
+                            JSWhaleFunctionVisitor visit, void *opaque)
+{
+    WhaleWalk walk = { .visit = visit, .opaque = opaque };
+    if (!visit || JS_VALUE_GET_TAG(code) != JS_TAG_FUNCTION_BYTECODE) {
+        JS_ThrowTypeError(ctx, "expected a compile-only script and visitor");
+        return -1;
+    }
+    return whale_walk_functions(ctx, JS_VALUE_GET_PTR(code), &walk, true);
+}
+
+int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
+                           const JSWhaleTypeHint *hints, size_t count)
+{
+    WhaleWalk walk = { .hints = hints, .count = count };
+    if (JS_VALUE_GET_TAG(code) == JS_TAG_MODULE)
+        code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
+    JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
+        ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
+    if (!b || (count && !hints))
+        goto invalid;
+    for (size_t i = 0; i < count; i++) {
+        const JSWhaleTypeHint *h = &hints[i];
+        if (!h->name || h->argc < 0 || (h->argc && !h->args))
+            goto invalid;
+        for (int j = 0; j < h->argc && j < 8; j++)
+            if ((unsigned)h->args[j] > JS_WHALE_BIGINT)
+                goto invalid;
+    }
+    if (whale_walk_functions(ctx, b, &walk, true) < 0)
+        return -1;
+    return walk.matches;
+invalid:
+    JS_ThrowTypeError(ctx, "invalid bytecode or type hint");
+    return -1;
+}
+
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
                                       JSValue home_obj);
 static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
@@ -5496,12 +5619,9 @@ static void whale_memo_disable(JSContext *ctx, JSFunctionBytecode *b)
                 m ? m->probe_hits : 0, m ? m->probe_lookups : 0);
     b->whale_pure = 0;
     b->whale_memo = NULL;
-    /* Not freed here: the caller that got -1 is still inside a call whose
-       frame was built on the assumption that this table lives until the
-       bytecode is freed, and whale_memo_discard already owns that release.
-       Clearing the pointer is what stops it being consulted. */
-    (void)m;
-    (void)ctx;
+    /* Lookup has returned. Both call paths recheck whale_pure before
+       insertion, including callers above a recursive invocation. */
+    whale_memo_free(ctx->rt, m);
 }
 
 /* Drop what has not been used for a while. Entries are numeric, so there is
@@ -5678,6 +5798,8 @@ static int whale_hot_threshold(JSFunctionBytecode *b)
     }
     if (forced)
         return forced;
+    if (b->whale_arg_hints)
+        return WHALE_PROFILE_CALLS;
     if (b->whale_loop_count >= 2)
         return 10;
     if (b->whale_loop_count == 1)
@@ -6125,24 +6247,7 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
                 victim = i;
         }
     }
-    memset(&info, 0, sizeof(info));
-    info.byte_code = b->byte_code_buf;
-    info.byte_code_len = b->byte_code_len;
-    info.prof = b->whale_prof;
-    info.is_normal = (b->func_kind == JS_FUNC_NORMAL);
-    info.arg_count = b->arg_count;
-    info.var_count = b->var_count;
-    info.stack_size = b->stack_size;
-    info.var_ref_count = b->var_ref_count;
-    info.closure_var_count = b->closure_var_count;
-    info.cpool_count = b->cpool_count;
-    info.cpool = b->cpool;
-    info.loops = b->whale_loops;
-    info.loop_count = b->whale_loop_count;
-    info.stack_level = b->whale_stack_level;
-    info.stack_level_len = b->whale_stack_level_len;
-    info.prefer_gcc = b->whale_jit_gcc;
-    info.generic = 0;
+    whale_function_info(b, &info);
     if (!JS_WhaleJitCompileFunction(ctx, &info, &entry, &handle))
         return;
     /* A specialised version can need object slots where the first compile did
@@ -6166,18 +6271,24 @@ static void whale_ver_rejit(JSContext *ctx, JSFunctionBytecode *b)
         fprintf(stderr, "whale jit: version table parked slot %d (miss key)\n", victim);
 }
 
-/* Compile `b` now if it is worth compiling before its first call runs.
+static int whale_hints_match(uint32_t types, JSValue *args, int argc)
+{
+    for (int i = 0; types; i++, types >>= 4) {
+        if (i >= argc)
+            return 0;
+        switch (types & 15) {
+        case JS_WHALE_UNKNOWN: continue;
+        case JS_WHALE_NUMBER:  if (JS_IsNumber(args[i])) continue; break;
+        case JS_WHALE_BOOLEAN: if (JS_IsBool(args[i])) continue; break;
+        case JS_WHALE_STRING:  if (JS_IsString(args[i])) continue; break;
+        case JS_WHALE_OBJECT:  if (JS_IsObject(args[i])) continue; break;
+        case JS_WHALE_BIGINT:  if (JS_IsBigInt(args[i])) continue; break;
+        }
+        return 0;
+    }
+    return 1;
+}
 
-   Called from JS_CallInternal BEFORE the frame is sized, so the compiling call
-   can go on to run the native entry itself. Returns 1 when this call compiled
-   the function (the caller then sizes the frame from the new whale_needs_obj
-   and skips the counting path), 0 otherwise.
-
-   The candidate is a function that contains a loop and is big enough that the
-   ~1 ms compile is repaid by the iterations it is about to run - see
-   whale_eager_compile. Everything the normal compile path needs is reachable
-   here: whale_on_call does the work, and jumping whale_call_count to the
-   threshold is how it is asked to. */
 static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
                            JSValue *arg_buf, int argc)
 {
@@ -6188,6 +6299,9 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
         return 0;
 
     w->stat_requests++;
+    if (b->whale_arg_hints && !b->whale_jit_tried && arg_buf &&
+        !whale_hints_match(b->whale_arg_hints, arg_buf, argc))
+        b->whale_arg_hints = 0;
     b->whale_call_count++;
     /* Eager compile: a function with a loop, called for the first time, big
        enough that the compile pays for itself - see whale_eager_compile.
@@ -6313,25 +6427,7 @@ static int whale_on_call(JSContext *ctx, JSFunctionBytecode *b,
         JSWhaleFuncInfo info;
         void *entry = NULL, *handle = NULL;
 
-        memset(&info, 0, sizeof(info));
-        info.byte_code = b->byte_code_buf;
-        info.byte_code_len = b->byte_code_len;
-        info.prof = b->whale_prof;
-        info.is_normal = (b->func_kind == JS_FUNC_NORMAL);
-        info.arg_count = b->arg_count;
-        info.var_count = b->var_count;
-        info.stack_size = b->stack_size;
-        info.var_ref_count = b->var_ref_count;
-        info.closure_var_count = b->closure_var_count;
-        info.cpool_count = b->cpool_count;
-        info.cpool = b->cpool;
-        /* The loops the compiler found (see WhaleLoop). Opaque to the generator,
-           which only reads head/back/exit/kind through the struct it shares. */
-        info.loops = b->whale_loops;
-        info.loop_count = b->whale_loop_count;
-        info.stack_level = b->whale_stack_level;
-        info.stack_level_len = b->whale_stack_level_len;
-        info.prefer_gcc = b->whale_jit_gcc;
+        whale_function_info(b, &info);
         /* A closure slot that feeds a call is either this very function
            (self-recursion) or an enclosing closure's value, and the bytecode
            does not say which - only the entry check does. So compile both
@@ -12087,6 +12183,20 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             int i;
             for(i = 0; i < b->cpool_count; i++) {
                 JS_MarkValue(rt, b->cpool[i], mark_func);
+            }
+            /* Mirror every js_dup_shape in whale_prof_record. An unvisited
+               edge looks like an external root, pinning the shape, its
+               prototype and possibly this function's own realm. */
+            if (b->whale_prof) {
+                for (i = 0; i < WHALE_PROFILE_SITES; i++) {
+                    WhaleProfSite *site = &b->whale_prof[i];
+                    int j;
+
+                    if (site->n == 0xff)
+                        continue;
+                    for (j = 0; j < site->n; j++)
+                        mark_func(rt, &site->shape[j]->header);
+                }
             }
             if (b->realm)
                 mark_func(rt, &b->realm->header);
@@ -23835,6 +23945,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
+    /* Offline leaves have no frame, side effects or escaping values.
+       A type mismatch must run the original JS, including string addition. */
+    if (unlikely(b->whale_aot) && b->realm->whale.jit_mode != JS_JIT_OFF &&
+        argc == b->arg_count && argc <= 8 && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+        double numbers[8];
+        int deopt = 0;
+        for (i = 0; i < argc && JS_IsNumber(argv[i]); i++)
+            JS_ToFloat64(b->realm, &numbers[i], argv[i]);
+        if (i == argc) {
+            double value = b->whale_aot(numbers, &deopt);
+            if (!deopt)
+                return JS_NewFloat64(b->realm, value);
+        }
+    }
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     arg_buf = (JSValue *)argv;

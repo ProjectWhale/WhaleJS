@@ -97,6 +97,16 @@ typedef struct JSWhaleFuncInfo {
     int generic;
 } JSWhaleFuncInfo;
 
+/* The optional offline compiler walks only compile-only bytecode. The
+   callback borrows info for the call and can install a numeric leaf. */
+typedef double (*JSWhaleNumericFn)(double *args, int *deopt);
+typedef int (*JSWhaleFunctionVisitor)(void *, JSContext *, const JSWhaleFuncInfo *,
+                                     uint32_t, JSWhaleNumericFn *);
+JS_EXTERN int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst compiled,
+                                     JSWhaleFunctionVisitor visit, void *opaque);
+JS_EXTERN int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
+                                    unsigned index, char **source);
+
 /* Number of JSValue slots the engine lends to a JIT-compiled function so it has
    somewhere GC can see an object it is holding across a helper call.
 

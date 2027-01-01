@@ -1,0 +1,35 @@
+# 构建与分发
+
+使用 C11、xmake 3.x 和 Python 3。Windows 选 MinGW-w64，ARM64 用
+LLVM-MinGW 的 aarch64-w64-mingw32 工具链。macOS 的 xmake 平台名为
+`macosx`。例如在 Linux x86-64 上执行
+
+```sh
+xmake f -y -p linux -a x86_64 -m release
+xmake -y
+xmake run whale_test
+xmake whale_pack
+```
+
+## 目标和 ABI
+
+* Windows x64、Linux x86-64 的 JIT 可用两个后端。Windows 专用的机器码探针
+  只在 Windows x64 编译。其他架构不能引用 x86-64 直接发码后端。
+* Windows ARM64、Linux aarch64、macOS arm64 用 TinyCC 的 ARM64 后端。
+  JIT 生成的 JSValue 采用 16 字节结构。Windows x86 的 QuickJS 则采用
+  8 字节 NaN boxing，因此 x86 和没有对应后端的平台默认使用解释器。
+* 任意平台可配置 `--jit=n`。此时 `JS_WhaleGetJitMode` 恒为
+  `JS_JIT_OFF`，Wasm 使用 wasm3。AOT 的独立交叉工具与宿主 JIT 分开构建。
+  `whale_test` 验证解释器结果、诊断接口及无编译请求，线程测试也检查编译计数。
+
+## 分包与验收
+
+`xmake whale_pack` 构建目标后写入 `build/package/`，按平台和架构分成
+`*-devel.zip` 和 `*-preview.zip`。开发包包括头文件、静态库、动态库、
+Windows 导入库及 `bin/` 下的编译工具和 TS 前端。TS 前端另需 Node.js 和
+typescript 包。预览包只带命令行解释器、嵌入示例、Wasm 示例与许可证。
+打包时只接受当前目标目录的文件，缺失时立即失败。
+
+CI 对所有发布目标检查两个压缩包的 CRC、文件清单、可执行位、CPU 架构，
+从包中取出示例单独运行，并用开发包头文件和静态库重新编译嵌入示例。
+额外的 Linux RISC-V 任务在 QEMU 下测试无 JIT 路径。

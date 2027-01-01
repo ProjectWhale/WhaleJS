@@ -68,7 +68,9 @@ int main(void)
     printf("  compiled  = %u\n", st.compiled);
     printf("  failed    = %u\n", st.failed);
 
+    int jit_ok = JS_WhaleGetJitMode(ctx) == JS_JIT_OFF
+                 ? st.requests == 0 && st.compiled == 0 : st.compiled > 0;
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
-    return (result == 121393 && st.compiled > 0) ? 0 : 1;
+    return (result == 121393 && jit_ok) ? 0 : 1;
 }

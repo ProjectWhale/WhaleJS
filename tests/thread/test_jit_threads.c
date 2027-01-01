@@ -52,6 +52,15 @@ static js_cond_t gate_cv;
 static int gate_entered;
 static int gate_go;
 
+static int expected_compiles(uint32_t count)
+{
+#ifdef WHALE_JIT_OFF
+    return count == 0;
+#else
+    return count > 0;
+#endif
+}
+
 static void thread_main(void *arg)
 {
     thread_result_t *r = arg;
@@ -172,7 +181,7 @@ int main(void)
     JS_FreeValue(ctx, v);
 
     JS_WhaleGetJitStats(ctx, &st);
-    if (!(st.compiled > compiled_before)) {
+    if (!expected_compiles(st.compiled - compiled_before)) {
         printf("FAIL %s:%d: reference JIT compiled delta = %u\n",
                __FILE__, __LINE__, st.compiled - compiled_before);
         failures++;
@@ -224,7 +233,7 @@ int main(void)
                        __FILE__, __LINE__, r->id, (int)r->value, (int)ref);
                 failures++;
             }
-            if (!(r->compiled_delta > 0)) {
+            if (!expected_compiles(r->compiled_delta)) {
                 printf("FAIL %s:%d: thread %d: JIT compiled delta = %u\n",
                        __FILE__, __LINE__, r->id, r->compiled_delta);
                 failures++;
