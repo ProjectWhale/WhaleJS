@@ -9,7 +9,8 @@ const {pathToFileURL} = require("node:url");
 // The checker performs the actual alias, mapped and conditional type reduction.
 async function collectHints(ts, source, checker, ast = ts) {
     const F = ts.TypeFlags;
-    const names = new Map();
+    const root = {params: [], variables: new Map()};
+    const scopes = new Map([[null, root]]);
     async function category(type, depth = 0) {
         if (!type || depth > 12) return "unknown";
         if (type.flags & F.NumberLike) return "number";
@@ -28,34 +29,72 @@ async function collectHints(ts, source, checker, ast = ts) {
             return category(await checker.getBaseConstraintOfType(type), depth + 1);
         return "unknown";
     }
-    function visit(node) {
-        if (node.body && (ast.isFunctionDeclaration(node) || ast.isMethodDeclaration(node)
-                       || ast.isFunctionExpression(node) || ast.isArrowFunction(node))) {
-            let id = node.name;
-            if (!id && (ast.isVariableDeclaration(node.parent)
-                     || ast.isPropertyAssignment(node.parent)))
-                id = node.parent.name;
-            if (id && ast.isIdentifier(id)) {
-                // The engine matches bytecode by name. A duplicate is ambiguous
-                // even if one implementation has no useful type annotations.
-                names.set(id.text, names.has(id.text) ? null : node.parameters);
+    function functionScope(node) {
+        // Anonymous bodies and special methods must never contribute their
+        // locals to the enclosing function.
+        if (!(ast.isFunctionDeclaration(node) || ast.isMethodDeclaration(node)
+              || ast.isFunctionExpression(node) || ast.isArrowFunction(node))) return null;
+        let id = node.name;
+        if (!id && (ast.isVariableDeclaration(node.parent)
+                 || ast.isPropertyAssignment(node.parent)))
+            id = node.parent.name;
+        if (!id) return null;
+        // A quoted property can collide with an identifier in another class.
+        // Only simple identifiers are eligible for hints.
+        if (ast.isComputedPropertyName(id)) {
+            if (!ast.isStringLiteral(id.expression)) return null;
+            id = id.expression;
+        }
+        if (ast.isStringLiteral(id) || (ast.isIdentifier(id) && scopes.has(id.text))) {
+            scopes.set(id.text, null);
+            return null;
+        }
+        if (!ast.isIdentifier(id)) return null;
+        const scope = {params: node.parameters, variables: new Map()};
+        for (const p of scope.params)
+            if (ast.isIdentifier(p.name)) scope.variables.set(p.name.text, null);
+        scopes.set(id.text, scope);
+        return scope;
+    }
+    function visit(node, scope) {
+        if (node.flags & ast.NodeFlags.Ambient) return;
+        if (scope && node.name && ast.isIdentifier(node.name)) {
+            const name = node.name.text;
+            // Count ambiguous bindings before filtering by type. Even an
+            // untyped, destructured or catch binding can shadow a local.
+            if (ast.isVariableDeclaration(node)) {
+                const unique = ast.isVariableDeclarationList(node.parent) &&
+                    !scope.variables.has(name);
+                scope.variables.set(name, unique ? node.name : null);
+            } else if (ast.isBindingElement(node) || ast.isClassDeclaration(node)
+                       || ast.isFunctionDeclaration(node)) {
+                scope.variables.set(name, null);
             }
         }
-        node.forEachChild(visit);
+        if (node.body && ast.isFunctionLikeDeclaration(node))
+            scope = functionScope(node);
+        else if (ast.isModuleBlock(node) || ast.isClassStaticBlockDeclaration(node))
+            scope = null;
+        node.forEachChild(child => visit(child, scope));
     }
-    visit(source);
-    const hints = [];
-    for (const [name, params] of names) {
-        if (!params) continue;
+    visit(source, root);
+    const hints = [], locals = [];
+    for (const [owner, scope] of scopes) {
+        if (!scope) continue;
         const args = [];
-        for (const p of params) {
+        for (const p of scope.params) {
             if (ast.isIdentifier(p.name) && p.name.text === "this") continue;
             args.push(p.questionToken || p.initializer || p.dotDotDotToken
                 ? "unknown" : await category(await checker.getTypeAtLocation(p)));
         }
-        if (args.some(t => t !== "unknown")) hints.push({name, args});
+        if (args.some(t => t !== "unknown")) hints.push({name: owner, args});
+        for (const [name, id] of scope.variables) {
+            if (!id) continue;
+            const type = await category(await checker.getTypeAtLocation(id));
+            if (type !== "unknown") locals.push({owner, name, type});
+        }
     }
-    return hints;
+    return {hints, locals};
 }
 
 function options(ts) {
@@ -87,7 +126,7 @@ async function compileLegacy(ts, file) {
     const source = program.getSourceFile(file);
     if (!source || source.isDeclarationFile)
         throw new Error("Expected a TypeScript source file");
-    const hints = await collectHints(ts, source, program.getTypeChecker());
+    const types = await collectHints(ts, source, program.getTypeChecker());
     let js;
     const result = program.emit(source, (name, text) => {
         if (/\.[cm]?js$/.test(name)) js = text;
@@ -95,7 +134,7 @@ async function compileLegacy(ts, file) {
     check(result.diagnostics);
     if (result.emitSkipped || js === undefined)
         throw new Error("TypeScript did not emit JavaScript");
-    return {js, hints};
+    return {js, ...types};
 }
 
 // TypeScript 7.1 exposes the native compiler over stdio. All output stays
@@ -118,8 +157,8 @@ async function compileNative(api, ts, ast, file) {
     const output = [...result.outputFiles].find(([name]) => /\.[cm]?js$/.test(name));
     if (result.emitSkipped || !output)
         throw new Error("TypeScript did not emit JavaScript");
-    const hints = await collectHints(ts, source, program.getProject().checker, ast);
-    return {js: output[1].text, hints};
+    const types = await collectHints(ts, source, program.getProject().checker, ast);
+    return {js: output[1].text, ...types};
 }
 
 // 7.0 only exposes a read-only project snapshot. Give the native tsc and
@@ -148,9 +187,9 @@ async function compile70(api, ts, ast, file, tsc) {
         const source = await project.program.getSourceFile(file);
         if (!source || source.isDeclarationFile)
             throw new Error("Expected a TypeScript source file");
-        const hints = await collectHints(ts, source, project.checker, ast);
+        const types = await collectHints(ts, source, project.checker, ast);
         const name = path.relative(rootDir, file).replace(/\.([cm]?)tsx?$/i, ".$1js");
-        return {js: fs.readFileSync(path.join(outDir, name), "utf8"), hints};
+        return {js: fs.readFileSync(path.join(outDir, name), "utf8"), ...types};
     } finally {
         fs.rmSync(dir, {recursive: true, force: true});
     }

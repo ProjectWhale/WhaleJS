@@ -96,6 +96,9 @@ typedef struct JSWhaleFuncInfo {
        Set by the version-table logic for the pinned fallback slot; the
        WHALE_GENERIC env forces it for measurement. */
     int generic;
+    /* Advisory local annotations, borrowed for the duration of compilation. */
+    const struct JSWhaleLocalInfo *local_types;
+    int local_type_count;
 } JSWhaleFuncInfo;
 
 /* The optional offline compiler walks only compile-only bytecode. The

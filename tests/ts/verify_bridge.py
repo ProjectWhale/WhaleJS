@@ -23,7 +23,9 @@ def compile_ts(file, expected, error=None, *, bridge=BRIDGE, env=None):
     assert result["version"] == 1 and result["compiler"] == expected, result
     hints = {row["name"]: row["args"] for row in result["hints"]}
     assert len(hints) == len(result["hints"])
-    return result["js"], hints
+    variables = {(row["owner"], row["name"]): row["type"] for row in result["locals"]}
+    assert len(variables) == len(result["locals"]), result["locals"]
+    return result["js"], hints, variables
 
 
 def verify(version):
@@ -31,7 +33,8 @@ def verify(version):
     actual = subprocess.check_output(["node", package / "bin/tsc", "--version"],
                                      timeout=30, text=True).strip()
     assert actual == f"Version {version}", actual
-    js, hints = compile_ts(HERE / "sample.ts", version)
+    js, hints, variables = compile_ts(HERE / "sample.ts", version)
+    assert variables[None, "total"] == "number", variables
     assert hints == {
         "square": ["number"], "coldSquare": ["number"],
         "tag": ["string", "boolean", "object", "bigint"],
@@ -42,8 +45,18 @@ def verify(version):
     output = subprocess.check_output(["node", "-"], text=True, timeout=15,
                                      input=js + "\nconsole.log(total)")
     assert output.strip() == "39", output
-    js, hints = compile_ts(HERE / "module.ts", version)
+    js, hints, variables = compile_ts(HERE / "module.ts", version)
     assert hints == {"subtotal": ["object"]} and "export function subtotal" in js
+    assert variables == {(None, "invoice"): "number"}, variables
+    _, hints, variables = compile_ts(HERE / "locals.ts", version)
+    assert hints == {"subtotal": ["object"], "fee": ["number"], "ambiguous": ["number"]}, hints
+    assert variables == {
+        (None, "line"): "object", (None, "invoice"): "number", (None, "fee"): "object",
+        ("subtotal", "line"): "number", ("subtotal", "paid"): "boolean",
+        ("subtotal", "label"): "string", ("render", "formatted"): "string",
+        ("fee", "total"): "bigint", ("outer", "active"): "boolean",
+        ("nested", "active"): "string",
+    }, variables
     compile_ts(HERE / "error & spaces.ts", version, "TS2322")
 
     (ROOT / "temp").mkdir(exist_ok=True)
@@ -53,8 +66,8 @@ def verify(version):
         js_file = source.with_suffix(".js")
         js_file.write_text("preserve")
         source.write_text("throw new Error('do not execute this source');")
-        js, hints = compile_ts(source, version)
-        assert "do not execute this source" in js and not hints
+        js, hints, variables = compile_ts(source, version)
+        assert "do not execute this source" in js and not hints and not variables
         source.write_text("const a = ;")
         compile_ts(source, version, "TS1109")
         assert js_file.read_text() == "preserve"
@@ -66,10 +79,11 @@ def verify(version):
         (folder / "dep.ts").write_text("export const value: number = 42;")
         source.write_text('import {value} from "./dep.ts";\n'
                           'export function echo(x: typeof value) { return x + value; }')
-        js, hints = compile_ts(source, version)
+        js, hints, variables = compile_ts(source, version)
+        assert not variables, "leaked a dependency's variables"
         assert hints == {"echo": ["number"]} and "./dep.js" in js and "42" not in js
         assert js_file.read_text() == "preserve" and not (folder / "dep.js").exists()
-    print(f"TypeScript {version}: diagnostics, native type hints and JS emit passed")
+    print(f"TypeScript {version}: diagnostics, argument and local types, JS emit passed")
 
 
 def verify_build(version, out):

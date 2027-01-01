@@ -129,6 +129,27 @@ typedef struct JSWhaleTypeHint {
 JS_EXTERN int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst compiled,
                                     const JSWhaleTypeHint *hints, size_t count);
 
+/* Local types are advisory. A NULL owner means the input itself. */
+typedef struct JSWhaleLocalType {
+    const char *owner;
+    const char *name;
+    JSWhaleType type;
+} JSWhaleLocalType;
+
+typedef struct JSWhaleLocalInfo {
+    JSAtom name;
+    int slot; /* local index, or -1 for a global/module binding */
+    JSWhaleType type;
+} JSWhaleLocalInfo;
+
+/* Apply before evaluation. Ambiguous owners and shadowed slots are ignored.
+   Get returns a borrowed view valid while the bytecode lives and until the
+   next Apply. Both return record counts or -1 on error. */
+JS_EXTERN int JS_WhaleApplyLocalTypes(JSContext *ctx, JSValueConst compiled,
+                                     const JSWhaleLocalType *locals, size_t count);
+JS_EXTERN int JS_WhaleGetLocalTypes(JSContext *ctx, JSValueConst compiled,
+                                   const char *owner, const JSWhaleLocalInfo **out);
+
 /* Why the last compile fell back to the interpreter, as one line, and how many
    have fallen back so far in this process.
 

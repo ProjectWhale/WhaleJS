@@ -9,6 +9,8 @@ typedef struct JSWhaleTSResult {
     size_t len;
     JSWhaleTypeHint *hints;
     size_t count;
+    JSWhaleLocalType *locals;
+    size_t local_count;
 } JSWhaleTSResult;
 
 /* All entry points take an unused result. Success: 0, owned by ctx until
@@ -17,13 +19,21 @@ int JS_WhaleTSRead(JSContext *ctx, const char *json, size_t len,
                    JSWhaleTSResult *out);
 
 /* Built-in C11 subset, with no external compiler or subprocess. Checks
-   primitive aliases, variable initializers, named functions and calls.
+   primitives, object shapes, interfaces, simple classes and functions.
    Unsupported syntax fails explicitly. Source need not be NUL terminated.
    File paths are UTF-8. */
 int JS_WhaleTSCompileSimple(JSContext *ctx, const char *source, size_t len,
                             JSWhaleTSResult *out);
 int JS_WhaleTSCompileSimpleFile(JSContext *ctx, const char *path,
                                 JSWhaleTSResult *out);
+
+/* Compile without executing, with both argument and local type information.
+   Return an owned script/module or JS_EXCEPTION. The input is borrowed.
+   eval_type is JS_EVAL_TYPE_GLOBAL or JS_EVAL_TYPE_MODULE. */
+JSValue JS_WhaleTSCompileBytecode(JSContext *ctx, const JSWhaleTSResult *ts,
+                                   const char *filename, int eval_type);
+JSValue JS_WhaleTSParseSimple(JSContext *ctx, const char *source, size_t len,
+                              const char *filename);
 
 /* Invoke Node synchronously. Paths are UTF-8. A NULL bridge selects
    tools/whale_ts.cjs relative to the current working directory. */

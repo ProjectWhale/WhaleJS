@@ -173,7 +173,7 @@ typedef struct {
     const char *c, *h, *output;
     JSValue *units;
     unsigned count, capacity;
-    size_t signatures;
+    size_t signatures, locals;
     int simple;
 } Graph;
 
@@ -235,18 +235,21 @@ static int compile_unit(JSContext *ctx, Graph *graph, const char *name, int modu
     const char *source = ts.js ? ts.js : (const char *)data;
     if (extension(path, ".mjs") || extension(path, ".mts"))
         module = 1;
-    int flags = JS_EVAL_FLAG_COMPILE_ONLY | (module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
-    code = JS_Eval(ctx, source, length, name, flags);
-    /* Preserve script semantics when possible. Reparse only if the input
-       needs module syntax (import, export, top-level await or import.meta). */
-    if (!module && JS_IsException(code) && JS_DetectModule(source, length)) {
+    for (;;) {
+        int type = module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL;
+        code = ts.js ? JS_WhaleTSCompileBytecode(ctx, &ts, name, type)
+                     : JS_Eval(ctx, source, length, name, type | JS_EVAL_FLAG_COMPILE_ONLY);
+        /* Preserve script semantics when possible. Reparse only if the
+           input needs module syntax. Neither pass executes any code. */
+        if (module || !JS_IsException(code) || !JS_DetectModule(source, length))
+            break;
         JS_FreeValue(ctx, JS_GetException(ctx));
-        code = JS_Eval(ctx, source, length, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        module = 1;
     }
-    if (JS_IsException(code) || (ts.count &&
-        JS_WhaleApplyTypeHints(ctx, code, ts.hints, ts.count) < 0))
+    if (JS_IsException(code))
         goto done;
     graph->signatures += ts.count;
+    graph->locals += ts.local_count;
     graph->units[index] = code;
     code = JS_UNDEFINED;
     rc = 0;
@@ -383,8 +386,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "whalec: output or compiler failure for %s\n", prefix);
         goto done;
     }
-    printf("whalec: %u native, %zu type signatures, %u conservative, %u interpreted, %u units\n",
-           stats.numeric, graph.signatures, stats.conservative, stats.interpreted, stats.units);
+    printf("whalec: %u native, %zu type signatures, %u conservative, %u interpreted, "
+           "%u units, %zu variable hints\n", stats.numeric, graph.signatures,
+           stats.conservative, stats.interpreted, stats.units, graph.locals);
     rc = 0;
     goto done;
 fail:

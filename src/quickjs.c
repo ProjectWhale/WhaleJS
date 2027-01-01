@@ -989,6 +989,8 @@ typedef struct JSFunctionBytecode {
     /* WhaleJS: JIT/AOT 状��（零初始化，�?? src/whalejs.h�?*/
     uint32_t whale_call_count; /* 调用次数，用于热点判�?*/
     uint32_t whale_arg_hints;  /* four bits per argument, low nibble first */
+    int whale_local_count;
+    JSWhaleLocalInfo *whale_locals;
     JSWhaleNumericFn whale_aot;
     JSWhaleConservativeFn whale_safe;
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
@@ -4095,6 +4097,8 @@ static void whale_function_info(JSFunctionBytecode *b, JSWhaleFuncInfo *info)
     info->stack_level = b->whale_stack_level;
     info->stack_level_len = b->whale_stack_level_len;
     info->prefer_gcc = b->whale_jit_gcc;
+    info->local_types = b->whale_locals;
+    info->local_type_count = b->whale_local_count;
 }
 
 /* The bytecode behind a function literal in the constant pool. A cpool entry for
@@ -4129,6 +4133,8 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
     out->cpool_count = b->cpool_count;
     out->cpool = b->cpool;
     out->prefer_gcc = b->whale_jit_gcc;
+    out->local_types = b->whale_locals;
+    out->local_type_count = b->whale_local_count;
     return 1;
 }
 
@@ -4912,6 +4918,8 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     out->stack_level = b->whale_stack_level;
     out->stack_level_len = b->whale_stack_level_len;
     out->prefer_gcc = b->whale_jit_gcc;
+    out->local_types = b->whale_locals;
+    out->local_type_count = b->whale_local_count;
     if (fn_out)
         *fn_out = JS_VALUE_GET_PTR(v);
     return 1;
@@ -10109,6 +10117,49 @@ static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val)
     return p->u.func.function_bytecode;
 }
 
+/* Owner and variable atoms are interned by the same runtime as the code.
+   Sorting once lets us resolve all annotations in a single tree walk. */
+typedef struct {
+    JSAtom owner;
+    JSWhaleLocalInfo info;
+    JSFunctionBytecode *target;
+    bool ambiguous;
+} WhaleLocalRow;
+
+static int whale_compare_local(const void *lhs, const void *rhs)
+{
+    const WhaleLocalRow *a = lhs, *b = rhs;
+    if (a->owner != b->owner)
+        return a->owner < b->owner ? -1 : 1;
+    return (a->info.name > b->info.name) - (a->info.name < b->info.name);
+}
+
+/* Return the first match, or NULL. The first row for an owner holds the
+   resolution for the entire group. */
+static WhaleLocalRow *whale_find_local(WhaleLocalRow *rows, int count,
+                                       JSAtom atom, bool by_owner)
+{
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int i = lo + (hi - lo) / 2;
+        JSAtom key = by_owner ? rows[i].owner : rows[i].info.name;
+        if (key < atom)
+            lo = i + 1;
+        else
+            hi = i;
+    }
+    if (lo == count || (by_owner ? rows[lo].owner : rows[lo].info.name) != atom)
+        return NULL;
+    return &rows[lo];
+}
+
+static void whale_free_locals(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    for (int i = 0; i < b->whale_local_count; ++i)
+        JS_FreeAtomRT(rt, b->whale_locals[i].name);
+    js_free_rt(rt, b->whale_locals);
+}
+
 /* Walk the bytecode graph without instantiating closures or running user
    code. A constant pool stores tagged bytecode, not a JS function object. */
 typedef struct WhaleWalk {
@@ -10117,15 +10168,55 @@ typedef struct WhaleWalk {
     int matches;
     JSWhaleFunctionVisitor visit;
     JSWhaleAOTVisitor visit_aot;
+    WhaleLocalRow *locals;
+    int local_count;
     void *opaque;
 } WhaleWalk;
 
+/* Anonymous functions get their runtime names from the enclosing code.
+   Recover static method names, class constructors and bound arrows without
+   instantiating the closures or changing the functions' observable names.
+   The atoms are borrowed from the parent during this walk only. */
+static void whale_child_names(JSFunctionBytecode *b, JSAtom *names)
+{
+    const uint8_t *pc = b->byte_code_buf;
+    int len = b->byte_code_len;
+    for (int pos = 0; pos < len;) {
+        int op = pc[pos];
+        if (op >= OP_COUNT)
+            break;
+        int size = JS_WhaleOpSize(op);
+        if (size <= 0 || size > len - pos)
+            break;
+        int next = pos + size;
+        if (len - next >= 5 &&
+            (((op == OP_fclosure || op == OP_fclosure8) &&
+              (pc[next] == OP_set_name || pc[next] == OP_define_method)) ||
+             ((op == OP_push_const || op == OP_push_const8) && pc[next] == OP_define_class))) {
+            uint32_t index = size == 2 ? pc[pos+1] : get_u32(pc + pos + 1);
+            if (index < (uint32_t)b->cpool_count)
+                names[index] = get_u32(pc + next + 1);
+        }
+        pos = next;
+    }
+}
+
 static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
-                                WhaleWalk *walk, bool root)
+                                WhaleWalk *walk, bool root, JSAtom inferred_name)
 {
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
         return -1;
+    }
+    JSAtom owner = b->func_name ? b->func_name : inferred_name;
+    if (walk->locals && (root || owner)) {
+        WhaleLocalRow *row = whale_find_local(walk->locals, walk->local_count,
+                                               root ? JS_ATOM_NULL : owner, true);
+        if (row) {
+            if (row->target)
+                row->ambiguous = true;
+            row->target = b;
+        }
     }
     if (walk->visit_aot || (walk->visit && !root)) {
         JSWhaleFuncInfo info;
@@ -10138,8 +10229,8 @@ static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
                                &b->whale_aot) < 0)
             return -1;
     }
-    if (walk->count && b->func_name && !b->whale_jit_tried) {
-        const char *name = JS_AtomToCString(ctx, b->func_name);
+    if (walk->count && owner && !b->whale_jit_tried) {
+        const char *name = JS_AtomToCString(ctx, owner);
         uint32_t packed = 0;
         bool matched = false;
         if (!name)
@@ -10162,12 +10253,24 @@ static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
             walk->matches++;
         }
     }
+    JSAtom *names = NULL;
     for (int i = 0; i < b->cpool_count; i++) {
         JSValue child = b->cpool[i];
-        if (JS_VALUE_GET_TAG(child) == JS_TAG_FUNCTION_BYTECODE &&
-            whale_walk_functions(ctx, JS_VALUE_GET_PTR(child), walk, false) < 0)
+        if (JS_VALUE_GET_TAG(child) != JS_TAG_FUNCTION_BYTECODE)
+            continue;
+        JSFunctionBytecode *fn = JS_VALUE_GET_PTR(child);
+        if (!names && !fn->func_name && (walk->locals || walk->count)) {
+            names = js_mallocz(ctx, (size_t)b->cpool_count * sizeof(*names));
+            if (!names)
+                return -1;
+            whale_child_names(b, names);
+        }
+        if (whale_walk_functions(ctx, fn, walk, false, names ? names[i] : JS_ATOM_NULL) < 0) {
+            js_free(ctx, names);
             return -1;
+        }
     }
+    js_free(ctx, names);
     return 0;
 }
 
@@ -10177,11 +10280,11 @@ static int whale_visit_compiled(JSContext *ctx, JSValueConst code, WhaleWalk *wa
         code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
     JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
         ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
-    if (!b || !(walk->visit || walk->visit_aot)) {
+    if (!b || !(walk->visit || walk->visit_aot || walk->locals)) {
         JS_ThrowTypeError(ctx, "expected compiled code and visitor");
         return -1;
     }
-    return whale_walk_functions(ctx, b, walk, true);
+    return whale_walk_functions(ctx, b, walk, true, JS_ATOM_NULL);
 }
 
 int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
@@ -10216,12 +10319,118 @@ int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
             if ((unsigned)h->args[j] > JS_WHALE_BIGINT)
                 goto invalid;
     }
-    if (whale_walk_functions(ctx, b, &walk, true) < 0)
+    if (whale_walk_functions(ctx, b, &walk, true, JS_ATOM_NULL) < 0)
         return -1;
     return walk.matches;
 invalid:
     JS_ThrowTypeError(ctx, "invalid bytecode or type hint");
     return -1;
+}
+
+/* Only a unique vardef can supply a physical slot. Script globals and module
+   bindings are addressable by name even when they are outside the frame. */
+static int whale_install_locals(JSContext *ctx, WhaleLocalRow *rows, int n)
+{
+    JSFunctionBytecode *b = rows->target;
+    if (!b || rows->ambiguous)
+        return 0;
+    if (b->vardefs) {
+        for (int i = 0; i < b->arg_count + b->var_count; ++i) {
+            WhaleLocalRow *row = whale_find_local(rows, n, b->vardefs[i].var_name, false);
+            if (row)
+                row->info.slot = i < b->arg_count || row->info.slot != -1
+                               ? -2 : i - b->arg_count;
+        }
+    }
+    JSWhaleLocalInfo *info = js_malloc(ctx, n * sizeof(*info));
+    if (!info)
+        return -1;
+    int matched = 0;
+    for (int i = 0; i < n; ++i) {
+        JSWhaleLocalInfo *v = &rows[i].info;
+        if (v->type == JS_WHALE_UNKNOWN || v->slot == -2 ||
+            (v->slot < 0 && rows->owner != JS_ATOM_NULL) ||
+            (i && rows[i-1].info.name == v->name) ||
+            (i+1 < n && rows[i+1].info.name == v->name))
+            continue;
+        info[matched++] = *v;
+        JS_DupAtom(ctx, v->name);
+    }
+    whale_free_locals(ctx->rt, b);
+    b->whale_locals = info;
+    b->whale_local_count = matched;
+    return matched;
+}
+
+int JS_WhaleApplyLocalTypes(JSContext *ctx, JSValueConst code,
+                            const JSWhaleLocalType *locals, size_t count)
+{
+    if (!count)
+        return 0;
+    if (!locals || count > INT_MAX || count > SIZE_MAX / sizeof(WhaleLocalRow)) {
+        JS_ThrowTypeError(ctx, "invalid local types");
+        return -1;
+    }
+    WhaleLocalRow *rows = js_mallocz(ctx, count * sizeof(*rows));
+    if (!rows)
+        return -1;
+    int rc = -1, matches = 0;
+    WhaleWalk walk = { .locals = rows, .local_count = (int)count };
+    for (size_t i = 0; i < count; ++i) {
+        const JSWhaleLocalType *l = &locals[i];
+        if (!l->name || !*l->name || (l->owner && !*l->owner) ||
+            (unsigned)l->type > JS_WHALE_BIGINT) {
+            JS_ThrowTypeError(ctx, "invalid local type");
+            goto done;
+        }
+        if (l->owner && !(rows[i].owner = JS_NewAtom(ctx, l->owner)))
+            goto done;
+        rows[i].info = (JSWhaleLocalInfo){ JS_NewAtom(ctx, l->name), -1, l->type };
+        if (!rows[i].info.name)
+            goto done;
+    }
+    qsort(rows, count, sizeof(*rows), whale_compare_local);
+    if (whale_visit_compiled(ctx, code, &walk) < 0)
+        goto done;
+    for (int i = 0, end; i < walk.local_count; i = end) {
+        end = i + 1;
+        while (end < walk.local_count && rows[end].owner == rows[i].owner)
+            ++end;
+        int n = whale_install_locals(ctx, rows + i, end - i);
+        if (n < 0)
+            goto done;
+        matches += n;
+    }
+    rc = matches;
+done:
+    for (size_t i = 0; i < count; ++i) {
+        JS_FreeAtom(ctx, rows[i].owner);
+        JS_FreeAtom(ctx, rows[i].info.name);
+    }
+    js_free(ctx, rows);
+    return rc;
+}
+
+int JS_WhaleGetLocalTypes(JSContext *ctx, JSValueConst code,
+                          const char *owner, const JSWhaleLocalInfo **out)
+{
+    if (!out || (owner && !*owner)) {
+        JS_ThrowTypeError(ctx, "invalid local type query");
+        return -1;
+    }
+    *out = NULL;
+    WhaleLocalRow row = {0};
+    if (owner && !(row.owner = JS_NewAtom(ctx, owner)))
+        return -1;
+    WhaleWalk walk = { .locals = &row, .local_count = 1 };
+    int rc = whale_visit_compiled(ctx, code, &walk);
+    JS_FreeAtom(ctx, row.owner);
+    if (rc < 0)
+        return -1;
+    if (!row.target || row.ambiguous)
+        return 0;
+    *out = row.target->whale_locals;
+    return row.target->whale_local_count;
 }
 
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
@@ -40751,6 +40960,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
     js_free_rt(rt, b->whale_stack_level);
+    whale_free_locals(rt, b);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {

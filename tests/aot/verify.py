@@ -63,6 +63,24 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
     simple.write_text("const n: number = 'bad';")
     run(COMPILER, simple, "--ts", "simple", "-o", dest, env=local_env, ok=False)
 
+    # The same class, method-local variable and interface should survive
+    # both erasure paths and run on the conservative offline backend.
+    simple.write_text("""
+        interface Item { value: number; total(rate: number): number }
+        class Line implements Item {
+            value: number;
+            constructor(n: number) { this.value = n }
+            total(rate: number) { const cost = this.value * rate; return cost }
+        }
+        const order: { item: Item } = { item: new Line(20) };
+        order.item.value = 21;
+        console.log(order.item.total(2));
+    """)
+    for mode in ("simple", "external"):
+        report = run(COMPILER, simple, "--ts", mode, "-o", dest, "--cc", "gcc")
+        assert "2 variable hints" in report and "0 interpreted" in report, report
+        assert run(str(dest) + EXE) == "42"
+
     # Static imports, circular modules, shared mutable bindings and a dynamic
     # import. The executable must run independently of its original files.
     main = d / "main.mjs"

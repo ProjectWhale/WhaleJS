@@ -200,6 +200,68 @@ static void reject_simple(JSContext *ctx, const char *src, size_t len, const cha
     JS_WhaleTSFree(ctx, &ts);
 }
 
+static void object_tests(JSContext *ctx)
+{
+    const char *path = "tests/ts/objects.ts";
+    JSWhaleTSResult ts;
+    if (JS_WhaleTSCompileSimpleFile(ctx, path, &ts) < 0) {
+        check_error(ctx, "expected valid objects.ts");
+        return;
+    }
+    signature(&ts, "invoice", 1, (JSWhaleType[]){ JS_WHALE_OBJECT });
+    signature(&ts, "total", 1, (JSWhaleType[]){ JS_WHALE_NUMBER });
+    int seen = 0;
+    for (size_t i = 0; i < ts.local_count; i++) {
+        const JSWhaleLocalType *v = &ts.locals[i];
+        if (v->owner && !strcmp(v->owner, "invoice") && !strcmp(v->name, "item") &&
+            v->type == JS_WHALE_OBJECT) seen |= 1;
+        if (v->owner && !strcmp(v->owner, "total") && !strcmp(v->name, "net") &&
+            v->type == JS_WHALE_NUMBER) seen |= 2;
+        if (!v->owner && !strcmp(v->name, "receipt") && v->type == JS_WHALE_OBJECT) seen |= 4;
+    }
+    CHECK(seen == 7);
+    CHECK(!strstr(ts.js, "interface Charge") && !strstr(ts.js, "implements"));
+    JSValue code = JS_Eval(ctx, ts.js, ts.len, path, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    if (!JS_IsException(code)) {
+        CHECK(JS_WhaleApplyTypeHints(ctx, code, ts.hints, ts.count) >= 1);
+        JS_WhaleTSFree(ctx, &ts);
+        JSValue result = JS_EvalFunction(ctx, code);
+        CHECK(!JS_IsException(result));
+        JS_FreeValue(ctx, result);
+        const char probe[] = "billed === 42 && plain.line.amount === 42 && "
+                             "receipt.title === 'sale' && receipt.active && "
+                             "receipt.line instanceof Line && details === 'interface: string' && "
+                             "compact.row.quantity === 42";
+        result = JS_Eval(ctx, probe, sizeof(probe)-1, "<objects>", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+    }
+    JS_WhaleTSFree(ctx, &ts);
+    static const char *bad[] = {
+        "interface I { n: number } const x: I = {};",
+        "interface I { n: number } const x: I = {n: 'x'};",
+        "interface I { n: number } const x: I = {n: 1, typo: true};",
+        "function f(x: { n: number }) { return x.n } f({ n: false });",
+        "function f(): { n: number } { return { n: false } }",
+        "const x = { point: { n: 1 } }; x.point.n = 'x';",
+        "const x = { n: 1 }; x.unknown;",
+        "const console = 1; console.log(2);",
+        "interface I { n: number } class X implements I { n = false }",
+        "interface I { f(n: string): number } class X implements I { f(n: number) { return n } }",
+        "class X { n: number; constructor(n: string) { this.n = n } }",
+        "class X { n: number; }",
+        "class X { n: number; constructor() { this.n = this.n } }",
+        "class X { n: number; constructor() { this.n = 1 } next = this.n; }",
+        "class X { f(): void {} } const n = new X().f();",
+        "class X { constructor(n: number) {} } new X('no');",
+        "class X { f(n: number) { return n } } new X().f(true);",
+        "class X { n = 1; f() { this.n = 'bad'; return 0 } }",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        reject_simple(ctx, bad[i], strlen(bad[i]), "TypeError");
+}
+
 static void simple_tests(JSContext *ctx)
 {
     JSWhaleTSResult ts;
@@ -268,7 +330,12 @@ static void simple_tests(JSContext *ctx)
     static const char *unsupported[] = {
         "function f<T>(x: T) { return x }",
         "function f(x: number) { return\n x; }",
-        "const obj = { value: 1 };",
+        "const obj = { ...other };",
+        "const obj = { __proto__: {} };",
+        "interface I { value?: number }",
+        "interface I { value: number; value: string }",
+        "class A {} class B extends A {}",
+        "class A { constructor(public x: number) {} }",
         "const pattern = /name: number/;",
         "enum X { Y }",
         "const s = `x: string`;",
@@ -280,7 +347,6 @@ static void simple_tests(JSContext *ctx)
         "type\nFoo = number;",
         "const a = 1\n(2);",
         "function f(n: number) { return /*\xe2\x80\xa8*/ n }",
-        "const console = 1; console.log(2);",
         "const s = 1; const s = 2;",
     };
     for (size_t i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++)
@@ -299,6 +365,8 @@ static void simple_tests(JSContext *ctx)
     JS_WhaleTSFree(ctx, &ts);
 }
 
+#include "test_local_types.inc"
+
 int main(int argc, char **argv)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -307,6 +375,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     read_tests(ctx);
     simple_tests(ctx);
+    object_tests(ctx);
+    local_type_tests(ctx, argc == 1);
     if (argc == 1) {
         compile_tests(ctx);
         module_test(ctx);

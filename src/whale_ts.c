@@ -27,7 +27,44 @@ void JS_WhaleTSFree(JSContext *ctx, JSWhaleTSResult *out)
         js_free(ctx, (void *)out->hints[i].args);
     }
     js_free(ctx, out->hints);
+    for (size_t i = 0; i < out->local_count; i++) {
+        JS_FreeCString(ctx, out->locals[i].owner);
+        JS_FreeCString(ctx, out->locals[i].name);
+    }
+    js_free(ctx, out->locals);
     *out = (JSWhaleTSResult){0};
+}
+
+static const char *ts_copy_name(JSContext *ctx, const char *name, size_t len)
+{
+    JSValue str = JS_NewStringLen(ctx, name, len);
+    if (JS_IsException(str))
+        return NULL;
+    const char *copy = JS_ToCString(ctx, str);
+    JS_FreeValue(ctx, str);
+    return copy;
+}
+
+/* The simple parser stores slices of its input. Copy both names before
+   leaving their lexical scope, using the JSON reader's ownership rules. */
+static int ts_add_local(JSContext *ctx, JSWhaleTSResult *out, const char *owner,
+                        const char *name, size_t len, JSWhaleType type)
+{
+    if (out->local_count >= SIZE_MAX / sizeof(*out->locals)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    JSWhaleLocalType *rows = js_realloc(ctx, out->locals,
+        (out->local_count + 1) * sizeof(*rows));
+    if (!rows)
+        return -1;
+    out->locals = rows;
+    JSWhaleLocalType *row = rows + out->local_count++;
+    *row = (JSWhaleLocalType){ .type = type };
+    if (owner && !(row->owner = ts_copy_name(ctx, owner, strlen(owner))))
+        return -1;
+    row->name = ts_copy_name(ctx, name, len);
+    return row->name ? 0 : -1;
 }
 
 /* Both source files and compiler output must be read to EOF. Never compile
@@ -78,13 +115,30 @@ static const char *ts_string(JSContext *ctx, JSValue v, size_t *len)
     return str;
 }
 
-static int ts_args(JSContext *ctx, JSValueConst list, JSWhaleTypeHint *hint)
+/* Consume the property value even when the category is not recognized. */
+static int ts_category(JSContext *ctx, JSValue value, JSWhaleType *type)
 {
     static const struct { const char *name; JSWhaleType type; } types[] = {
         { "unknown", JS_WHALE_UNKNOWN }, { "number", JS_WHALE_NUMBER },
         { "string", JS_WHALE_STRING },   { "boolean", JS_WHALE_BOOLEAN },
         { "object", JS_WHALE_OBJECT },   { "bigint", JS_WHALE_BIGINT }
     };
+    size_t len;
+    const char *name = ts_string(ctx, value, &len);
+    if (!name)
+        return -1;
+    size_t k = 0;
+    while (k < sizeof(types) / sizeof(*types) && strcmp(name, types[k].name))
+        k++;
+    JS_FreeCString(ctx, name);
+    if (k == sizeof(types) / sizeof(*types))
+        return -1;
+    *type = types[k].type;
+    return 0;
+}
+
+static int ts_args(JSContext *ctx, JSValueConst list, JSWhaleTypeHint *hint)
+{
     int64_t n;
     if (!JS_IsArray(list) || JS_GetLength(ctx, list, &n) < 0 ||
         n < 0 || n > INT_MAX || (uint64_t)n > SIZE_MAX / sizeof(JSWhaleType))
@@ -97,17 +151,8 @@ static int ts_args(JSContext *ctx, JSValueConst list, JSWhaleTypeHint *hint)
     hint->args = args;
     hint->argc = (int)n;
     for (int i = 0; i < n; i++) {
-        size_t len;
-        const char *name = ts_string(ctx, JS_GetPropertyUint32(ctx, list, i), &len);
-        if (!name)
+        if (ts_category(ctx, JS_GetPropertyUint32(ctx, list, i), &args[i]) < 0)
             return -1;
-        size_t k = 0;
-        while (k < sizeof(types) / sizeof(*types) && strcmp(name, types[k].name))
-            k++;
-        JS_FreeCString(ctx, name);
-        if (k == sizeof(types) / sizeof(*types))
-            return -1;
-        args[i] = types[k].type;
     }
     return 0;
 }
@@ -126,11 +171,29 @@ static int ts_hint(JSContext *ctx, JSValueConst row, JSWhaleTypeHint *hint)
     return rc;
 }
 
+static int ts_local(JSContext *ctx, JSValueConst row, JSWhaleLocalType *local)
+{
+    if (!JS_IsObject(row) || JS_IsArray(row))
+        return -1;
+    size_t len;
+    JSValue owner = JS_GetPropertyStr(ctx, row, "owner");
+    if (!JS_IsNull(owner)) {
+        local->owner = ts_string(ctx, owner, &len);
+        if (!local->owner || !len)
+            return -1;
+    }
+    local->name = ts_string(ctx, JS_GetPropertyStr(ctx, row, "name"), &len);
+    if (!local->name || !len)
+        return -1;
+    return ts_category(ctx, JS_GetPropertyStr(ctx, row, "type"), &local->type);
+}
+
 static int ts_read_json(JSContext *ctx, const char *json, size_t len,
                         JSWhaleTSResult *out)
 {
     JSValue doc = JS_ParseJSON(ctx, json, len, "<whale-ts>");
     JSValue hints = JS_UNDEFINED;
+    JSValue locals = JS_UNDEFINED;
     int rc = -1;
     if (!JS_IsObject(doc) || JS_IsArray(doc))
         goto done;
@@ -146,7 +209,7 @@ static int ts_read_json(JSContext *ctx, const char *json, size_t len,
     hints = JS_GetPropertyStr(ctx, doc, "hints");
     int64_t n;
     if (!JS_IsArray(hints) || JS_GetLength(ctx, hints, &n) < 0 ||
-        n < 0 || (uint64_t)n > SIZE_MAX / sizeof(*out->hints))
+        n < 0 || n > INT_MAX || (uint64_t)n > SIZE_MAX / sizeof(*out->hints))
         goto done;
     if (n) {
         out->hints = js_mallocz(ctx, (size_t)n * sizeof(*out->hints));
@@ -161,8 +224,25 @@ static int ts_read_json(JSContext *ctx, const char *json, size_t len,
         if (err)
             goto done;
     }
+    /* Version 1 artifacts produced before local analysis have no locals. */
+    locals = JS_GetPropertyStr(ctx, doc, "locals");
+    if (!JS_IsUndefined(locals)) {
+        if (!JS_IsArray(locals) || JS_GetLength(ctx, locals, &n) < 0 ||
+            n < 0 || n > INT_MAX || (uint64_t)n > SIZE_MAX / sizeof(*out->locals))
+            goto done;
+        if (n && !(out->locals = js_mallocz(ctx, (size_t)n * sizeof(*out->locals))))
+            goto done;
+        for (uint32_t i = 0; i < n; i++) {
+            JSValue row = JS_GetPropertyUint32(ctx, locals, i);
+            int err = ts_local(ctx, row, &out->locals[out->local_count++]);
+            JS_FreeValue(ctx, row);
+            if (err)
+                goto done;
+        }
+    }
     rc = 0;
 done:
+    JS_FreeValue(ctx, locals);
     JS_FreeValue(ctx, hints);
     JS_FreeValue(ctx, doc);
     if (rc) {
@@ -171,6 +251,35 @@ done:
             JS_ThrowTypeError(ctx, "Invalid WhaleJS TypeScript artifact (expected v1)");
     }
     return rc;
+}
+
+JSValue JS_WhaleTSCompileBytecode(JSContext *ctx, const JSWhaleTSResult *ts,
+                                   const char *filename, int eval_type)
+{
+    if (!ts || !ts->js || !filename ||
+        (eval_type != JS_EVAL_TYPE_GLOBAL && eval_type != JS_EVAL_TYPE_MODULE))
+        return JS_ThrowTypeError(ctx, "expected a TypeScript artifact and script or module type");
+    JSValue code = JS_Eval(ctx, ts->js, ts->len, filename,
+                           eval_type | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(code))
+        return code;
+    if ((ts->count && JS_WhaleApplyTypeHints(ctx, code, ts->hints, ts->count) < 0) ||
+        (ts->local_count && JS_WhaleApplyLocalTypes(ctx, code, ts->locals, ts->local_count) < 0)) {
+        JS_FreeValue(ctx, code);
+        return JS_EXCEPTION;
+    }
+    return code;
+}
+
+JSValue JS_WhaleTSParseSimple(JSContext *ctx, const char *source, size_t len,
+                              const char *filename)
+{
+    JSWhaleTSResult ts;
+    if (simple_analyze(ctx, source, len, &ts) < 0)
+        return JS_EXCEPTION;
+    JSValue code = JS_WhaleTSCompileBytecode(ctx, &ts, filename, JS_EVAL_TYPE_GLOBAL);
+    JS_WhaleTSFree(ctx, &ts);
+    return code;
 }
 
 int JS_WhaleTSRead(JSContext *ctx, const char *json, size_t len, JSWhaleTSResult *out)
