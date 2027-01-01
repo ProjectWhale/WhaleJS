@@ -24,23 +24,35 @@ int main(void)
     JSWhaleTypeHint hint = {"f", 2, types};
     JSWhaleType unknown[] = {JS_WHALE_UNKNOWN, JS_WHALE_UNKNOWN};
     JSWhaleTypeHint duplicates[] = {{"f", 2, unknown}, hint};
-    JSWhaleAOTEntry entry = {0, 2, test_native};
+    /* Index zero belongs to the entry script. JS_JIT_OFF must not disable
+       trusted functions compiled offline. A failed table validation must
+       not attach the first record. */
+    JSWhaleAOTEntry entry = {1, 2, test_native, NULL};
+    JSWhaleAOTEntry invalid[] = {entry, {2, 0, test_native, NULL}};
+    JSWhaleAOTStats stats;
     JSValue result;
     FILE *c = tmpfile(), *h = tmpfile();
     int n;
     CHECK(!JS_IsException(code) && c && h);
     CHECK(JS_WhaleApplyTypeHints(ctx, code, duplicates, 2) == 0);
     CHECK(JS_WhaleApplyTypeHints(ctx, code, &hint, 1) == 1);
-    n = JS_WhaleAOTEmit(ctx, code, c, h);
+    n = JS_WhaleAOTEmitProgram(ctx, &code, 1, c, h, &stats);
     CHECK(n == (JS_WhaleGetJitMode(ctx) == JS_JIT_OFF ? 0 : 1));
+    CHECK(stats.units == 1 && stats.conservative == 2 && !stats.interpreted);
     CHECK(ftell(c) > 0 && ftell(h) > 0);
     fclose(c);
     fclose(h);
+    CHECK(JS_WhaleAOTBind(ctx, code, invalid, 2) == -1);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_WhaleSetJitMode(ctx, JS_JIT_OFF);
+    result = JS_EvalFunction(ctx, JS_DupValue(ctx, code));
+    CHECK(!JS_IsException(result) && !calls);
+    JS_FreeValue(ctx, result);
     CHECK(JS_WhaleAOTBind(ctx, code, &entry, 1) == 1);
     CHECK(!calls);
     result = JS_EvalFunction(ctx, code);
     CHECK(!JS_IsException(result));
-    CHECK(calls == (JS_WhaleGetJitMode(ctx) == JS_JIT_OFF ? 0 : 1));
+    CHECK(calls == 1);
     JS_FreeValue(ctx, result);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);

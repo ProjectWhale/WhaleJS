@@ -10,6 +10,7 @@
 #ifndef WHALE_JIT_H
 #define WHALE_JIT_H
 
+#include <stdio.h>
 #include "quickjs.h"
 
 /* Observed property-access shapes for the function being compiled, or NULL. Set by
@@ -106,6 +107,16 @@ JS_EXTERN int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst compiled,
                                      JSWhaleFunctionVisitor visit, void *opaque);
 JS_EXTERN int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
                                     unsigned index, char **source);
+
+/* Offline code is trusted and lives at least as long as the compiled tree.
+   This visitor includes the script or module entry before its children. */
+typedef int (*JSWhaleConservativeFn)(void *frame);
+typedef int (*JSWhaleAOTVisitor)(void *, JSContext *, const JSWhaleFuncInfo *,
+                                uint32_t, JSWhaleNumericFn *, JSWhaleConservativeFn *);
+JS_EXTERN int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst compiled,
+                                        JSWhaleAOTVisitor visit, void *opaque);
+JS_EXTERN int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
+                                        unsigned index, FILE *out);
 
 /* Number of JSValue slots the engine lends to a JIT-compiled function so it has
    somewhere GC can see an object it is holding across a helper call.

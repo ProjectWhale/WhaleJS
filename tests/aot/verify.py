@@ -12,8 +12,8 @@ EXE = ".exe" if os.name == "nt" else ""
 COMPILER = BIN / ("whalec" + EXE)
 
 
-def run(*args, ok=True):
-    p = subprocess.run(args, capture_output=True, text=True, timeout=90)
+def run(*args, ok=True, env=None):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=90, env=env)
     if (p.returncode == 0) != ok:
         raise RuntimeError(f"{args} exited {p.returncode}\n{p.stdout}\n{p.stderr}")
     return p.stdout.strip()
@@ -49,7 +49,100 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
     assert source.count("static double whale_core_") == 2
     assert "whale_wwx64" not in source
 
+    # Compile without Node, npm, or the external bridge. A type error must
+    # still be caught by the C frontend.
+    simple = d / "local.ts"
+    simple.write_text("function twice(x: number): number { return x * 2 } "
+                      "const n = twice(21); console.log(n);")
+    local_env = {**os.environ, "PATH": "", "WHALE_TYPESCRIPT": "missing"}
+    report = run(COMPILER, simple, "--ts", "simple", "-o", dest, env=local_env)
+    assert "1 native, 1 type signatures" in report, report
+    assert "whale_safe_" in dest.with_suffix(".c").read_text()
+    run(COMPILER, simple, "--ts", "simple", "-o", dest, "--cc", "gcc")
+    assert run(str(dest) + EXE) == "42"
+    simple.write_text("const n: number = 'bad';")
+    run(COMPILER, simple, "--ts", "simple", "-o", dest, env=local_env, ok=False)
+
+    # Static imports, circular modules, shared mutable bindings and a dynamic
+    # import. The executable must run independently of its original files.
+    main = d / "main.mjs"
+    sub = d / "lib"
+    sub.mkdir()
+    state, display, lazy = sub / "state.mjs", sub / "display.mjs", d / "lazy.mjs"
+    state.write_text("""
+        import { display } from './display.mjs';
+        if (import.meta.main) throw Error('dependency marked as main');
+        console.log('state loaded');
+        export let n = 20;
+        export function bump(x) { n += x }
+        export function read() { return display() }
+    """)
+    display.write_text("""
+        import { n } from './state.mjs';
+        export function display() { return n * 2 }
+    """)
+    lazy.write_text("export const label = 'ready'")
+    main.write_text("""
+        import { bump, read } from './lib/state.mjs';
+        import { display } from './lib/display.mjs';
+        if (!import.meta.main) throw Error('main not marked');
+        bump(1);
+        const { label } = await import('./lazy.mjs');
+        console.log(read(), display(), label);
+    """)
+    report = run(COMPILER, main, lazy, "-o", dest, "--cc", "gcc")
+    assert "4 units" in report, report
+    for dependency in (main, state, display, lazy):
+        dependency.unlink()
+    assert run(str(dest) + EXE).splitlines() == ["state loaded", "42 42 ready"]
+    main.write_text("import './missing.mjs';")
+    run(COMPILER, main, "-o", dest, ok=False)
+    main.write_text("await Promise.reject(Error('failed init'))")
+    run(COMPILER, main, "-o", dest, "--cc", "gcc")
+    run(str(dest) + EXE, ok=False)
+
+    # TypeScript emits a .js specifier for the .ts source in this graph.
+    module = d / "cost.ts"
+    module.write_text("export function add(x:number, y:number) { return x + y }")
+    script.write_text("import { add } from './cost.js'; console.log(add(19, 23))")
+    report = run(COMPILER, script, "-o", dest, "--cc", "gcc")
+    assert "2 units" in report and "1 native" in report, report
+    module.unlink()
+    assert run(str(dest) + EXE) == "42"
+
     js = d / "plain.js"
+    # A guard miss must enter the conservative body before any coercion.
+    # Resume it through a catch, a generator close, dynamic eval and await.
+    js.write_text("""
+        function add(x, y) { return x + y }
+        const log = [];
+        const value = { [Symbol.toPrimitive]() { log.push('convert'); return 40 } };
+        const bad = { get valueOf() { log.push('get'); throw Error('bad') } };
+        function *items() { try { yield 2; yield 3 } finally { log.push('close') } }
+        async function check() {
+            let total = 0;
+            const read = () => total;
+            for (const n of items()) { total = add(value, n); break }
+            try { add(bad, 1) } catch (err) { log.push(err.message) }
+            eval('total += 1');
+            try { await Promise.reject('reject') }
+            catch (err) { log.push(err) }
+            console.log(read(), log.join(','));
+        }
+        check();
+    """)
+    report = run(COMPILER, js, "-o", dest, "--cc", "gcc")
+    assert "1 native," in report and "0 interpreted," in report, report
+    assert run(str(dest) + EXE) == "43 convert,close,get,bad,reject"
+
+    # A generated file must never overwrite an input, including an imported
+    # file that is only discovered after walking the graph.
+    dep = d / "app.c"
+    dep.write_text("export const value = 42;")
+    main.write_text("import { value } from './app.c'; console.log(value);")
+    run(COMPILER, main, "-o", dest, ok=False)
+    assert dep.read_text() == "export const value = 42;"
+
     js.write_text("function area(x,y){return x*y} console.log(area(6,7))")
     for target, machine in (("x86_64", 62), ("arm64", 183), ("i386-pe", 3)):
         out = d / target
@@ -109,4 +202,4 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
     run(str(dest) + EXE, ok=False)
     js.write_text("function invalid(")
     run(COMPILER, js, "-o", dest, ok=False)
-    print("AOT: native JS/TS, type guards, cross objects, relinking and errors OK")
+    print("AOT: native JS/TS, conservative guards, modules, cross objects and errors OK")

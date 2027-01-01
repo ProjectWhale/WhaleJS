@@ -1,22 +1,43 @@
 # Type-informed compilation and offline artifacts
 
-The engine owns no TS parser. JS_WhaleApplyTypeHints walks the compile-only
+The TS extension can check simple declarations locally or use an external
+compiler for a full program. JS_WhaleApplyTypeHints walks the compile-only
 script's constant pools before execution. It copies up to eight argument
 categories into the matching function bytecode. Names and arity are hints,
 never identity. Ambiguous signatures are ignored. A mismatch cancels the
 shorter warm-up. A hit still takes all ordinary type guards. JS_JIT_OFF
 and the debug threshold override take precedence.
 
-The optional whalejs-aot archive takes compiled global script bytecode,
-including any hints, independently of how the script was produced. It writes
-a C translation unit and a header. No input code runs at build time.
-The generated file contains QuickJS bytecode for complete JS semantics plus
-native numeric leaves from the **same** token generator as the live JIT.
-Only straight-line numeric argument loads, integer literals and arithmetic
-can cross the offline ABI. A conflicting TS parameter excludes that leaf.
-No closures, atom ids, object slots, shape pointers, host machine addresses
-or x64 dispatcher indices are serialized as native code. A non-number at
-runtime takes the original JS function. Other functions can still get hot.
+The optional whalejs-aot archive accepts a compile-only script or a graph
+of ES modules. It writes one C translation unit and a header without running
+input code. The owner of an embedded application can provide a loader of
+its own and call `JS_WhaleAOTEmitProgram` with the entry first, followed by
+all imported modules in any order. A script can also use dynamic imports.
+The input values are borrowed for this call. Each module has a distinct
+name, the same logical name used by QuickJS when resolving imports.
+
+For each unit, walk the entry (index 0) and child bytecode in depth-first
+constant-pool order. Function indices restart in each unit. Generated C
+symbol numbers are unique across the program. A function may have two
+native entries. The numeric entry comes from the live JIT token generator
+and only accepts a straight-line arithmetic leaf with matching types.
+The conservative entry operates on arbitrary JS values. It is selected
+before any side effects on a numeric guard miss. A statically compiled
+caller of direct eval keeps its native frame. Code created at runtime by
+eval or the Function constructor uses the interpreter. Serialized bytecode
+supplies metadata, constants, closure layout and relocated atom slots.
+The [conservative backend](aot-conservative.md) compiles control flow
+and operation calls ahead of time, without opcode dispatch. Native code never
+embeds host pointers, host atom IDs or JIT dispatcher indices.
+
+The target loads only the embedded units. It installs the module loader
+before reading the entry, because reading a QuickJS module recursively
+resolves imports. QuickJS caches the module before resolving its imports,
+including cycles. The entry gets `import.meta.main`, dependencies do not.
+Top-level await and module rejection use the same promise handling as qjs.
+Runtime JIT is disabled so a test cannot accidentally warm up a missing
+offline specialization. The compilation report separates fast paths,
+conservative functions and frames that retain the interpreter.
 
 The loader pairs entries with their owning bytecode by constant-pool order
 and checks arity. Only load artifacts from the same trusted build, as with
@@ -30,14 +51,17 @@ native executable with the optional AOT runtime and engine archives.
 Tests must prove compile-only isolation, native execution on the first call,
 incorrect-type fallback, safe handling of non-numeric functions, separate
 JS and TS inputs, cross-architecture object and linker output, and errors
-from the compiler. A non-JIT host may emit a bytecode-only artifact.
+from the compiler. Tests also delete the input files before executing the
+program, verify a cyclic graph and check that a shared dependency runs once.
+Run `python3 tests/aot/verify_programs.py "$bin"` to compare executables
+for the JS regressions and stress programs against the interpreter.
 
 ## Using whalec
 
 For example, from the repository root on Linux x86-64 after `xmake -y`:
 
 ```sh
-npm install --prefix temp --no-save --ignore-scripts typescript@5.9.3
+npm install --prefix temp --no-save --ignore-scripts typescript@7.1.2
 bin=build/linux/x86_64/release
 echo 'function twice(x: number) { return x * 2 } console.log(twice(21))' > temp/answer.ts
 "$bin/whalec" temp/answer.ts -o temp/answer --cc gcc
@@ -49,8 +73,19 @@ The first program prints `42`. The second invocation writes
 `answer-arm.c`, `answer-arm.h` and an AArch64 relocatable `answer-arm.o`.
 For JS input Node and TypeScript are unnecessary. For TS input see
 [the frontend](typescript.md) for compiler discovery and `--bridge` for
-the path to a custom bridge. The CLI accepts a single global script.
-Resolve ESM value imports in the host before passing a script to AOT.
+the path to a custom bridge. Pass `--ts simple` to use only the C frontend.
+An unsupported construct in this mode is a diagnostic.
+
+Use `whalec main.mjs -o app --cc gcc` to compile the entire static import
+graph. `--module` selects ESM explicitly for inputs such as a plain JS
+entry with top-level await. Additional module paths after the entry include
+modules used only by dynamic imports. For example, `whalec main.mjs lazy.mjs
+-o app` makes `import("./lazy.mjs")` available to the application. The CLI
+uses file paths and QuickJS relative resolution. Node package lookup and
+other host-specific resolution policies belong to the embedding host.
+For a rewritten TS import ending in .js the compiler can also load the
+corresponding .ts source if there is no .js file. No source files are
+needed at execution time.
 
 Without either compiler option the output is just C and a header. Include
 the header and call `whale_program(argc, argv)` from a C host, or define
