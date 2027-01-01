@@ -1,5 +1,5 @@
-/* TypeScript frontend. The JSON reader works without an installed compiler.
-   Keep all the type checking and JavaScript emit in tools/whale_ts.cjs. */
+/* TypeScript frontend. The built-in checker and the JSON reader work
+   without an installed compiler. The full frontend uses tools/whale_ts.cjs. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -29,6 +29,41 @@ void JS_WhaleTSFree(JSContext *ctx, JSWhaleTSResult *out)
     js_free(ctx, out->hints);
     *out = (JSWhaleTSResult){0};
 }
+
+/* Both source files and compiler output must be read to EOF. Never compile
+   a partial program after an I/O error. Takes ownership of the stream. */
+static char *ts_read_stream(JSContext *ctx, FILE *stream, const char *name, size_t *len)
+{
+    char *buf = NULL;
+    size_t capacity = 4096;
+    *len = 0;
+    for (;;) {
+        char *next = js_realloc(ctx, buf, capacity);
+        if (!next)
+            break;
+        buf = next;
+        *len += fread(buf + *len, 1, capacity - 1 - *len, stream);
+        if (ferror(stream)) {
+            JS_ThrowInternalError(ctx, "Cannot read %s", name);
+            break;
+        }
+        if (feof(stream)) {
+            buf[*len] = 0;
+            fclose(stream);
+            return buf;
+        }
+        if (capacity > SIZE_MAX / 2) {
+            JS_ThrowOutOfMemory(ctx);
+            break;
+        }
+        capacity *= 2;
+    }
+    fclose(stream);
+    js_free(ctx, buf);
+    return NULL;
+}
+
+#include "whale_ts_simple.inc"
 
 /* Consume v. Do not coerce missing fields to "undefined" or silently truncate
    strings at a NUL when the engine later matches names. */
@@ -287,32 +322,11 @@ int JS_WhaleTSCompileFile(JSContext *ctx, const char *path, const char *bridge,
             JS_ThrowInternalError(ctx, "Cannot start the TypeScript compiler (node)");
         return -1;
     }
-    char *buf = NULL;
-    size_t len = 0, capacity = 4096;
+    size_t len;
+    char *buf = ts_read_stream(ctx, stream, "TypeScript compiler output", &len);
     int rc = -1;
-    for (;;) {
-        char *next = js_realloc(ctx, buf, capacity);
-        if (!next)
-            break;
-        buf = next;
-        len += fread(buf + len, 1, capacity - 1 - len, stream);
-        if (ferror(stream)) {
-            JS_ThrowInternalError(ctx, "Cannot read TypeScript compiler output");
-            break;
-        }
-        if (feof(stream)) {
-            buf[len] = 0;
-            break;
-        }
-        if (capacity > SIZE_MAX / 2) {
-            JS_ThrowOutOfMemory(ctx);
-            break;
-        }
-        capacity *= 2;
-    }
-    fclose(stream);
     int ok = ts_wait(proc);
-    if (!JS_HasException(ctx)) {
+    if (buf) {
         if (ok)
             rc = ts_read_json(ctx, buf, len, out);
         else

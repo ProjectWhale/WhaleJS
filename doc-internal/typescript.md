@@ -1,8 +1,27 @@
 # TypeScript 扩展
 
+## 内建 C11 模式
+
+`JS_WhaleTSCompileSimple(ctx, source, len, &result)` 和 `JS_WhaleTSCompileSimpleFile(ctx, path, &result)` 在 `whalejs-ts` 内完成词法分析、类型判断和 JS 生成。可在未安装 Node 和 TypeScript 的主机上使用。命令行用 `whalec input.ts --ts simple -o output`。两个入口和完整前端使用相同的 `JSWhaleTSResult`、类型预热与释放接口。
+
+```ts
+type Amount = number;
+function twice(x: Amount): Amount { return x * 2 }
+const invoice = twice(21);
+console.log(invoice);
+```
+
+内建模式面向小型全局脚本。支持 number、string、boolean、bigint 和这些类型的简单别名，允许带初值的 const、let、var，允许定义有参数标注的顶层具名函数。函数体可声明局部变量，末尾返回一个表达式。检查器根据字面量、已声明变量、括号、一元运算、算术、比较、条件表达式和已声明函数的调用推断变量及返回值类型。检查参数数量和类型、声明初值、后续赋值与返回值的兼容性。对常量赋值会报告类型错误。递归调用要求显式返回类型。允许 `console.log(...)` 作为输出语句。
+
+解析器只在确认声明语境后擦去相应类型标注，保留换行和字符串内容。最后调用 QuickJS 的 compile-only 入口检查生成的严格模式语法，不执行源程序。使用 ASCII 标识符，字符串及注释支持 UTF-8。最多同时保留 256 个绑定，每个函数最多 32 个参数，表达式最多嵌套 64 层。遇到未覆盖的语法或超出限制时返回异常。需要模块、重载、枚举、泛型或控制流分析时使用完整前端。两个模式之间没有隐式进程调用。
+
+文件入口接受 UTF-8 路径，读到文件末尾才开始编译。读取失败会抛出异常，空文件是合法的空脚本。
+
+在项目目录执行 `whale_ts_test --simple` 可单独验证内建编译、类型诊断和 JIT 预热，不需要 PATH 上有 Node。
+
 ## 数据流与边界
 
-编译工具 `tools/whale_ts.cjs` 用官方 TypeScript Compiler API 创建 Program，做语法和语义检查，调用 TypeChecker 取签名，再用同一个 Program 输出 ES2022。枚举、命名空间、构造器参数属性、装饰器等运行时代码由 TypeScript 自己生成。默认启用 strict，保留 ESM 语义。一次返回一个入口的 JS，类型导入参与解析，值导入仍需由宿主模块加载器解析。这一步不运行用户程序。
+编译工具 `tools/whale_ts.cjs` 使用官方 TypeScript 编译器做语法和语义检查，调用类型检查器取签名，输出 ES2022。支持 JavaScript 版 5.9.3 及 Go 版 7.0.2 和 7.1.2，入口差异及验证命令见 [外部编译器说明](typescript7.md)。枚举、命名空间、构造器参数属性、装饰器等运行时代码由 TypeScript 自己生成。默认启用 strict，保留 ESM 语义。一次返回一个入口的 JS，类型导入参与解析，值导入仍需由宿主模块加载器解析。这一步不运行用户程序。
 
 独立 C11 静态库 `whalejs-ts` 只依赖引擎公开 API。宿主可以在开发机上运行
 
@@ -15,7 +34,7 @@ node tools/whale_ts.cjs tests/ts/sample.ts > temp/sample.json
 
 ## 接口
 
-`src/whale_ts.h` 中两个入口成功返回 0。失败返回 -1，并在 ctx 上保留异常。以一个未占用的 JSWhaleTSResult 接收结果，调用者用同一个 ctx 释放；编译和应用提示后即可释放。JSON 是版本化的可移植编译产物，和 JS 源码一样，只执行可信来源的产物。
+`src/whale_ts.h` 中读取和编译入口成功返回 0。失败返回 -1，并在 ctx 上保留异常。以一个未占用的 JSWhaleTSResult 接收结果，调用者用同一个 ctx 释放。编译和应用提示后即可释放。JSON 是版本化的可移植编译产物，和 JS 源码一样，只执行可信来源的产物。
 
 ```json
 {"version":1,"js":"function square(x) { return x*x; }","hints":[{"name":"square","args":["number"]}]}

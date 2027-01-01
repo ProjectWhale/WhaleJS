@@ -186,15 +186,133 @@ static void module_test(JSContext *ctx)
     JS_WhaleTSFree(ctx, &ts);
 }
 
-int main(void)
+static void reject_simple(JSContext *ctx, const char *src, size_t len, const char *kind)
+{
+    JSWhaleTSResult ts;
+    if (JS_WhaleTSCompileSimple(ctx, src, len, &ts) == 0) {
+        fprintf(stderr, "Unexpected simple TS acceptance: %.*s\n", (int)len, src);
+        failures++;
+    } else {
+        CHECK(!ts.js && !ts.hints && !ts.count && !ts.len);
+        CHECK(JS_HasException(ctx));
+        check_error(ctx, kind);
+    }
+    JS_WhaleTSFree(ctx, &ts);
+}
+
+static void simple_tests(JSContext *ctx)
+{
+    JSWhaleTSResult ts;
+    const char *entry = "tests/ts/simple.ts";
+    if (JS_WhaleTSCompileSimpleFile(ctx, entry, &ts) < 0) {
+        check_error(ctx, "expected valid simple.ts");
+        return;
+    }
+    CHECK(ts.count == 3);
+    signature(&ts, "simpleSquare", 1, (JSWhaleType[]){ JS_WHALE_NUMBER });
+    signature(&ts, "simpleFee", 2, (JSWhaleType[]){ JS_WHALE_NUMBER, JS_WHALE_BOOLEAN });
+    signature(&ts, "simpleLabel", 2, (JSWhaleType[]){ JS_WHALE_STRING, JS_WHALE_BIGINT });
+    JSValue code = JS_Eval(ctx, ts.js, ts.len, entry,
+                           JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    if (!JS_IsException(code)) {
+        CHECK(JS_WhaleApplyTypeHints(ctx, code, ts.hints, ts.count) == 3);
+        JS_WhaleTSFree(ctx, &ts);
+        JSValue result = JS_EvalFunction(ctx, code);
+        CHECK(!JS_IsException(result));
+        JS_FreeValue(ctx, result);
+        warmup(ctx, "simpleSquare", 0);
+        const char probe[] = "simpleValue === 81 && simpleText === 'kind: number /* literal */ 5'";
+        result = JS_Eval(ctx, probe, sizeof(probe)-1, "<simple>", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+    }
+    JS_WhaleTSFree(ctx, &ts);
+
+    const char bytes[] = "function fib(n: number): number {"
+                         "return n < 2 ? n : fib(n-1) + fib(n-2) }"
+                         "console.log(fib(8));x";
+    /* Do not read the sentinel x after the input. No console is installed
+       on this context, so evaluating the script here would throw. */
+    CHECK(JS_WhaleTSCompileSimple(ctx, bytes, sizeof(bytes)-2, &ts) == 0);
+    CHECK(ts.count == 1 && ts.js && !strstr(ts.js, ": number"));
+    JS_WhaleTSFree(ctx, &ts);
+
+    const char assign[] = "let a = 1 \ntype N = /*\xe2\x80\xa9*/ number\n+2;"
+                          "function triple(x: N) { let y = x; x = x + x; y = x + y; return y }"
+                          "a = triple(a); a";
+    CHECK(JS_WhaleTSCompileSimple(ctx, assign, sizeof(assign)-1, &ts) == 0);
+    if (ts.js) {
+        CHECK(strstr(ts.js, "\xe2\x80\xa9") != NULL);
+        JSValue result = JS_Eval(ctx, ts.js, ts.len, "<assign>", JS_EVAL_TYPE_GLOBAL);
+        int32_t n;
+        CHECK(JS_IsNumber(result) && JS_ToInt32(ctx, &n, result) == 0 && n == 3);
+        JS_FreeValue(ctx, result);
+    }
+    JS_WhaleTSFree(ctx, &ts);
+
+    static const char *conflicts[] = {
+        "let a: number = 'x';",
+        "const n = 4; const bad: boolean = n + 2;",
+        "function f(n: number): string { return n * 2 }",
+        "function f(n: number) { return n } f(false);",
+        "function f(n: number) { return n } f();",
+        "function f(n: bigint) { return n * 2 }",
+        "function f(n: number) { return n + 2 } const s: string = f(1);",
+        "let n = 0; n = true;",
+        "const fixed = 1; fixed = 2;",
+        "function f(n: number) { n = 'bad'; return n }",
+        "// comment\xe2\x80\xa8" "let n: number = false;",
+        "// comment\xe2\x80\xa9" "let n: number = false;",
+    };
+    static const char *unsupported[] = {
+        "function f<T>(x: T) { return x }",
+        "function f(x: number) { return\n x; }",
+        "const obj = { value: 1 };",
+        "const pattern = /name: number/;",
+        "enum X { Y }",
+        "const s = `x: string`;",
+        "type A = string | number;",
+        "function bad(x: number) { return x } /* unclosed",
+        "let y = 'unclosed",
+        "type number = string;",
+        "type switch = number;",
+        "type\nFoo = number;",
+        "const a = 1\n(2);",
+        "function f(n: number) { return /*\xe2\x80\xa8*/ n }",
+        "const console = 1; console.log(2);",
+        "const s = 1; const s = 2;",
+    };
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++)
+        reject_simple(ctx, conflicts[i], strlen(conflicts[i]), "TypeError");
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); i++)
+        reject_simple(ctx, unsupported[i], strlen(unsupported[i]), "SyntaxError");
+    const char nul[] = "let a = 1;\0a";
+    reject_simple(ctx, nul, sizeof(nul)-1, "TypeError");
+    char nested[160];
+    memset(nested, '(', sizeof(nested));
+    reject_simple(ctx, nested, sizeof(nested), "expression too deep");
+    CHECK(JS_WhaleTSCompileSimpleFile(ctx, "tests/ts/no-such-file.ts", &ts) < 0);
+    check_error(ctx, "no-such-file.ts");
+    CHECK(JS_WhaleTSCompileSimpleFile(ctx, "tests/ts", &ts) < 0);
+    check_error(ctx, "Cannot read");
+    JS_WhaleTSFree(ctx, &ts);
+}
+
+int main(int argc, char **argv)
 {
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     if (!ctx)
         return EXIT_FAILURE;
     read_tests(ctx);
-    compile_tests(ctx);
-    module_test(ctx);
+    simple_tests(ctx);
+    if (argc == 1) {
+        compile_tests(ctx);
+        module_test(ctx);
+    } else {
+        CHECK(argc == 2 && !strcmp(argv[1], "--simple"));
+    }
     CHECK(!JS_HasException(ctx));
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
