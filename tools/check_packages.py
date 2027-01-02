@@ -33,18 +33,49 @@ def check_machine(path, plat, arch):
         assert struct.unpack_from("<H", data, pe + 4)[0] == expected[arch]
     elif plat in ("linux", "cross"):
         assert data[:6] == b"\x7fELF\x02\x01"
-        expected = {"x86_64": 62, "arm64": 183, "riscv64": 243}
+        expected = {"x86_64": 62, "arm64": 183, "riscv64": 243, "loong64": 258}
         assert struct.unpack_from("<H", data, 18)[0] == expected[arch]
     elif plat == "macosx":
         assert struct.unpack_from("<II", data) == (0xfeedfacf, 0x100000c)
+
+
+def check_cross_aot(root, sdk, runner, arch, cc):
+    # QEMU runs the SDK's target whalec. Its external compiler is the host's
+    # cross GCC, using only the installed target archive and system libraries.
+    source = root / "counter.ts"
+    source.write_text("""
+        function make(n: number) {
+            return function inc(x: number) { n += x; return n }
+        }
+        const inc = make(1);
+        for (let i = 1; i <= 8; i++) inc(i);
+        const obj = {value: inc(5)};
+        console.log(obj.value, inc(1));
+    """)
+    output = root / "counter"
+    result = subprocess.run([*runner, sdk / "bin/whalec", source, "--ts", "simple",
+                             "--cc", cc, "--libdir", sdk / "lib", "-o", output],
+                            cwd=root, check=True, text=True, stdout=subprocess.PIPE, timeout=120)
+    assert "0 native," in result.stdout and "3 conservative, 0 interpreted" in result.stdout, result
+    assert "whale_safe_" in output.with_suffix(".c").read_text()
+    check_machine(output, "cross", arch)
+    stage = root / "standalone"
+    stage.mkdir()
+    exe = output.rename(stage / "counter")
+    for ext in (".ts", ".c", ".h"):
+        output.with_suffix(ext).unlink()
+    answer = subprocess.check_output([*runner, exe], cwd=stage, timeout=60)
+    assert answer.strip() == b"42 43", answer
+    print(f"{arch} GCC AOT passed: {result.stdout.strip()}")
 
 
 def verify(plat, arch, cc):
     suffix = ".exe" if plat == "mingw" else ""
     runner = []
     if plat == "cross":
-        assert arch == "riscv64"
-        runner = ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"]
+        cpu = {"riscv64": "riscv64", "loong64": "loongarch64"}[arch]
+        sysroot = os.environ.get("QEMU_LD_PREFIX", f"/usr/{cpu}-linux-gnu")
+        runner = [f"qemu-{cpu}", "-L", sysroot]
     with TemporaryDirectory() as temp:
         root = Path(temp)
         devel = unpack(root, plat, arch, "devel")
@@ -57,6 +88,9 @@ def verify(plat, arch, cc):
             assert (devel / "lib" / f"lib{name}.a").is_file()
         for name in ("whalec", "whale-tcc-arm64", "whale-tcc-x86_64", "whale-tcc-i386-pe"):
             check_machine(devel / "bin" / (name + suffix), plat, arch)
+        bundled = plat in ("mingw", "linux") and arch in ("x86_64", "arm64", "aarch64")
+        if bundled:
+            check_machine(devel / "bin" / ("whale-link" + suffix), plat, arch)
         assert (devel / "bin/whale_ts.cjs").is_file()
         for path in (preview / "bin").iterdir():
             check_machine(path, plat, arch)
@@ -85,15 +119,37 @@ def verify(plat, arch, cc):
             subprocess.run([*runner, demo], check=True, cwd=root, env=env, timeout=60)
 
         if runner:
-            # No target Node.js or native compiler in the QEMU sysroot.
+            check_cross_aot(root, devel, runner, arch, cc)
             return
         # Resolve the installed TS bridge next to whalec, outside the checkout.
         source = root / "answer.ts"
         source.write_text("function twice(x: number) { return 2 * x } console.log(twice(21))")
         subprocess.run([devel / "bin" / ("whalec" + suffix), source, "-o", root / "answer",
-                        "--cc", cc], cwd=root, check=True, timeout=90)
+                        "--ts", "external", "--cc", cc], cwd=root, check=True, timeout=90)
         answer = subprocess.check_output([root / ("answer" + suffix)], cwd=root, timeout=60)
         assert answer.strip() == b"42", answer
+        if bundled:
+            env = {**os.environ, "PATH": "", "WHALE_TYPESCRIPT": "missing"}
+            stage = root / "in-memory"
+            stage.mkdir()
+            caller = stage / ("caller" + suffix)
+            subprocess.run([cc, "-std=c11", "-I", devel / "include", "tests/aot/embed.c",
+                            lib / "libwhalejs-aot.a", "-o", caller, *flags], check=True)
+            image = subprocess.check_output([caller], cwd=stage, env=env, timeout=60)
+            assert list(stage.iterdir()) == [caller]
+            caller.unlink()
+            app = stage / ("program" + suffix)
+            app.write_bytes(image)
+            app.chmod(0o755)
+            check_machine(app, plat, arch)
+            assert subprocess.check_output([app], cwd=stage, env=env, timeout=60).strip() == b"42 7x"
+            source.write_text("function inc(n: number) { return n + 1 } console.log(inc(42))")
+            subprocess.run([devel / "bin" / ("whalec" + suffix), source],
+                           cwd=root, env=env, check=True, timeout=90)
+            source.unlink()
+            answer = subprocess.check_output([root / ("answer" + suffix)], cwd=root,
+                                             env=env, timeout=60)
+            assert answer.strip() == b"43", answer
 
 
 if __name__ == "__main__":

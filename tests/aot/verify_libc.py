@@ -12,19 +12,16 @@ def run(*args):
 def build_musl(lib):
     # Keep the host build intact. The target only needs the offline runtime.
     lib.mkdir()
-    for archive, sources in (
-        ("libwhalejs.a", ("quickjs", "whale_jit", "dtoa", "libregexp",
-                          "libunicode", "quickjs-libc")),
-        ("libwhalejs-aot.a", ("whale_aot",)),
-    ):
-        objects = []
-        for name in sources:
-            obj = lib / (name + ".o")
-            run("musl-gcc", "-std=c11", "-O1", "-D_GNU_SOURCE", "-DWHALE_JIT_OFF",
-                "-Isrc", "-Isrc/tcc", "-Ithirdparty/tcc-runtime",
-                "-c", f"src/{name}.c", "-o", obj)
-            objects.append(obj)
-        run("ar", "rcs", lib / archive, *objects)
+    objects = []
+    for name in ("whale_aot", "quickjs", "whale_jit", "dtoa", "libregexp",
+                 "libunicode", "quickjs-libc"):
+        obj = lib / (name + ".o")
+        run("musl-gcc", "-std=c11", "-O1", "-D_GNU_SOURCE", "-DWHALE_JIT_OFF",
+            "-DWHALE_AOT_ENABLED",
+            "-Isrc", "-Isrc/tcc", "-Ithirdparty/tcc-runtime",
+            "-c", f"src/{name}.c", "-o", obj)
+        objects.append(obj)
+    run("ar", "rcs", lib / "libwhalejs-aot.a", *objects)
 
 
 def check_program(exe, loader):
@@ -69,7 +66,7 @@ def verify(bin_dir, work):
         # The object contains no CRT. Select the ABI at the final link.
         exe = work / (name + "-tinycc")
         inputs = (host, app.with_suffix(".o"), lib / "libwhalejs-aot.a",
-                  lib / "libwhalejs.a", "-lm", "-lpthread", "-ldl")
+                  "-lm", "-lpthread", "-ldl")
         run(cc, "-std=c11", "-no-pie", *inputs, "-o", exe)
         check_program(exe, loader)
         if name == "musl":

@@ -41,16 +41,18 @@ ST_DATA TokenSym **table_ident;
 /* ------------------------------------------------------------------------- */
 
 static TokenSym *hash_ident[TOK_HASH_SIZE];
-static char token_buf[STRING_MAX_SIZE + 1];
 static CString cstr_buf;
+static unsigned char isidnum_table[256 - CH_EOF];
+#ifndef WHALE_TCC_JIT_ONLY
+static char token_buf[STRING_MAX_SIZE + 1];
 static CString macro_equal_buf;
 static TokenString tokstr_buf;
-static unsigned char isidnum_table[256 - CH_EOF];
 static int pp_debug_tok, pp_debug_symv;
 static int pp_once;
 static int pp_expr;
 static int pp_counter;
 static void tok_print(const char *msg, const int *str);
+#endif
 
 static struct TinyAlloc *toksym_alloc;
 static struct TinyAlloc *tokstr_alloc;
@@ -584,6 +586,7 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
     return cstr_buf.data;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 /* return the current character, handling end of block if necessary
    (but not stray) */
 ST_FUNC int handle_eob(void)
@@ -825,6 +828,8 @@ ST_FUNC uint8_t *parse_comment(uint8_t *p)
     return p;
 }
 
+#endif
+
 ST_FUNC int set_idnum(int c, int val)
 {
     int prev = isidnum_table[c - CH_EOF];
@@ -832,6 +837,7 @@ ST_FUNC int set_idnum(int c, int val)
     return prev;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 #define cinp minp
 
 static inline void skip_spaces(void)
@@ -1005,6 +1011,8 @@ _default:
  the_end: ;
     file->buf_ptr = p;
 }
+
+#endif
 
 #if 0
 /* return the number of additional 'ints' necessary to store the
@@ -1280,6 +1288,7 @@ static inline void TOK_GET(int *t, const int **pp, CValue *cv)
     *pp = p;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 static int macro_is_equal(const int *a, const int *b)
 {
     CValue cv;
@@ -1355,6 +1364,8 @@ ST_FUNC void free_defines(Sym *b)
     }
 }
 
+#endif
+
 /* label lookup */
 ST_FUNC Sym *label_find(int v)
 {
@@ -1409,6 +1420,7 @@ ST_FUNC void label_pop(Sym **ptop, Sym *slast, int keep)
         *ptop = slast;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 /* fake the nth "#if defined test_..." for tcc -dt -run */
 static void maybe_run_test(TCCState *s)
 {
@@ -2969,13 +2981,11 @@ keep_tok_flags:
 #endif
 }
 
-/* WhaleJS: when the JIT drives the compiler, tokens come from our own stream
-   instead of the lexer - that is what removes the C-source/header dependency.
-   The hook replaces only the real-lexer call, so a macro string left behind by
-   unget_tok() (used by is_label() and friends) still gets consumed first:
-   otherwise the pushed-back token would be dropped and the stream would slip. */
+#else
+/* Always consume pushed-back tokens before advancing the engine's stream. */
 extern _Thread_local int whale_tok_active;
 extern void whale_next_token(void);
+#endif
 
 /* return next token without macro substitution. Can read input from
    macro_ptr buffer */
@@ -2991,10 +3001,14 @@ static void next_nomacro_spc(void)
                 goto redo;
             }
         }
-    } else if (whale_tok_active) {
-        whale_next_token();
     } else {
+#ifdef WHALE_TCC_JIT_ONLY
+        if (!whale_tok_active)
+            tcc_error("no active WhaleJS token stream");
+        whale_next_token();
+#else
         next_nomacro1();
+#endif
     }
     //printf("token = %s\n", get_tok_str(tok, &tokc));
 }
@@ -3007,6 +3021,7 @@ ST_FUNC void next_nomacro(void)
 }
  
 
+#ifndef WHALE_TCC_JIT_ONLY
 static void macro_subst(
     TokenString *tok_str,
     Sym **nested_list,
@@ -3537,6 +3552,8 @@ no_subst:
     }
 }
 
+#endif
+
 /* return next token with macro substitution */
 ST_FUNC void next(void)
 {
@@ -3555,7 +3572,9 @@ ST_FUNC void next(void)
             end_macro();
             goto redo;
         }
-    } else if (tok >= TOK_IDENT && (parse_flags & PARSE_FLAG_PREPROCESS)) {
+    }
+#ifndef WHALE_TCC_JIT_ONLY
+    else if (tok >= TOK_IDENT && (parse_flags & PARSE_FLAG_PREPROCESS)) {
         Sym *s;
         /* if reading from file, try to substitute macros */
         s = define_find(tok);
@@ -3576,6 +3595,7 @@ ST_FUNC void next(void)
         if (parse_flags & PARSE_FLAG_TOK_STR)
             parse_string((char *)tokc.str.data, tokc.str.size - 1);
     }
+#endif
 }
 
 /* push back current token and set current token to 'last_tok'. Only
@@ -3592,16 +3612,15 @@ ST_INLN void unget_tok(int last_tok)
 
 ST_FUNC void preprocess_start(TCCState *s1, int is_asm)
 {
-    CString cstr;
-    int i;
-
     s1->include_stack_ptr = s1->include_stack;
     s1->ifdef_stack_ptr = s1->ifdef_stack;
     file->ifdef_stack_ptr = s1->ifdef_stack_ptr;
+#ifndef WHALE_TCC_JIT_ONLY
     pp_expr = 0;
     pp_counter = 0;
     pp_debug_tok = pp_debug_symv = 0;
     pp_once++;
+#endif
     pvtop = vtop = vstack - 1;
     s1->pack_stack[0] = 0;
     s1->pack_stack_ptr = s1->pack_stack;
@@ -3609,6 +3628,9 @@ ST_FUNC void preprocess_start(TCCState *s1, int is_asm)
     set_idnum('$', s1->dollars_in_identifiers ? IS_ID : 0);
     set_idnum('.', is_asm ? IS_ID : 0);
 
+#ifndef WHALE_TCC_JIT_ONLY
+    CString cstr;
+    int i;
     cstr_new(&cstr);
     cstr_cat(&cstr, "\"", -1);
     cstr_cat(&cstr, file->filename, -1);
@@ -3630,6 +3652,7 @@ ST_FUNC void preprocess_start(TCCState *s1, int is_asm)
 
     if (is_asm)
         tcc_define_symbol(s1, "__ASSEMBLER__", NULL);
+#endif
 
     parse_flags = is_asm ? PARSE_FLAG_ASM_FILE : 0;
     tok_flags = TOK_FLAG_BOL | TOK_FLAG_BOF;
@@ -3671,8 +3694,10 @@ ST_FUNC void tccpp_new(TCCState *s)
     memset(hash_ident, 0, TOK_HASH_SIZE * sizeof(TokenSym *));
     cstr_new(&cstr_buf);
     cstr_realloc(&cstr_buf, STRING_MAX_SIZE);
+#ifndef WHALE_TCC_JIT_ONLY
     tok_str_new(&tokstr_buf);
     tok_str_realloc(&tokstr_buf, TOKSTR_MAX_SIZE);
+#endif
     
     tok_ident = TOK_IDENT;
     p = tcc_keywords;
@@ -3693,7 +3718,9 @@ ST_FUNC void tccpp_delete(TCCState *s)
     int i, n;
 
     /* free -D and compiler defines */
+#ifndef WHALE_TCC_JIT_ONLY
     free_defines(NULL);
+#endif
 
     /* free tokens */
     n = tok_ident - TOK_IDENT;
@@ -3705,8 +3732,10 @@ ST_FUNC void tccpp_delete(TCCState *s)
     /* free static buffers */
     cstr_free(&tokcstr);
     cstr_free(&cstr_buf);
+#ifndef WHALE_TCC_JIT_ONLY
     cstr_free(&macro_equal_buf);
     tok_str_free_str(tokstr_buf.str);
+#endif
 
     /* free allocators */
     tal_delete(toksym_alloc);
@@ -3718,6 +3747,7 @@ ST_FUNC void tccpp_delete(TCCState *s)
 }
 
 /* ------------------------------------------------------------------------- */
+#ifndef WHALE_TCC_JIT_ONLY
 /* tcc -E [-P[1]] [-dD} support */
 
 static void tok_print(const char *msg, const int *str)
@@ -3911,5 +3941,6 @@ ST_FUNC int tcc_preprocess(TCCState *s1)
     }
     return 0;
 }
+#endif
 
 /* ------------------------------------------------------------------------- */

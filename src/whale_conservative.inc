@@ -1,3 +1,35 @@
+/* Guard recursive inlining without calling a getter or a proxy. A different
+   closure over the same bytecode is a different function. */
+static bool whale_self_matches(JSFunctionBytecode *b, JSObject *fn)
+{
+    JSContext *ctx = b->realm;
+    unsigned offset = b->whale_self_guard - 1;
+    unsigned slot;
+    JSValue value;
+    if (b->whale_self_guard <= INT_MAX) {
+        JSProperty *pr;
+        JSShapeProperty *shape;
+        JSAtom name;
+        if (offset + 5 > (unsigned)b->byte_code_len ||
+            b->byte_code_buf[offset] != (b->whale_native_only ? 1 : OP_get_var))
+            return false;
+        name = get_u32(b->byte_code_buf + offset + 1);
+        shape = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->global_var_obj), name);
+        if (!shape)
+            shape = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->global_obj), name);
+        if (!shape || (shape->flags & JS_PROP_TMASK))
+            return false;
+        value = pr->u.value;
+    } else {
+        slot = ~b->whale_self_guard;
+        if (slot >= b->closure_var_count || !fn->u.func.var_refs ||
+            !fn->u.func.var_refs[slot])
+            return false;
+        value = *fn->u.func.var_refs[slot]->pvalue;
+    }
+    return JS_IsObject(value) && JS_VALUE_GET_OBJ(value) == fn;
+}
+
 /* Included in quickjs.c. The C entry borrows the engine's real frame.
    Its instruction addresses are source positions for exceptions, relocated
    atoms and resumptions. Native control flow is emitted by the compiler. */
@@ -20,6 +52,8 @@ enum {
     WHALE_SAFE_DONE,
     WHALE_SAFE_SUSPEND,
 };
+
+#include "whale_native.inc"
 
 unsigned whale_safe_position(void *opaque)
 {

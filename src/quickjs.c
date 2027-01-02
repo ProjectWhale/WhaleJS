@@ -48,6 +48,7 @@
 #include "libregexp.h"
 #include "dtoa.h"
 #include "whalejs.h"   /* WhaleJS: JIT/AOT 扩展接口 */
+#include "whale_ts_parser.h"
 #include "whale_dbg.h" /* WhaleJS: 诊断开关（仅调试构建生效） */
 #include "whale_jit.h" /* WhaleJS: JIT codegen 模块（独立编译单元） */
 
@@ -949,6 +950,14 @@ typedef struct WhaleProfSite {
    includes: the loop table crosses the engine/generator boundary, so the struct
    lives in the shared header. */
 
+#ifdef WHALE_AOT_ENABLED
+#define whale_is_native(b) ((b)->whale_native_only)
+#define whale_has_body(b) ((b)->whale_safe != NULL)
+#else
+#define whale_is_native(b) false
+#define whale_has_body(b) false
+#endif
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -991,8 +1000,12 @@ typedef struct JSFunctionBytecode {
     uint32_t whale_arg_hints;  /* four bits per argument, low nibble first */
     int whale_local_count;
     JSWhaleLocalInfo *whale_locals;
+#ifdef WHALE_AOT_ENABLED
     JSWhaleNumericFn whale_aot;
     JSWhaleConservativeFn whale_safe;
+    unsigned whale_self_guard;
+    bool whale_native_only;
+#endif
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
     uint8_t whale_needs_interpreter;
@@ -4096,6 +4109,7 @@ static void whale_function_info(JSFunctionBytecode *b, JSWhaleFuncInfo *info)
     info->loop_count = b->whale_loop_count;
     info->stack_level = b->whale_stack_level;
     info->stack_level_len = b->whale_stack_level_len;
+    info->native_only = whale_is_native(b);
     info->prefer_gcc = b->whale_jit_gcc;
     info->local_types = b->whale_locals;
     info->local_type_count = b->whale_local_count;
@@ -4118,8 +4132,10 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
     if (!JS_IsFunction(ctx, v))
         return 0;
     p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return 0;
     b = p->u.func.function_bytecode;
-    if (!b)
+    if (!b || whale_is_native(b))
         return 0;
     memset(out, 0, sizeof(*out));
     out->byte_code = b->byte_code_buf;
@@ -4894,7 +4910,7 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return 0;
     b = p->u.func.function_bytecode;
-    if (!b || !b->byte_code_buf)
+    if (!b || whale_is_native(b) || !b->byte_code_buf)
         return 0;
     memset(out, 0, sizeof(*out));
     /* `p` (the function in the closure slot) and `fp` (the one being compiled)
@@ -10166,7 +10182,6 @@ typedef struct WhaleWalk {
     const JSWhaleTypeHint *hints;
     size_t count;
     int matches;
-    JSWhaleFunctionVisitor visit;
     JSWhaleAOTVisitor visit_aot;
     WhaleLocalRow *locals;
     int local_count;
@@ -10179,6 +10194,8 @@ typedef struct WhaleWalk {
    The atoms are borrowed from the parent during this walk only. */
 static void whale_child_names(JSFunctionBytecode *b, JSAtom *names)
 {
+    if (whale_is_native(b))
+        return;
     const uint8_t *pc = b->byte_code_buf;
     int len = b->byte_code_len;
     for (int pos = 0; pos < len;) {
@@ -10218,17 +10235,15 @@ static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
             row->target = b;
         }
     }
-    if (walk->visit_aot || (walk->visit && !root)) {
+#ifdef WHALE_AOT_ENABLED
+    if (walk->visit_aot) {
         JSWhaleFuncInfo info;
         whale_function_info(b, &info);
-        if (walk->visit_aot) {
-            if (walk->visit_aot(walk->opaque, ctx, &info, b->whale_arg_hints,
-                                &b->whale_aot, &b->whale_safe) < 0)
-                return -1;
-        } else if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
-                               &b->whale_aot) < 0)
+        if (walk->visit_aot(walk->opaque, ctx, &info, b->whale_arg_hints,
+                            &b->whale_aot, &b->whale_safe, &b->whale_self_guard) < 0)
             return -1;
     }
+#endif
     if (walk->count && owner && !b->whale_jit_tried) {
         const char *name = JS_AtomToCString(ctx, owner);
         uint32_t packed = 0;
@@ -10280,20 +10295,14 @@ static int whale_visit_compiled(JSContext *ctx, JSValueConst code, WhaleWalk *wa
         code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
     JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
         ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
-    if (!b || !(walk->visit || walk->visit_aot || walk->locals)) {
+    if (!b || !(walk->visit_aot || walk->locals)) {
         JS_ThrowTypeError(ctx, "expected compiled code and visitor");
         return -1;
     }
     return whale_walk_functions(ctx, b, walk, true, JS_ATOM_NULL);
 }
 
-int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
-                           JSWhaleFunctionVisitor visit, void *opaque)
-{
-    WhaleWalk walk = { .visit = visit, .opaque = opaque };
-    return whale_visit_compiled(ctx, code, &walk);
-}
-
+#ifdef WHALE_AOT_ENABLED
 int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst code,
                               JSWhaleAOTVisitor visit, void *opaque)
 {
@@ -10301,6 +10310,7 @@ int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst code,
     return whale_visit_compiled(ctx, code, &walk);
 }
 
+#endif
 int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
                            const JSWhaleTypeHint *hints, size_t count)
 {
@@ -24057,8 +24067,10 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+#ifdef WHALE_AOT_ENABLED
 #include "whale_conservative.inc"
 
+#endif
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -24115,6 +24127,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf = &s->frame;
             p = JS_VALUE_GET_OBJ(sf->cur_func);
             b = p->u.func.function_bytecode;
+            if (unlikely(whale_is_native(b) && !whale_has_body(b)))
+                return JS_ThrowInternalError(caller_ctx, "missing resumable AOT body");
             ctx = b->realm;
             var_refs = p->u.func.var_refs;
             local_buf = arg_buf = sf->arg_buf;
@@ -24146,6 +24160,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     }
     b = p->u.func.function_bytecode;
 
+    if (unlikely(whale_is_native(b) && !whale_has_body(b)))
+        return JS_ThrowInternalError(caller_ctx, "missing native AOT body");
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
     } else {
@@ -24176,7 +24192,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        a few lines below - "is this the first call of an eager candidate?" - and
        the two agree, which is what makes the reservation line up with the
        compile. */
-    whale_eager_here = (!b->whale_safe && !b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
+    whale_eager_here = (!whale_has_body(b) && !b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
     /* Every compiled entry of this function may park objects in frame slots.
        whale_needs_obj is sticky (set by any compile, never cleared) and a frame
@@ -24192,9 +24208,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
+#ifdef WHALE_AOT_ENABLED
     /* Offline leaves have no frame, side effects or escaping values.
        A type mismatch must run the original JS, including string addition. */
-    if (unlikely(b->whale_aot) &&
+    if (unlikely(b->whale_aot) && !rt->interrupt_handler &&
+        (!b->whale_self_guard || (!js_check_stack_overflow(rt, 128 * 1024) &&
+                                   whale_self_matches(b, p))) &&
         argc == b->arg_count && argc <= 8 && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
         double numbers[8];
         int deopt = 0;
@@ -24204,8 +24223,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             double value = b->whale_aot(numbers, &deopt);
             if (!deopt)
                 return JS_NewFloat64(b->realm, value);
+            if (deopt == -1)
+                return JS_UNDEFINED;
+            if (deopt == -2)
+                return JS_NewBool(b->realm, value != 0);
         }
     }
+#endif
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     arg_buf = (JSValue *)argv;
@@ -24302,7 +24326,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
-    if (unlikely(b->whale_safe))
+    if (unlikely(whale_has_body(b)))
         goto restart;
     whale_jit_ready = !whale_on_call(ctx, b, arg_buf, whale_argc);
     /* A compile (or version re-JIT) on this very call can turn whale_needs_obj
@@ -24520,6 +24544,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
 
  restart:
+#ifdef WHALE_AOT_ENABLED
     if (unlikely(b->whale_safe)) {
         WhaleSafeFrame frame = {
             caller_ctx, ctx, b, sf, var_refs, stack_buf, arg_buf, var_buf,
@@ -24535,6 +24560,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             goto done_generator;
         goto done;
     }
+#endif
     for(;;) {
         int call_argc;
         JSValue *call_argv;
@@ -26089,6 +26115,8 @@ typedef struct JSToken {
 
 typedef struct JSParseState {
     JSContext *ctx;
+    const WhaleTypeParser *types; /* optional, local to this compilation */
+    const uint8_t *conditional_start; /* distinguish a ternary ':' from an arrow result */
     int last_line_num;  /* line number of last token */
     int last_col_num;   /* column number of last token */
     int line_num;       /* line number of current offset */
@@ -26142,8 +26170,10 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
+#if defined(WHALE_AOT_ENABLED) && !defined(WHALE_AOT_RUNTIME_ONLY)
 #include "whale_conservative_emit.inc"
 
+#endif
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
     switch(token->val) {
@@ -28040,6 +28070,25 @@ static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
     return -1;
 }
 
+/* Only the TS entry point installs a visitor. Advance using the normal
+   tokenizer so line numbers, ASI and token ownership stay consistent. */
+static int js_visit_type(JSParseState *s, WhaleTypeEvent event, const uint8_t *start)
+{
+    const char *pos = (const char *)s->token.ptr, *end = pos;
+    if (s->types->visit(s->types->opaque, event, (const char *)start,
+                        &end, s->cur_func->scope_level) < 0)
+        return -1;
+    if (pos == end)
+        return 0;
+    while ((const char *)s->token.ptr < end) {
+        if (s->token.val == TOK_EOF || (const char *)s->buf_ptr > end)
+            return js_parse_error(s, "invalid type boundary");
+        if (next_token(s))
+            return -1;
+    }
+    return 1;
+}
+
 static int push_scope(JSParseState *s) {
     if (s->cur_func) {
         JSFunctionDef *fd = s->cur_func;
@@ -28093,6 +28142,8 @@ static void pop_scope(JSParseState *s) {
         /* disable scoped variables */
         JSFunctionDef *fd = s->cur_func;
         int scope = fd->scope_level;
+        if (s->types)
+            js_visit_type(s, WTS_LEAVE_SCOPE, NULL);
         emit_op(s, OP_leave_scope);
         emit_u16(s, scope);
         fd->scope_level = fd->scopes[scope].parent;
@@ -28861,6 +28912,25 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         }
         if (level <= 1) {
             tok = s->token.val;
+            /* Look through a possible arrow result annotation. Do not
+               consume or report a type here: (a) : b is also legal in a
+               conditional. Only the real parameter parse visits types. */
+            if (s->types && no_line_terminator && tok == ':' && !s->got_lf &&
+                pos.ptr != s->conditional_start) {
+                if (next_token(s))
+                    goto done;
+                if (s->token.val == '{') {
+                    int depth = 1;
+                    while (depth) {
+                        if (next_token(s) || s->token.val == TOK_EOF)
+                            goto done;
+                        depth += (s->token.val == '{') - (s->token.val == '}');
+                    }
+                }
+                if (!next_token(s) && s->token.val == TOK_ARROW && !s->got_lf)
+                    tok = TOK_ARROW;
+                break;
+            }
             if (token_is_pseudo_keyword(s, JS_ATOM_of))
                 tok = TOK_OF;
             if (no_line_terminator && s->last_line_num != s->token.line_num)
@@ -29245,6 +29315,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     int class_flags = 0, i, define_class_offset;
     bool is_static, is_private, is_strict_mode;
     const uint8_t *class_start_ptr = s->token.ptr;
+    const uint8_t *class_id = NULL;
     const uint8_t *start_ptr;
     ClassFieldsDef class_fields[2];
 
@@ -29258,6 +29329,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             js_parse_error_reserved_identifier(s);
             goto fail;
         }
+        class_id = s->token.ptr;
         class_name = JS_DupAtom(ctx, s->token.u.ident.atom);
         if (next_token(s))
             goto fail;
@@ -29273,6 +29345,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         class_var_name = JS_DupAtom(ctx, class_var_name);
     }
 
+    if (s->types && js_visit_type(s, WTS_CLASS, is_class_expr ? NULL : class_id) < 0)
+        goto fail;
     push_scope(s);
 
     if (s->token.val == TOK_EXTENDS) {
@@ -29476,6 +29550,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             JSAtom field_var_name = JS_ATOM_NULL;
 
             /* class field */
+            if (s->types && js_visit_type(s, WTS_FIELD, is_static || is_private ? NULL : start_ptr) < 0)
+                goto fail;
 
             /* XXX: spec: not consistent with method name checks */
             if (name == JS_ATOM_constructor || name == JS_ATOM_prototype) {
@@ -29589,6 +29665,9 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             if (is_private) {
                 class_fields[is_static].need_brand = true;
             }
+            if (s->types && prop_type == PROP_TYPE_IDENT && !is_static && !is_private &&
+                js_visit_type(s, WTS_METHOD, start_ptr) < 0)
+                goto fail;
             if (js_parse_function_decl2(s, func_type, func_kind, JS_ATOM_NULL,
                                         start_ptr,
                                         s->token.line_num,
@@ -29636,6 +29715,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         goto fail;
     }
 
+    if (s->types && js_visit_type(s, WTS_END_CLASS, NULL) < 0)
+        goto fail;
     if (!ctor_fd) {
         if (js_parse_class_default_ctor(s, class_flags & JS_DEFINE_CLASS_HAS_HERITAGE, &ctor_fd))
             goto fail;
@@ -31878,8 +31959,12 @@ static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
             return -1;
         label1 = emit_goto(s, OP_if_false, -1);
 
+        const uint8_t *saved_conditional = s->conditional_start;
+        if (s->types)
+            s->conditional_start = s->token.ptr;
         if (js_parse_assign_expr(s))
             return -1;
+        s->conditional_start = saved_conditional;
         if (js_parse_expect(s, ':'))
             return -1;
 
@@ -32518,6 +32603,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 
     for (;;) {
         if (s->token.val == TOK_IDENT) {
+            const uint8_t *id = s->token.ptr;
             if (s->token.u.ident.is_reserved) {
                 return js_parse_error_reserved_identifier(s);
             }
@@ -32529,6 +32615,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
             }
             int using_method_idx = -1;
             if (next_token(s))
+                goto var_error;
+            if (s->types && js_visit_type(s, tok == TOK_CONST ? WTS_CONST : WTS_VARIABLE, id) < 0)
                 goto var_error;
             if (js_define_var(s, name, tok))
                 goto var_error;
@@ -32819,6 +32907,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             var_name = JS_ATOM_NULL;
         } else {
             bool init;
+            const uint8_t *id = s->token.ptr;
             var_name = JS_DupAtom(ctx, s->token.u.ident.atom);
             if (var_name == JS_ATOM_let &&
                 (tok == TOK_LET || tok == TOK_CONST || tok == TOK_USING)) {
@@ -32829,7 +32918,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                 JS_FreeAtom(s->ctx, var_name);
                 return -1;
             }
-            if (js_define_var(s, var_name, tok)) {
+            if ((s->types && js_visit_type(s, tok == TOK_CONST ? WTS_CONST : WTS_VARIABLE, id) < 0) ||
+                js_define_var(s, var_name, tok)) {
                 JS_FreeAtom(s->ctx, var_name);
                 return -1;
             }
@@ -33071,6 +33161,16 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     JSContext *ctx = s->ctx;
     JSAtom label_name;
     int tok;
+    const uint8_t *expr_start;
+
+    if (s->types && (decl_mask & DECL_MASK_OTHER) &&
+        (s->token.val == TOK_INTERFACE || token_is_pseudo_keyword(s, JS_ATOM_interface) ||
+         (s->token.val == TOK_IDENT && s->buf_ptr - s->token.ptr == 4 &&
+          !memcmp(s->token.ptr, "type", 4)))) {
+        int ret = js_visit_type(s, WTS_ALIAS, s->token.ptr);
+        if (ret)
+            return ret < 0 ? -1 : 0;
+    }
 
     /* specific label handling */
     /* XXX: support multiple labels on loop statements */
@@ -33133,10 +33233,15 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         if (next_token(s))
             goto fail;
         if (s->token.val != ';' && s->token.val != '}' && !s->got_lf) {
+            expr_start = s->token.ptr;
             if (js_parse_expr(s))
+                goto fail;
+            if (s->types && js_visit_type(s, WTS_RETURN, expr_start) < 0)
                 goto fail;
             emit_return(s, true);
         } else {
+            if (s->types && js_visit_type(s, WTS_RETURN, NULL) < 0)
+                goto fail;
             emit_return(s, false);
         }
         if (js_parse_expect_semi(s))
@@ -33954,7 +34059,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     default:
     hasexpr:
         emit_source_loc(s);
+        expr_start = s->token.ptr;
         if (js_parse_expr(s))
+            goto fail;
+        if (s->types && js_visit_type(s, WTS_EXPRESSION, expr_start) < 0)
             goto fail;
         if (s->cur_func->eval_ret_idx >= 0) {
             /* store the expression value so that it can be returned
@@ -36615,6 +36723,13 @@ static __exception int js_parse_source_element(JSParseState *s)
 {
     JSFunctionDef *fd = s->cur_func;
     int tok;
+
+    /* Request a fresh module parse at the first static import/export.
+       import() is also valid in a script and keeps script semantics. */
+    if (s->types && fd->is_eval && !fd->module &&
+        (s->token.val == TOK_EXPORT ||
+         (s->token.val == TOK_IMPORT && peek_token(s, false) != '(')))
+        return js_visit_type(s, WTS_MODULE, NULL);
 
     if (s->token.val == TOK_FUNCTION ||
         (token_is_pseudo_keyword(s, JS_ATOM_async) &&
@@ -40937,7 +41052,15 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     /* the memo table holds only numbers, so it is just storage to release */
     whale_memo_discard(rt, b);
 
-    if (b->byte_code_buf)
+    if (whale_is_native(b)) {
+        /* Sparse location map. Only the four bytes after a mark own an atom. */
+        for (int pos = 0; pos < b->byte_code_len; pos++) {
+            if (b->byte_code_buf[pos]) {
+                JS_FreeAtomRT(rt, get_u32(b->byte_code_buf + pos + 1));
+                pos += 4;
+            }
+        }
+    } else if (b->byte_code_buf)
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
 
     if (b->vardefs) {
@@ -41171,6 +41294,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     int func_idx, lexical_func_idx = -1;
     bool has_opt_arg;
     bool create_func_var = false;
+    const uint8_t *function_id = NULL;
 
     is_expr = (func_type != JS_PARSE_FUNC_STATEMENT &&
                func_type != JS_PARSE_FUNC_VAR);
@@ -41209,6 +41333,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             (((s->token.val == TOK_YIELD && !fd->is_strict_mode) ||
              (s->token.val == TOK_AWAIT && !s->is_module)) &&
              func_type == JS_PARSE_FUNC_EXPR)) {
+            function_id = s->token.ptr;
             func_name = JS_DupAtom(ctx, s->token.u.ident.atom);
             if (next_token(s)) {
                 JS_FreeAtom(ctx, func_name);
@@ -41275,6 +41400,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 
+    if (s->types && js_visit_type(s, is_expr ? WTS_EXPRESSION_FUNCTION : WTS_FUNCTION,
+                                  function_id) < 0) {
+        JS_FreeAtom(ctx, func_name);
+        return -1;
+    }
     fd = js_new_function_def(ctx, fd, false, is_expr, s->filename,
                              function_line_num, function_col_num);
     if (!fd) {
@@ -41345,6 +41475,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         name = s->token.u.ident.atom;
         if (add_arg(ctx, fd, name) < 0)
             goto fail;
+        if (s->types && js_visit_type(s, WTS_PARAMETER, s->token.ptr) < 0)
+            goto fail;
         fd->defined_arg_count = 1;
     } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
         if (s->token.val == '(') {
@@ -41392,11 +41524,14 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 has_initializer = js_parse_destructuring_element(s, fd->has_parameter_expressions ? TOK_LET : TOK_VAR, true, true, -1, true, false);
                 if (has_initializer < 0)
                     goto fail;
+                if (s->types && js_visit_type(s, WTS_PATTERN, NULL) < 0)
+                    goto fail;
                 if (has_initializer)
                     has_opt_arg = true;
                 if (!has_opt_arg)
                     fd->defined_arg_count++;
             } else if (s->token.val == TOK_IDENT) {
+                const uint8_t *id = s->token.ptr;
                 if (s->token.u.ident.is_reserved) {
                     js_parse_error_reserved_identifier(s);
                     goto fail;
@@ -41417,6 +41552,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 if (idx < 0)
                     goto fail;
                 if (next_token(s))
+                    goto fail;
+                if (s->types && js_visit_type(s, WTS_PARAMETER, id) < 0)
                     goto fail;
                 if (rest) {
                     emit_op(s, OP_rest);
@@ -41529,6 +41666,9 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (next_token(s))
         goto fail;
 
+    if (s->types && js_visit_type(s, WTS_RESULT, NULL) < 0)
+        goto fail;
+
     /* generator function: yield after the parameters are evaluated */
     if (func_kind == JS_FUNC_GENERATOR ||
         func_kind == JS_FUNC_ASYNC_GENERATOR)
@@ -41545,10 +41685,13 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             goto fail;
 
         if (s->token.val != '{') {
+            const uint8_t *expr_start = s->token.ptr;
             if (js_parse_function_check_names(s, fd, func_name))
                 goto fail;
 
             if (js_parse_assign_expr(s))
+                goto fail;
+            if (s->types && js_visit_type(s, WTS_RETURN, expr_start) < 0)
                 goto fail;
 
             if (func_kind != JS_FUNC_NORMAL)
@@ -41635,6 +41778,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 done:
+    if (s->types && js_visit_type(s, WTS_END_FUNCTION, NULL) < 0)
+        goto fail;
     s->cur_func = fd->parent;
 
     /* Reparse identifiers after the function is terminated so that
@@ -41925,9 +42070,10 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
-static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+static JSValue js_eval_parse(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
-                                 const char *filename, int line, int flags, int scope_idx)
+                                 const char *filename, int line, int flags, int scope_idx,
+                                 const WhaleTypeParser *types)
 {
     JSParseState s1, *s = &s1;
     int err, eval_type;
@@ -41940,6 +42086,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
+    s->types = types;
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
@@ -42019,9 +42166,13 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
-    /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
+        if (types) {
+            /* Syntax checking must not invoke the host's module loader. */
+            js_free_module_def(ctx, m);
+            return JS_UNDEFINED;
+        }
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
@@ -42037,6 +42188,23 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m)
         js_free_module_def(ctx, m);
     return JS_EXCEPTION;
+}
+
+static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+                                 const char *input, size_t input_len,
+                                 const char *filename, int line, int flags, int scope_idx)
+{
+    return js_eval_parse(ctx, this_obj, input, input_len, filename, line,
+                         flags, scope_idx, NULL);
+}
+
+int JS_WhaleParseTypes(JSContext *ctx, const char *input, size_t len,
+                       const WhaleTypeParser *parser, int eval_type)
+{
+    JSValue result = js_eval_parse(ctx, JS_UNDEFINED, input, len, "<simple.ts>", 1,
+                                   eval_type | JS_EVAL_FLAG_COMPILE_ONLY, -1, parser);
+    JS_FreeValue(ctx, result);
+    return JS_IsException(result) ? -1 : 0;
 }
 
 #endif // QJS_DISABLE_PARSER
@@ -42278,10 +42446,12 @@ typedef enum BCTagEnum {
 } BCTagEnum;
 
 #define BC_VERSION 28
+#define WHALE_METADATA_VERSION (BC_VERSION | 128)
 
 typedef struct BCWriterState {
     JSContext *ctx;
     DynBuf dbuf;
+    bool native_only;
     bool allow_bytecode;
     bool allow_sab;
     bool allow_reference;
@@ -42462,6 +42632,30 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
     uint32_t val;
 
     bc_len = b->byte_code_len;
+#ifdef WHALE_AOT_ENABLED
+    if (whale_is_native(b)) {
+        JS_ThrowTypeError(s->ctx, "cannot serialize native code as bytecode");
+        return -1;
+    }
+    if (s->native_only) {
+        /* Preserve only the offset of each relocatable atom. All other
+           operands and every branch are already present in generated C. */
+        for (pos = 0; pos < bc_len; pos += len) {
+            op = b->byte_code_buf[pos];
+            len = short_opcode_info(op).size;
+            switch (short_opcode_info(op).fmt) {
+            case OP_FMT_atom: case OP_FMT_atom_u8: case OP_FMT_atom_u16:
+            case OP_FMT_atom_label_u8: case OP_FMT_atom_label_u16:
+                bc_put_leb128(s, pos + 1);
+                if (bc_put_atom(s, get_u32(b->byte_code_buf + pos + 1)))
+                    return -1;
+                break;
+            }
+        }
+        bc_put_leb128(s, 0);
+        return 0;
+    }
+#endif
     bc_buf = js_malloc(s->ctx, bc_len);
     if (!bc_buf)
         return -1;
@@ -43014,7 +43208,7 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
 
     dbuf1 = s->dbuf;
     js_dbuf_init(s->ctx, &s->dbuf);
-    bc_put_u8(s, BC_VERSION);
+    bc_put_u8(s, s->native_only ? WHALE_METADATA_VERSION : BC_VERSION);
     bc_put_u32(s, 0); // checksum, filled in after serialization
 
     bc_put_leb128(s, s->idx_to_atom_count);
@@ -43064,6 +43258,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
     s->allow_bytecode = ((flags & JS_WRITE_OBJ_BYTECODE) != 0);
+#ifdef WHALE_AOT_ENABLED
+    s->native_only = (flags & JS_WHALE_NATIVE_METADATA) != 0;
+#endif
     s->allow_sab = ((flags & JS_WRITE_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
@@ -43116,6 +43313,7 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 
 typedef struct BCReaderState {
     JSContext *ctx;
+    bool native_only;
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
     uint32_t idx_to_atom_count;
@@ -43373,6 +43571,29 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     uint32_t idx;
 
     bc_buf = (uint8_t*)b + byte_code_offset;
+#ifdef WHALE_AOT_ENABLED
+    if (s->native_only) {
+        unsigned end = 0;
+        b->byte_code_buf = bc_buf;
+        b->whale_native_only = true;
+        memset(bc_buf, 0, bc_len);
+        for (;;) {
+            if (bc_get_leb128(s, &idx))
+                return -1;
+            if (!idx)
+                return 0;
+            if (idx <= end || idx > bc_len || bc_len - idx < 4) {
+                JS_ThrowSyntaxError(s->ctx, "invalid native atom offset");
+                return -1;
+            }
+            if (bc_get_atom(s, &atom))
+                return -1;
+            bc_buf[idx - 1] = 1;
+            put_u32(bc_buf + idx, atom);
+            end = idx + 4;
+        }
+    }
+#endif
     if (bc_get_buf(s, bc_buf, bc_len))
         return -1;
     b->byte_code_buf = bc_buf;
@@ -44282,7 +44503,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
     if (bc_get_u8(s, &v8))
         return -1;
-    if (v8 != BC_VERSION) {
+    if (v8 != (s->native_only ? WHALE_METADATA_VERSION : BC_VERSION)) {
         JS_ThrowSyntaxError(s->ctx, "invalid version (%d expected=%d)",
                             v8, BC_VERSION);
         return -1;
@@ -44369,6 +44590,9 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->buf_end = buf + buf_len;
     s->ptr = buf;
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
+#ifdef WHALE_AOT_ENABLED
+    s->native_only = (flags & JS_WHALE_NATIVE_METADATA) != 0;
+#endif
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
     if (s->allow_bytecode)
@@ -69133,7 +69357,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
     uint8_t *pc;   /* not const: sf->cur_pc has to point at it */
     int op;
 
-    if (!stack || !b || pc_off < 0 || pc_off >= b->byte_code_len) {
+    if (!stack || !b || whale_is_native(b) || pc_off < 0 || pc_off >= b->byte_code_len) {
         if (whale_step_dbg_on())
             fprintf(stderr, "[step] no frame/range: pc=%d b=%p stack=%p\n",
                     pc_off, (void *)b, (void *)stack);

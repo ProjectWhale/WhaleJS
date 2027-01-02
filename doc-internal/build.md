@@ -14,9 +14,15 @@ xmake whale_pack
 ## 扩展的构建入口
 
 根目录的 `xmake.lua` 加载 `extensions.lua`。两个静态库均为默认目标，
-各自仅包含本扩展的 C 源文件和公开头文件。单独构建时不依赖另一扩展。
-`whale_ts_test` 和 `whale_aot_test` 分别链接对应扩展和引擎。只有
-`whalec` 同时链接两者，并构建同目录下的三个 TinyCC 交叉工具。
+单独构建时不依赖另一扩展。`whalejs-aot` 直接复用引擎的源文件和编译选项，
+把运行时对象放入同一归档。`whale_ts_test` 链接 TS 扩展和引擎，
+`whale_aot_test` 只链接 AOT 归档。`whalec` 同时链接两个扩展，并构建
+同目录下的三个 TinyCC 交叉工具。Windows 和 Linux 的 x64、ARM64 开发包还
+包含 [whale-link](aot-link.md)，供需要单独处理 C 文件的调用者使用。
+`whalec` 自身和嵌入方都能直接通过 [AOT 扩展](aot-extension.md) 的内存
+接口生成宿主程序和交叉对象，内置编译时无需运行这些工具。构建本机模板
+需要 Python 3 和可运行目标二进制的环境，交叉构建 ARM64 时可用
+`WHALE_TEMPLATE_RUNNER` 指定 QEMU 命令。
 
 ```sh
 xmake build -y whalejs-ts whalejs-aot
@@ -56,15 +62,21 @@ CI 对所有发布目标检查两个压缩包的 CRC、文件清单、可执行�
 从包中取出示例单独运行，分别用开发包的静态库、动态库重新编译嵌入示例。
 再从临时目录调用开发包的 `bin/whalec` 读取 TS，使用 `--cc` 指定本机
 C 编译器，自动查找同一开发包内的 `lib/`，执行生成的程序并核对输出。
+支持内建链接的目标还要清空 PATH、禁用外部 TS、重新编译修改后的输入，
+删除源文件后再验证独立程序的新输出。
 
-Linux RISC-V 任务使用 `gcc-riscv64-linux-gnu` 和 `qemu-user`。无 JIT 目标
-也分成 `*-cross-riscv64-devel.zip` 和 `*-cross-riscv64-preview.zip`。
-测试确认 ELF 机器类型为 RISC-V，在 `qemu-riscv64 -L /usr/riscv64-linux-gnu`
-下运行所有预览程序、静态与动态链接的嵌入示例。该任务没有目标架构的
-Node.js，开发包中的编译工具只检查 CPU 类型，六个原生任务另测 TS 编译。
+Linux RISC-V 和 LoongArch64 在 Debian trixie 中使用交叉 GCC 与 qemu-user。
+两者各有开发包和预览包。测试先检查 ELF 机器编号，再在 QEMU 下运行
+预览程序、静态与动态嵌入示例、引擎与扩展测试。开发包里的目标架构
+`whalec` 通过内置 TS 前端生成 C，调用宿主机的交叉 GCC 链接目标架构
+的 AOT 归档。测试删除源文件后，在空目录下独立运行成品并核对闭包结果。
+LoongArch64 的 xmake 架构名是 `loong64`，工具链前缀是 `loongarch64`。
 
 ```sh
 xmake f -y -p cross -a riscv64 --sdk=/usr --cross=riscv64-linux-gnu- -m release --jit=n
 xmake whale_pack
 python3 tools/check_packages.py cross riscv64 riscv64-linux-gnu-gcc
+xmake f -y -p cross -a loong64 --sdk=/usr --cross=loongarch64-linux-gnu- -m release --jit=n
+xmake whale_pack
+python3 tools/check_packages.py cross loong64 loongarch64-linux-gnu-gcc
 ```

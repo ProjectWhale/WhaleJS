@@ -5,16 +5,14 @@
 #include <stddef.h>
 #include <string.h>
 #include "../whale_jit_lock.h"
+#define WHALE_TCC_JIT_ONLY 1
 #include "libtcc.c"
 
 /* ========================================================================
  * WhaleJS: TinyCC internal interface
  *
- * The whole TinyCC is included above, so this file is one translation unit that
- * has both the compiler and our interface in scope. libtcc.c does not include
- * this file the other way round: xmake cannot see #include dependencies, so the
- * add_files() entry is the only file whose changes trigger a rebuild - and both
- * files change often, so the entry has to be this one.
+ * This translation unit owns TinyCC's native token parser, generator and
+ * in-memory relocator. Each AOT backend has its own private compiler state.
  *
  * This is the route from notes <16>: drive TinyCC's internals directly instead
  * of handing it C source to parse. It skips C parsing and needs no include path
@@ -28,17 +26,8 @@ int JS_WhaleTccProbe(void)
     return (int)(sizeof(__vstack) / sizeof(__vstack[0])) - 1;
 }
 
-/* tcc_add_file() loads an object without going through JS_WhaleCompileTokens,
-   whose epilogue clears runtime_main (see its comment there). Without the
-   same clearing, the next pe_output_file() takes runtime_main as "run a
-   program" and pe_add_runtime() injects __runmain plus the CRT libraries -
-   whose symbols nobody can resolve, failing the compile. The gcc backend
-   calls this after loading its object.
-
-   runtime_main only exists in a native build (TCCState declares it under
-   TCC_IS_NATIVE, because only then can tcc_run() execute the code). A
-   cross-compiling build has no such field and no tcc_run(), so this is a
-   no-op there - the same condition the field itself is declared under. */
+/* Keep the existing JIT interface for callers loading a GCC object.
+   The memory-only PE binder never installs a program entry point. */
 void JS_WhaleTccClearRuntimeMain(TCCState *s)
 {
     JS_WhaleJitLock();
@@ -51,10 +40,7 @@ void JS_WhaleTccClearRuntimeMain(TCCState *s)
     JS_WhaleJitUnlock();
 }
 
-/* The JIT registers every external the generated code references as a host
-   symbol and does not want the CRT libraries linked (no libtcc1-64.a, no
-   msvcrt/kernel32 .def files anywhere): pe_add_runtime() consults s->nostdlib,
-   which only this file can set (TCCState is opaque to whale_jit.c). */
+/* Host callbacks resolve all references made by the JIT. */
 void JS_WhaleTccNoStdLibs(TCCState *s)
 {
     JS_WhaleJitLock();
@@ -76,9 +62,6 @@ void JS_WhaleTccNoStdLibs(TCCState *s)
  *    ptrdiff_type, func_old_type). gen_op()/gv() consult those internally.
  * ---------------------------------------------------------------------- */
 
-/* define_stack snapshot for free_defines() at teardown (see tcc_compile()). */
-static Sym *whale_define_start;
-
 /* Set once the framing below has opened a unit. The longjmp path uses it to
    unwind exactly what was opened - the same asymmetry that made a failed JIT
    unit poison the shared state (see JS_WhaleCompileTokens): a unit that is
@@ -99,7 +82,6 @@ static int whale_ir_unit_open;
         if (setjmp((s)->error_jmp_buf) != 0) {                              \
             (s)->error_set_jmp_enabled = 0;                                 \
             if (whale_ir_unit_open) {                                       \
-                free_defines(whale_define_start);                           \
                 sym_pop(&global_stack, NULL, 0);                            \
                 sym_pop(&local_stack, NULL, 0);                             \
                 preprocess_end((s));                                        \
@@ -111,7 +93,6 @@ static int whale_ir_unit_open;
         }                                                                   \
         (s)->nb_errors = 0;                                                 \
         (s)->error_set_jmp_enabled = 1;                                     \
-        whale_define_start = define_stack;                                  \
         tcc_open_bf((s), (tag), 0);                                         \
         tccelf_begin_file((s));                                             \
         whale_ir_unit_open = 1;                                             \
@@ -139,25 +120,17 @@ static int whale_ir_unit_open;
     do {                                                                    \
         preprocess_end((s));                                                \
         free_inline_functions((s));                                         \
-        free_defines(whale_define_start);                                   \
         sym_pop(&global_stack, NULL, 0);                                    \
         sym_pop(&local_stack, NULL, 0);                                     \
         tccelf_end_file((s));                                               \
         tcc_close();                                                        \
         whale_ir_unit_open = 0;                                             \
-        /* pe_output_file() records the PE entry symbol in runtime_main on   \
-           every relocate; left set, the next relocate would inject an       \
-           unresolvable __runmain. Clear before (so this relocate does not    \
-           inject one) and after (so the state is clean for the next user -   \
-           the field is set again at the end of the relocate). */             \
-        JS_WhaleTccClearRuntimeMain(s);                                     \
         /* tcc_relocate() already made the pages executable: VirtualProtect  \
            on Windows, mprotect elsewhere. The old Windows-only re-protect   \
            that lived here is gone, so the macro builds on every host. */    \
         if (tcc_relocate((s), TCC_RELOCATE_AUTO) >= 0) {                    \
             (out) = tcc_get_symbol((s), (name));                            \
         }                                                                   \
-        JS_WhaleTccClearRuntimeMain(s);                                     \
         (s)->error_set_jmp_enabled = 0;                                     \
     } while (0)
 
@@ -282,74 +255,6 @@ void *JS_WhaleIrCompileAdd2(void)
     if (!JS_WhaleJitCompileEnter())
         return NULL;
     fn = whale_ir_compile_add2_impl();
-    JS_WhaleJitCompileLeave();
-    return fn;
-}
-/* ------------------------------------------------------------------------
- * Control experiment: the SAME function, same name and signature, produced by
- * the working C-source path. Diffing its bytes against the IR version is the
- * fastest way to find what IR emission is missing - and calling both tells us
- * whether the fault is in the code or in the state.
- * ---------------------------------------------------------------------- */
-static void *whale_ir_add2c_impl(void)
-{
-    TCCState *s;
-    void *fn = NULL;
-    const char *src = "double whale_ir_add(double a, double b) { return a + b; }";
-
-    s = tcc_new();
-    if (!s)
-        return NULL;
-    /* self-contained probe: no CRT libraries, no include/library path */
-    s->nostdlib = 1;
-    tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
-
-    if (tcc_compile_string(s, src) < 0)
-        return NULL;
-
-    if (whale_dbg_env("WHALE_IR_DEBUG")) {
-        int i;
-        Section *tsec = NULL;
-        /* find the text section by name without relying on the global */
-        for (i = 0; i < s->nb_sections; i++) {
-            if (s->sections[i]->sh_type == 1 /* SHT_PROGBITS */ &&
-                (s->sections[i]->sh_flags & 0x4) /* SHF_EXECINSTR */) {
-                tsec = s->sections[i];
-                break;
-            }
-        }
-        if (tsec) {
-            int n = tsec->data_offset > 80 ? 80 : (int)tsec->data_offset;
-            fprintf(stderr, "  irC: c-source code %d bytes:", n);
-            for (i = 0; i < n; i++)
-                fprintf(stderr, " %02x", tsec->data[i]);
-            fprintf(stderr, "\n");
-        } else {
-            fprintf(stderr, "  irC: no text section found\n");
-        }
-    }
-
-    /* pe_output_file() records the PE entry symbol in runtime_main on every
-       relocate; left set, the next relocate would inject an unresolvable
-       __runmain. The state is shared with the JIT, so this has to be cleared
-       here too, not only on the token path. */
-    JS_WhaleTccClearRuntimeMain(s);
-    if (tcc_relocate(s, TCC_RELOCATE_AUTO) < 0)
-        return NULL;
-    fn = tcc_get_symbol(s, "whale_ir_add");
-    JS_WhaleTccClearRuntimeMain(s);
-    if (whale_dbg_env("WHALE_IR_DEBUG"))
-        fprintf(stderr, "  irC: entry=%p\n", fn);
-    return fn;
-}
-
-void *JS_WhaleIrAdd2C(void)
-{
-    void *fn;
-
-    if (!JS_WhaleJitCompileEnter())
-        return NULL;
-    fn = whale_ir_add2c_impl();
     JS_WhaleJitCompileLeave();
     return fn;
 }
@@ -862,16 +767,11 @@ static void *whale_tok_compile_add2_impl(void)
     s->nostdlib = 1;
     tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
 
-    /* Guard exactly like JS_WhaleCompileTokens: the lexer must be off before
-       anything defines a builtin macro, and any error must not leave it on.
-       The unit is unwound on this path too: tcc_new() returns the engine's one
-       state, so a probe that left a half-parsed unit behind would poison every
-       later JIT compile in the process. */
+    /* A failed probe must leave the shared JIT state ready for another unit. */
     whale_tok_active = 0;
     if (setjmp(s->error_jmp_buf) != 0) {
         whale_tok_active = 0;
         if (whale_ir_unit_open) {
-            free_defines(whale_define_start);
             sym_pop(&global_stack, NULL, 0);
             sym_pop(&local_stack, NULL, 0);
             global_label_stack = NULL;
@@ -903,26 +803,14 @@ static void *whale_tok_compile_add2_impl(void)
 
     preprocess_end(s);
     free_inline_functions(s);
-    /* Same teardown as JS_WhaleCompileTokens. This matters now that tcc_new()
-       returns the engine's single state: a probe that skipped free_defines left
-       the builtin macros (__BASE_FILE__ and friends) defined, and the next JIT
-       compile warned about redefining them. */
-    free_defines(whale_define_start);
     sym_pop(&global_stack, NULL, 0);
     sym_pop(&local_stack, NULL, 0);
     global_label_stack = NULL;
     local_label_stack = NULL;
     tccelf_end_file(s);
     tcc_close();
-    /* pe_output_file() records the PE entry symbol in runtime_main on every
-       relocate; left set, the next relocate injects an unresolvable __runmain. */
-    JS_WhaleTccClearRuntimeMain(s);
-
     if (tcc_relocate(s, TCC_RELOCATE_AUTO) >= 0)
         fn = tcc_get_symbol(s, "whale_ir_add");
-    /* the field is set again by every relocate, so clear it after this one too:
-       the state is shared with the JIT, which relocates again later */
-    JS_WhaleTccClearRuntimeMain(s);
     s->error_set_jmp_enabled = 0;
     return fn;
 }
@@ -984,17 +872,11 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
 
     if (!s)
         return 0;
-    /* the lexer must be off until we have tokens to give it: a previous run that
-       longjmp'ed out of here could have left it on, and preprocess_start() would
-       then consume our (empty) token stream */
+    /* Only advance the token stream while parsing this unit. */
     whale_tok_active = 0;
     /* No generator workspace: a unit that is not the JIT generator must push
        into the parser's own buffer (see JS_WhaleTokSinkEnd). */
     JS_WhaleTokSinkEnd();
-
-    /* Snapshot the macro stack before setjmp: the error path below unwinds with
-       it, and it must never still hold a previous unit's value. */
-    whale_define_start = define_stack;
 
     if (setjmp(s->error_jmp_buf) != 0) {
         /* WhaleJS: point at the token the parser was on when it failed. Without
@@ -1064,7 +946,6 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
            dev server. It also restores the section/symbol offsets that
            have. tcc_close() drops the buffered file the same way. */
         whale_tok_active = 0;
-        free_defines(whale_define_start);
         sym_pop(&global_stack, NULL, 0);
         sym_pop(&local_stack, NULL, 0);
         whale_label_unlink(global_label_stack);
@@ -1120,7 +1001,6 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
            in c's prologue. */
         whale_tok_active = 0;
         JS_WhaleTokSinkTruncate(0);
-        free_defines(whale_define_start);
         sym_pop(&global_stack, NULL, 0);
         sym_pop(&local_stack, NULL, 0);
         whale_label_unlink(global_label_stack);
@@ -1150,9 +1030,6 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
     whale_tok_active = 0;
     preprocess_end(s);
     free_inline_functions(s);
-    /* Unwind this unit the way tcc_compile() does, so the next compile in this
-       process starts from an empty symbol/macro stack. */
-    free_defines(whale_define_start);
     sym_pop(&global_stack, NULL, 0);
     sym_pop(&local_stack, NULL, 0);
     /* Drop any labels left behind by a parse that bailed out early. label_pop()
@@ -1169,14 +1046,6 @@ static int whale_compile_tokens_impl(TCCState *s, void (*emit)(void *), void *em
     local_label_stack = NULL;
     tccelf_end_file(s);
     tcc_close();
-
-    /* pe_output_file() runs again on every relocate and records the PE entry
-       symbol in runtime_main. pe_add_runtime() reads that field to decide
-       whether to inject a start symbol, so once it is set a later relocate would
-       define `main`/`__runmain` as UNDEF and pe_check_symbols() would fail the
-       compile. WhaleJS never runs a program out of this state, so clear it.
-       (Native-only field: see JS_WhaleTccClearRuntimeMain.) */
-    JS_WhaleTccClearRuntimeMain(s);
 
     s->error_set_jmp_enabled = 0;
     return s->nb_errors == 0;

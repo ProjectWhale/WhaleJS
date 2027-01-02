@@ -86,6 +86,7 @@ typedef struct JSWhaleFuncInfo {
        reached yet. NULL when the engine did not record one. */
     const uint16_t *stack_level;
     int stack_level_len;
+    int native_only; /* location map with no bytecode stream */
     /* Prefer the gcc backend for this function (set from the bytecode flag the
        embedder raised with JS_WhaleSetJitCcForFunction). The gcc backend only
        runs when a driver was named with JS_WhaleSetJitCc; otherwise, and for
@@ -104,22 +105,23 @@ typedef struct JSWhaleFuncInfo {
 /* The optional offline compiler walks only compile-only bytecode. The
    callback borrows info for the call and can install a numeric leaf. */
 typedef double (*JSWhaleNumericFn)(double *args, int *deopt);
-typedef int (*JSWhaleFunctionVisitor)(void *, JSContext *, const JSWhaleFuncInfo *,
-                                     uint32_t, JSWhaleNumericFn *);
-JS_EXTERN int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst compiled,
-                                     JSWhaleFunctionVisitor visit, void *opaque);
-JS_EXTERN int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
-                                    unsigned index, char **source);
+/* Private writer/reader mode. Native units replace bytecode with atom
+   relocations. A distinct version prevents ordinary bytecode loading. */
+#define JS_WHALE_NATIVE_METADATA (1 << 12)
+struct DynBuf;
+int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
+                          unsigned index, char **source, int *guard_pc);
 
 /* Offline code is trusted and lives at least as long as the compiled tree.
    This visitor includes the script or module entry before its children. */
 typedef int (*JSWhaleConservativeFn)(void *frame);
 typedef int (*JSWhaleAOTVisitor)(void *, JSContext *, const JSWhaleFuncInfo *,
-                                uint32_t, JSWhaleNumericFn *, JSWhaleConservativeFn *);
-JS_EXTERN int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst compiled,
-                                        JSWhaleAOTVisitor visit, void *opaque);
-JS_EXTERN int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
-                                        unsigned index, FILE *out);
+                                uint32_t, JSWhaleNumericFn *, JSWhaleConservativeFn *,
+                                unsigned *self_guard);
+int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst compiled,
+                              JSWhaleAOTVisitor visit, void *opaque);
+int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
+                                unsigned index, struct DynBuf *out);
 
 /* Number of JSValue slots the engine lends to a JIT-compiled function so it has
    somewhere GC can see an object it is holding across a helper call.

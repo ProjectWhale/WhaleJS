@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
     simple.write_text("function twice(x: number): number { return x * 2 } "
                       "const n = twice(21); console.log(n);")
     local_env = {**os.environ, "PATH": "", "WHALE_TYPESCRIPT": "missing"}
-    report = run(COMPILER, simple, "--ts", "simple", "-o", dest, env=local_env)
+    report = run(COMPILER, simple, "--ts", "simple", "-o", dest, "--emit-c", env=local_env)
     assert "1 native, 1 type signatures" in report, report
     assert "whale_safe_" in dest.with_suffix(".c").read_text()
     run(COMPILER, simple, "--ts", "simple", "-o", dest, "--cc", "gcc")
@@ -166,6 +166,10 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
         out = d / target
         assert "1 native" in run(COMPILER, js, "-o", out, "--target", target)
         check_object(out.with_suffix(".o"), machine)
+        host_target = {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64",
+                       "arm64": "arm64"}.get(platform.machine().lower())
+        if sys.platform in ("linux", "win32") and host_target == target:
+            assert run(str(out) + EXE, env=local_env) == "42"
         # Resolve one definition from another file using TinyCC's -r linker.
         extra = d / "other.c"
         extra.write_text("extern int whale_program(int,char**); int call(void){return whale_program(0,0);}")
@@ -183,7 +187,7 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="aot test ") as temp:
                             'int main(int n, char **v) { return whale_program(n, v); }')
             exe = d / "native"
             run("gcc", "-std=c11", "-no-pie", host, linked, BIN / "libwhalejs-aot.a",
-                BIN / "libwhalejs.a", "-lm", "-lpthread", "-ldl", "-o", exe)
+                "-lm", "-lpthread", "-ldl", "-o", exe)
             assert run(exe) == "42"
         # A freestanding image exercises the final linker, including the
         # empty-GOT case. PE uses the target's _start and ELF exports a DSO.

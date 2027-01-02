@@ -152,7 +152,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #endif
 
 /* only native compiler supports -run */
-#if defined _WIN32 == defined TCC_TARGET_PE
+#if !defined(WHALE_TCC_AOT) && (defined _WIN32 == defined TCC_TARGET_PE)
 # if (defined __i386__ || defined _X86_) && defined TCC_TARGET_I386
 #  define TCC_IS_NATIVE
 # elif (defined __x86_64__ || defined _AMD64_) && defined TCC_TARGET_X86_64
@@ -164,7 +164,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 # endif
 #endif
 
-#if defined TCC_IS_NATIVE && !defined CONFIG_TCCBOOT
+#if defined TCC_IS_NATIVE && !defined CONFIG_TCCBOOT && !defined WHALE_TCC_JIT_ONLY
 # define CONFIG_TCC_BACKTRACE
 # if (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64) \
   && !defined TCC_UCLIBC && !defined TCC_MUSL
@@ -645,6 +645,11 @@ struct TCCState {
     int nostdinc; /* if true, no standard headers are added */
     int nostdlib; /* if true, no standard libraries are added */
     int nocommon; /* if true, do not use common symbols for .bss data */
+    int whale_host_image; /* all code and data live in the same ASLR image */
+#ifdef WHALE_TCC_OBJECT
+    unsigned char *whale_object;
+    size_t whale_size, whale_capacity;
+#endif
     int static_link; /* if true, static linking is performed */
     int rdynamic; /* if true, all symbols are exported */
     int symbolic; /* if true, resolve symbols in the current module first */
@@ -1644,7 +1649,11 @@ ST_FUNC void asm_clobber(uint8_t *clobber_regs, const char *str);
 /* ------------ tccpe.c -------------- */
 #ifdef TCC_TARGET_PE
 ST_FUNC int pe_load_file(struct TCCState *s1, const char *filename, int fd);
+#ifdef WHALE_TCC_JIT_ONLY
+ST_FUNC int pe_bind_memory(TCCState *s1);
+#else
 ST_FUNC int pe_output_file(TCCState * s1, const char *filename);
+#endif
 ST_FUNC int pe_putimport(TCCState *s1, int dllindex, const char *name, addr_t value);
 #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
 ST_FUNC SValue *pe_getimport(SValue *sv, SValue *v2);

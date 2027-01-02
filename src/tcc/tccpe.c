@@ -476,6 +476,7 @@ static void pe_align_section(Section *s, int a)
         section_ptr_add(s, a - i);
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 static void pe_set_datadir(struct pe_header *hdr, int dir, DWORD addr, DWORD size)
 {
     hdr->opthdr.DataDirectory[dir].VirtualAddress = addr;
@@ -757,6 +758,7 @@ static int pe_write(struct pe_info *pe)
 
 /*----------------------------------------------------------------------------*/
 
+#endif
 static struct import_symbol *pe_add_import(struct pe_info *pe, int sym_index)
 {
     int i;
@@ -788,7 +790,7 @@ found_dll:
     return s;
 }
 
-void pe_free_imports(struct pe_info *pe)
+static void pe_free_imports(struct pe_info *pe)
 {
     int i, k;
     for (i = 0; i < pe->imp_count; ++i) {
@@ -907,6 +909,7 @@ static void pe_build_imports(struct pe_info *pe)
 
 /* ------------------------------------------------------------- */
 
+#ifndef WHALE_TCC_JIT_ONLY
 struct pe_sort_sym
 {
     int index;
@@ -1215,6 +1218,7 @@ static int pe_assign_addresses (struct pe_info *pe)
 
 /*----------------------------------------------------------------------------*/
 
+#endif
 static int pe_isafunc(int sym_index)
 {
     Section *sr = text_section->reloc;
@@ -1621,6 +1625,7 @@ static int read_mem(int fd, unsigned offset, void *buffer, unsigned len)
  *  like the ones TinyCC's own parser produces.
  * ------------------------------------------------------------- */
 
+#ifndef WHALE_TCC_JIT_ONLY
 PUB_FUNC int tcc_get_dllexports(const char *filename, char **pp)
 {
     int l, i, n, n0, ret;
@@ -1758,6 +1763,7 @@ quit:
     return ret;
 }
 
+#endif
 /* -------------------------------------------------------------
  *  WhaleJS: load a COFF relocatable object (.o) as produced by `gcc -c`
  *  for x86-64 Windows, merging it into this state the way
@@ -1988,6 +1994,7 @@ static int pe_load_coff(TCCState *s1, int fd)
 
 /* ------------------------------------------------------------- */
 
+#ifndef WHALE_TCC_JIT_ONLY
 static char *trimfront(char *p)
 {
     while (*p && (unsigned char)*p <= ' ')
@@ -2091,6 +2098,7 @@ ST_FUNC int pe_load_file(struct TCCState *s1, const char *filename, int fd)
         ret = pe_load_dll(s1, filename);
     return ret;
 }
+#endif
 
 /* ------------------------------------------------------------- */
 #ifdef TCC_TARGET_X86_64
@@ -2250,6 +2258,7 @@ ST_FUNC void pe_add_unwind_data(unsigned start, unsigned end, unsigned stack)
 #define PE_STDSYM(n,s) "_" n s
 #endif
 
+#ifndef WHALE_TCC_JIT_ONLY
 static void pe_add_runtime(TCCState *s1, struct pe_info *pe)
 {
     const char *start_symbol;
@@ -2372,6 +2381,7 @@ static void pe_set_options(TCCState * s1, struct pe_info *pe)
     if (s1->has_text_addr)
         pe->imagebase = s1->text_addr;
 }
+#endif
 
 /* Give back the symbols that a previous pe_build_imports() rebound to their
    import thunks. It set st_shndx to the thunk's section so that relocations
@@ -2392,6 +2402,24 @@ static void pe_restore_imports(TCCState *s1)
     s1->nb_pe_import_syms = 0;
 }
 
+#ifdef WHALE_TCC_JIT_ONLY
+ST_FUNC int pe_bind_memory(TCCState *s1)
+{
+    struct pe_info pe = {0};
+    pe.s1 = s1;
+    pe.type = PE_RUN;
+    pe_restore_imports(s1);
+    resolve_common_syms(s1);
+    int ret = pe_check_symbols(&pe);
+    if (!ret) {
+        pe.thunk = data_section;
+        pe_build_imports(&pe);
+        s1->uw_pdata = find_section(s1, ".pdata");
+    }
+    pe_free_imports(&pe);
+    return ret;
+}
+#else
 ST_FUNC int pe_output_file(TCCState *s1, const char *filename)
 {
     int ret;
@@ -2455,5 +2483,6 @@ ST_FUNC int pe_output_file(TCCState *s1, const char *filename)
 #endif
     return ret;
 }
+#endif
 
 /* ------------------------------------------------------------- */

@@ -131,6 +131,7 @@ ST_FUNC void tcc_run_free(TCCState *s1)
     tcc_free(s1->runtime_mem);
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 /* launch the compiled program with the given arguments */
 LIBTCCAPI int tcc_run(TCCState *s1, int argc, char **argv)
 {
@@ -186,6 +187,7 @@ LIBTCCAPI int tcc_run(TCCState *s1, int argc, char **argv)
 #endif
     return (*prog_main)(argc, argv);
 }
+#endif
 
 #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
  #define RUN_SECTION_ALIGNMENT 63
@@ -250,9 +252,16 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, addr_t ptr_diff)
            import symbols to their thunks using the addresses of this pass, and
            the storage it appends to is what the freshly compiled code calls
            into. Skipping it leaves the new code with unbound imports. */
-        pe_output_file(s1, NULL);
+#ifdef WHALE_TCC_JIT_ONLY
+        if (pe_bind_memory(s1))
+            return -1;
 #else
+        pe_output_file(s1, NULL);
+#endif
+#else
+#ifndef WHALE_TCC_JIT_ONLY
         tcc_add_runtime(s1);
+#endif
 	resolve_common_syms(s1);
         build_got_entries(s1);
 #endif

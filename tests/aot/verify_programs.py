@@ -33,11 +33,17 @@ def check(script):
             raise RuntimeError(f"{script.name} missing native bodies: {report}")
         expected = run([BIN / ("whalejs" + EXE), script], env={**env, "WHALE_JIT_SKIP": "*"})
         actual = run([str(dest) + EXE], env=env, cwd=work)
-        if script.name == "fib.js":
-            # Only compare fib(n), excluding the wall-clock measurement.
-            expected, actual = [re.sub(r" \d+ms$", "", s) for s in (expected, actual)]
-        if expected != actual:
-            raise RuntimeError(f"{script.name}: expected {expected!r}, got {actual!r}")
+        outputs = {"gcc": actual}
+        if (BIN / ("whale-link" + EXE)).is_file():
+            isolated = {**env, "PATH": ""}
+            run([BIN / ("whalec" + EXE), script, "-o", dest], env=isolated)
+            outputs["bundled"] = run([str(dest) + EXE], env=isolated, cwd=work)
+        for driver, result in outputs.items():
+            if script.name == "fib.js":
+                # Only compare fib(n), excluding the wall-clock measurement.
+                expected, result = [re.sub(r" \d+ms$", "", s) for s in (expected, result)]
+            if expected != result:
+                raise RuntimeError(f"{script.name} ({driver}): expected {expected!r}, got {result!r}")
         return f"{script.name} OK ({counts[1]} conservative)"
 
 

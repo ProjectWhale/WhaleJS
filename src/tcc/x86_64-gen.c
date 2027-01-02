@@ -35,7 +35,9 @@ void JS_WhalePinDrop(int reg);
 /* number of available registers */
 #define NB_REGS         25
 #define NB_ASM_REGS     16
+#ifndef WHALE_TCC_JIT_ONLY
 #define CONFIG_TCC_ASM
+#endif
 
 /* a register can belong to several classes. The classes must be
    sorted from more general to more precise (see gv2() code which does
@@ -528,8 +530,9 @@ void load(int r, SValue *sv)
     ft &= ~(VT_VOLATILE | VT_CONSTANT);
 
 #ifndef TCC_TARGET_PE
-    /* we use indirect access via got */
-    if ((fr & VT_VALMASK) == VT_CONST && (fr & VT_SYM) &&
+    /* The offline host image binds all globals locally, so loads, address
+       formation, and stores below can use RIP-relative addressing directly. */
+    if (!tcc_state->whale_host_image && (fr & VT_VALMASK) == VT_CONST && (fr & VT_SYM) &&
         (fr & VT_LVAL) && !(sv->sym->type.t & VT_STATIC)) {
         /* use the result register as a temporal register */
         int tr = r | TREG_MEM;
@@ -625,7 +628,7 @@ void load(int r, SValue *sv)
                 o(0x05 + REG_VALUE(r) * 8); /* lea xx(%rip), r */
                 gen_addrpc32(fr, sv->sym, fc);
 #else
-                if (sv->sym->type.t & VT_STATIC) {
+                if (tcc_state->whale_host_image || (sv->sym->type.t & VT_STATIC)) {
                     orex(1,0,r,0x8d);
                     o(0x05 + REG_VALUE(r) * 8); /* lea xx(%rip), r */
                     gen_addrpc32(fr, sv->sym, fc);
@@ -728,7 +731,7 @@ void store(int r, SValue *v)
 
 #ifndef TCC_TARGET_PE
     /* we need to access the variable via got */
-    if (fr == VT_CONST && (v->r & VT_SYM)) {
+    if (!tcc_state->whale_host_image && fr == VT_CONST && (v->r & VT_SYM)) {
         /* mov xx(%rip), %r11 */
         o(0x1d8b4c);
         gen_gotpcrel(TREG_R11, v->sym, v->c.i);

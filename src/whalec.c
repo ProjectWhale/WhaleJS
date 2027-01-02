@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "quickjs-libc.h"
-#include "whale_aot.h"
+#include "whale_output.h"
 #include "whale_ts.h"
 #ifdef _WIN32
 #include <process.h>
@@ -23,6 +23,14 @@ extern char **environ;
 #endif
 
 #define PATH_CAP 4096
+
+#if (defined(_WIN32) || defined(__linux__)) && defined(__x86_64__)
+#define HOST_TARGET "x86_64"
+#elif (defined(_WIN32) || defined(__linux__)) && defined(__aarch64__)
+#define HOST_TARGET "arm64"
+#else
+#define HOST_TARGET ""
+#endif
 
 static int invoke(char **args)
 {
@@ -137,32 +145,28 @@ static int same_file(const char *a, const char *b)
 #endif
 }
 
-static int build(char *c, const char *prefix, char *cc, const char *lib,
-                 const char *bin, const char *target)
+static int build(const char *source, char *c, const char *object,
+                 char *cc, const char *lib, const char *target, char *executable)
 {
-    char output[PATH_CAP], driver[PATH_CAP], runtime[PATH_CAP], engine[PATH_CAP];
-    if (target) {
-        char *args[] = {driver, "-nostdlib", "-r", "-o", output, c, NULL};
-        int n = snprintf(driver, sizeof(driver), "%swhale-tcc-%s" EXE, bin, target);
-        if (n < 0 || n >= PATH_CAP || !path_join(output, prefix, ".o"))
-            return -1;
-        return invoke(args);
-    }
+    char runtime[PATH_CAP];
+    if (target && whale_output_image(source, target, object))
+        return -1;
+    if (!executable)
+        return 0;
     if (cc) {
-        char *args[] = {cc, "-std=c11", "-O2", "-ffp-contract=off", "-DWHALE_AOT_MAIN",
-                        c, runtime, engine, "-o", output,
+        char *args[] = {cc, "-std=c11", "-O2", "-ffp-contract=off",
+                        c, runtime, "-o", executable,
 #ifdef _WIN32
                         "-static", "-Wl,--stack,8388608", "-lpthread",
 #else
                         "-lm", "-lpthread", "-ldl",
 #endif
                         NULL};
-        if (!path_join(runtime, lib, "/libwhalejs-aot.a") ||
-            !path_join(engine, lib, "/libwhalejs.a") || !path_join(output, prefix, EXE))
+        if (!path_join(runtime, lib, "/libwhalejs-aot.a"))
             return -1;
         return invoke(args);
     }
-    return 0;
+    return whale_output_image(source, NULL, executable);
 }
 
 /* Compile-only module loader. Reserve an index before recursively compiling
@@ -170,12 +174,42 @@ static int build(char *c, const char *prefix, char *cc, const char *lib,
    module cache, cycle handling and relative specifier resolution. */
 typedef struct {
     const char *bridge;
-    const char *c, *h, *output;
+    const char *c, *h, *object;
+    char *output;
     JSValue *units;
     unsigned count, capacity;
     size_t signatures, locals;
-    int simple;
+    int simple; /* 0 auto, 1 built-in only, -1 external */
 } Graph;
+
+static int compile_typescript(JSContext *ctx, Graph *graph, const char *path,
+                              JSWhaleTSResult *ts)
+{
+    if (graph->simple >= 0) {
+        if (JS_WhaleTSCompileSimpleFile(ctx, path, ts) == 0) {
+            if (ts->implicit_any_count)
+                fprintf(stderr, "%s: warning: %zu unannotated parameter(s) default to any\n",
+                        path, ts->implicit_any_count);
+            return 0;
+        }
+        if (graph->simple)
+            return -1;
+        /* Unsupported syntax may need TypeScript's transformer. A type
+           failure or an I/O error must not be hidden by another compiler. */
+        JSValue err = JS_GetException(ctx);
+        JSValue name = JS_GetPropertyStr(ctx, err, "name");
+        const char *kind = JS_ToCString(ctx, name);
+        int syntax = kind && !strcmp(kind, "SyntaxError");
+        JS_FreeCString(ctx, kind);
+        JS_FreeValue(ctx, name);
+        if (!syntax) {
+            JS_Throw(ctx, err);
+            return -1;
+        }
+        JS_FreeValue(ctx, err);
+    }
+    return JS_WhaleTSCompileFile(ctx, path, graph->bridge, ts);
+}
 
 static int extension(const char *name, const char *ext)
 {
@@ -216,13 +250,13 @@ static int compile_unit(JSContext *ctx, Graph *graph, const char *name, int modu
         if (readable(ts_path))
             path = ts_path;
     }
-    if (same_file(path, graph->c) || same_file(path, graph->h) || same_file(path, graph->output)) {
+    if (same_file(path, graph->c) || same_file(path, graph->h) ||
+        same_file(path, graph->object) || same_file(path, graph->output)) {
         JS_ThrowTypeError(ctx, "output would overwrite input '%s'", path);
         goto done;
     }
     if (extension(path, ".ts") || extension(path, ".tsx") || extension(path, ".mts")) {
-        if ((graph->simple ? JS_WhaleTSCompileSimpleFile(ctx, path, &ts)
-                           : JS_WhaleTSCompileFile(ctx, path, graph->bridge, &ts)) < 0)
+        if (compile_typescript(ctx, graph, path, &ts) < 0)
             goto done;
         length = ts.len;
     } else {
@@ -290,12 +324,12 @@ static int include_module(JSContext *ctx, Graph *graph, const char *name)
 
 static int usage(void)
 {
-    fputs("usage: whalec [--module] entry.js|entry.ts [extra-module ...] -o prefix\n"
-          "       [--ts simple|external] [--bridge file.cjs]\n"
-          "       [--cc gcc [--libdir dir] | --target x86_64|arm64|i386-pe]\n"
+    fputs("usage: whalec [--module] entry.js|entry.ts [extra-module ...] [-o prefix]\n"
+          "       [--ts auto|simple|external] [--bridge file.cjs]\n"
+          "       [--emit-c | --cc gcc [--libdir dir] | --target x86_64|arm64|i386-pe [--emit-obj]]\n"
           "Static imports are embedded automatically. List dynamic modules explicitly.\n"
-          "Always emits prefix.c and prefix.h. --cc links an executable.\n"
-          "--target links a relocatable object with the bundled TinyCC.\n", stderr);
+          "Emit C, a header and a host executable by default. --cc selects a system compiler.\n"
+          "--target also emits an object. Foreign targets only emit objects.\n", stderr);
     return 2;
 }
 
@@ -304,12 +338,13 @@ int main(int argc, char **argv)
     const char *prefix = NULL, *lib = NULL, *target = NULL;
     char *cc = NULL;
     char c[PATH_CAP], h[PATH_CAP], out[PATH_CAP], bin[PATH_CAP], tool[PATH_CAP], sdk_lib[PATH_CAP];
+    char stem[PATH_CAP], object[PATH_CAP];
     Graph graph = {0};
     JSWhaleAOTStats stats;
     JSRuntime *rt;
     JSContext *ctx;
-    FILE *cf = NULL, *hf = NULL;
-    int inputs = 0, module = 0, rc = 1;
+    char *body = NULL, *header = NULL;
+    int inputs = 0, module = 0, emit_c = 0, emit_obj = 0, rc = 1;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (arg[0] != '-') {
@@ -325,6 +360,10 @@ int main(int argc, char **argv)
             argv[++inputs] = name;
         } else if (!strcmp(arg, "--module")) {
             module = 1;
+        } else if (!strcmp(arg, "--emit-c")) {
+            emit_c = 1;
+        } else if (!strcmp(arg, "--emit-obj")) {
+            emit_obj = 1;
         } else if (++i >= argc || !*argv[i]) {
             return usage();
         } else if (!strcmp(arg, "-o")) prefix = argv[i];
@@ -333,11 +372,34 @@ int main(int argc, char **argv)
         else if (!strcmp(arg, "--target")) target = argv[i];
         else if (!strcmp(arg, "--bridge")) graph.bridge = argv[i];
         else if (!strcmp(arg, "--ts") && !strcmp(argv[i], "simple")) graph.simple = 1;
-        else if (!strcmp(arg, "--ts") && !strcmp(argv[i], "external")) graph.simple = 0;
+        else if (!strcmp(arg, "--ts") && !strcmp(argv[i], "external")) graph.simple = -1;
+        else if (!strcmp(arg, "--ts") && !strcmp(argv[i], "auto")) graph.simple = 0;
         else return usage();
     }
-    if (!inputs || !prefix || *prefix == '-' || *prefix == '@' ||
-        (graph.simple && graph.bridge) ||
+    if (!inputs || (emit_c && (target || cc || emit_obj)) || (emit_obj && !target))
+        return usage();
+    if (!prefix) {
+        if (!path_join(stem, argv[1], ""))
+            return usage();
+        char *base = strrchr(stem, '/');
+        base = base ? base + 1 : stem;
+        char *dot = strrchr(base, '.');
+        if (dot && dot != base)
+            *dot = 0;
+        else if (!path_join(stem, argv[1], "-out"))
+            return usage();
+        prefix = stem;
+    }
+#ifdef _WIN32
+    else if (extension(prefix, ".exe")) {
+        if (!path_join(stem, prefix, ""))
+            return usage();
+        stem[strlen(stem) - 4] = 0;
+        prefix = stem;
+    }
+#endif
+    if (!*prefix || *prefix == '-' || *prefix == '@' ||
+        (graph.simple > 0 && graph.bridge) ||
         (target && (cc || (strcmp(target, "arm64") && strcmp(target, "x86_64") &&
                             strcmp(target, "i386-pe")))) ||
         !binary_dir(bin, argv[0]) || !path_join(c, prefix, ".c") ||
@@ -345,18 +407,27 @@ int main(int argc, char **argv)
         return usage();
     graph.c = c;
     graph.h = h;
-    if (cc || target) {
-        if (!path_join(out, prefix, target ? ".o" : EXE))
+    if (target) {
+        if (!path_join(object, prefix, ".o"))
+            return usage();
+        graph.object = object;
+    }
+    if (!emit_c && !emit_obj && (!target || !strcmp(target, HOST_TARGET))) {
+        if (!*HOST_TARGET && !cc)
+            cc = "gcc";
+        if (!path_join(out, prefix, EXE))
             return usage();
         graph.output = out;
     }
+    if (graph.bridge)
+        graph.simple = -1;
     if (cc && !lib) {
         if (!path_join(tool, bin, "libwhalejs-aot.a") ||
             !path_join(sdk_lib, bin, "../lib"))
             return usage();
         lib = readable(tool) ? bin : sdk_lib;
     }
-    if (!graph.simple && !graph.bridge && path_join(tool, bin, "whale_ts.cjs") && readable(tool))
+    if (graph.simple <= 0 && !graph.bridge && path_join(tool, bin, "whale_ts.cjs") && readable(tool))
         graph.bridge = tool;
     rt = JS_NewRuntime();
     if (!rt)
@@ -372,17 +443,11 @@ int main(int argc, char **argv)
     for (int i = 2; i <= inputs; i++)
         if (include_module(ctx, &graph, argv[i]) < 0)
             goto fail;
-    if (!(cf = fopen(c, "wb")) || !(hf = fopen(h, "wb"))) {
-        perror(prefix);
-        goto done;
-    }
-    if (JS_WhaleAOTEmitProgram(ctx, graph.units, graph.count, cf, hf, &stats) < 0)
+    if (JS_WhaleAOTEmitBuffer(ctx, graph.units, graph.count, &body, &header, &stats) < 0)
         goto fail;
-    int cerror = fclose(cf);
-    cf = NULL;
-    int herror = fclose(hf);
-    hf = NULL;
-    if (cerror || herror || build(c, prefix, cc, lib, bin, target)) {
+    if (whale_output_file(c, body, strlen(body), 0) ||
+        whale_output_file(h, header, strlen(header), 0) ||
+        build(body, c, graph.object, cc, lib, target, graph.output)) {
         fprintf(stderr, "whalec: output or compiler failure for %s\n", prefix);
         goto done;
     }
@@ -394,8 +459,8 @@ int main(int argc, char **argv)
 fail:
     js_std_dump_error(ctx);
 done:
-    if (cf) fclose(cf);
-    if (hf) fclose(hf);
+    free(body);
+    free(header);
     for (unsigned i = 0; i < graph.count; i++)
         JS_FreeValue(ctx, graph.units[i]);
     js_free(ctx, graph.units);
