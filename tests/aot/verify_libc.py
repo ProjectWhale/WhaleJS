@@ -17,6 +17,7 @@ def build_musl(lib):
                  "libunicode", "quickjs-libc"):
         obj = lib / (name + ".o")
         run("musl-gcc", "-std=c11", "-O1", "-D_GNU_SOURCE", "-DWHALE_JIT_OFF",
+            "-DWHALE_AOT_ENABLED",
             "-Isrc", "-Isrc/tcc", "-Ithirdparty/tcc-runtime",
             "-c", f"src/{name}.c", "-o", obj)
         objects.append(obj)

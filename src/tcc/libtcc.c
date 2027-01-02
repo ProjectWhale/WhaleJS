@@ -41,7 +41,9 @@ static int nb_states;
  * has to notice a relocate it did not perform itself. This is that signal.
  * Defined here rather than in the JIT because tcc_relocate() is the only place
  * that knows. */
+#ifndef WHALE_TCC_AOT
 unsigned tcc_reloc_generation;
+#endif
 
 /********************************************************/
 
@@ -72,7 +74,9 @@ unsigned tcc_reloc_generation;
 #ifdef TCC_TARGET_X86_64
 #include "x86_64-gen.c"
 #include "x86_64-link.c"
+#ifdef CONFIG_TCC_ASM
 #include "i386-asm.c"
+#endif
 #endif
 #ifdef CONFIG_TCC_ASM
 #include "tccasm.c"
@@ -105,6 +109,7 @@ ST_FUNC char *normalize_slashes(char *path)
     return path;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 static HMODULE tcc_module;
 
 /* on win32, we suppose the lib and includes are at the location of 'tcc.exe' */
@@ -135,6 +140,7 @@ BOOL WINAPI DllMain (HINSTANCE hDll, DWORD dwReason, LPVOID lpReserved)
         tcc_module = hDll;
     return TRUE;
 }
+#endif
 #endif
 #endif
 
@@ -439,6 +445,7 @@ ST_FUNC void dynarray_reset(void *pp, int *n)
     *(void**)pp = NULL;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 static void tcc_split_path(TCCState *s, void *p_ary, int *p_nb_ary, const char *in)
 {
     const char *p;
@@ -464,6 +471,7 @@ static void tcc_split_path(TCCState *s, void *p_ary, int *p_nb_ary, const char *
         in = p+1;
     } while (*p);
 }
+#endif
 
 /********************************************************/
 
@@ -609,6 +617,7 @@ ST_FUNC void tcc_close(void)
     tcc_free(bf);
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 ST_FUNC int tcc_open(TCCState *s1, const char *filename)
 {
     int fd;
@@ -685,11 +694,6 @@ LIBTCCAPI int tcc_compile_string(TCCState *s, const char *str)
 LIBTCCAPI void tcc_define_symbol(TCCState *s1, const char *sym, const char *value)
 {
     int len1, len2;
-    /* Defining a macro must never read the JIT's token stream (it calls
-       next_nomacro() directly, bypassing tcc_compile). */
-    extern _Thread_local int whale_tok_active;
-    int whale_saved_active = whale_tok_active;
-    whale_tok_active = 0;
     /* default value */
     if (!value)
         value = "1";
@@ -706,7 +710,6 @@ LIBTCCAPI void tcc_define_symbol(TCCState *s1, const char *sym, const char *valu
     next_nomacro();
     parse_define();
     tcc_close();
-    whale_tok_active = whale_saved_active;
 }
 
 /* undefine a preprocessor symbol */
@@ -720,6 +723,7 @@ LIBTCCAPI void tcc_undefine_symbol(TCCState *s1, const char *sym)
     if (s)
         define_undef(s);
 }
+#endif
 
 /* cleanup all static data used during compilation */
 static void tcc_cleanup(void)
@@ -803,14 +807,17 @@ LIBTCCAPI TCCState *tcc_new(void)
 #if 0 /* def TCC_TARGET_PE */
     s->leading_underscore = 1;
 #endif
+#ifndef WHALE_TCC_JIT_ONLY
 #ifdef _WIN32
     tcc_set_lib_path_w32(s);
 #else
     tcc_set_lib_path(s, CONFIG_TCCDIR);
 #endif
+#endif
     tccelf_new(s);
     tccpp_new(s);
 
+#ifndef WHALE_TCC_JIT_ONLY
     /* we add dummy defines for some special macros to speed up tests
        and to have working defined() */
     define_push(TOK___LINE__, MACRO_OBJ, NULL, NULL);
@@ -944,11 +951,13 @@ LIBTCCAPI TCCState *tcc_new(void)
     /* Some GCC builtins that are simple to express as macros.  */
     tcc_define_symbol(s, "__builtin_extract_return_addr(x)", "x");
 #endif /* ndef TCC_TARGET_PE */
+#endif
     return s;
 }
 
 LIBTCCAPI void tcc_delete(TCCState *s1)
 {
+#ifdef WHALE_TCC_JIT_ONLY
     /* WhaleJS: the state is a process-wide singleton (see tcc_new), and the
        engine's compiled code lives in its sections. Destroying it would free
        the code every JIT'd function points at, and tcc_cleanup() would reset
@@ -957,6 +966,7 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
        reclaims it at exit. */
     if (s1 && s1 == tcc_state)
         return;
+#endif
 
     tcc_cleanup();
 
@@ -997,6 +1007,12 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
 
 LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
 {
+#ifdef WHALE_TCC_JIT_ONLY
+    if (output_type != TCC_OUTPUT_MEMORY)
+        return -1;
+    s->output_type = output_type;
+    s->nostdlib = s->nostdinc = 1;
+#else
     s->output_type = output_type;
 
     /* always elf for objects */
@@ -1043,9 +1059,28 @@ LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
         tcc_add_crt(s, "crti.o");
     }
 #endif
+#endif
     return 0;
 }
 
+#ifdef WHALE_TCC_JIT_ONLY
+/* The optional GCC backend supplies a single relocatable object. Avoid
+   TinyCC's extension guessing, library search and fallback to ld scripts. */
+LIBTCCAPI int tcc_add_file(TCCState *s, const char *filename)
+{
+    int rc = -1;
+    int fd = open(filename, O_RDONLY | O_BINARY);
+    if (fd < 0)
+        return -1;
+#ifdef TCC_TARGET_PE
+    rc = pe_load_coff(s, fd);
+#else
+    rc = tcc_load_object_file(s, fd, 0);
+#endif
+    close(fd);
+    return rc;
+}
+#else
 LIBTCCAPI int tcc_add_include_path(TCCState *s, const char *pathname)
 {
     tcc_split_path(s, &s->include_paths, &s->nb_include_paths, pathname);
@@ -1229,6 +1264,7 @@ ST_FUNC void tcc_add_pragma_libs(TCCState *s1)
     for (i = 0; i < s1->nb_pragma_libs; i++)
         tcc_add_library_err(s1, s1->pragma_libs[i]);
 }
+#endif
 
 LIBTCCAPI int tcc_add_symbol(TCCState *s, const char *name, const void *val)
 {
@@ -1244,6 +1280,7 @@ LIBTCCAPI int tcc_add_symbol(TCCState *s, const char *name, const void *val)
     return 0;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 LIBTCCAPI void tcc_set_lib_path(TCCState *s, const char *path)
 {
     tcc_free(s->tcc_lib_path);
@@ -2043,3 +2080,4 @@ PUB_FUNC void tcc_print_stats(TCCState *s, unsigned total_time)
     fprintf(stderr, "* %d bytes memory used\n", mem_max_size);
 #endif
 }
+#endif

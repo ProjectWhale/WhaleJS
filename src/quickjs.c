@@ -950,6 +950,14 @@ typedef struct WhaleProfSite {
    includes: the loop table crosses the engine/generator boundary, so the struct
    lives in the shared header. */
 
+#ifdef WHALE_AOT_ENABLED
+#define whale_is_native(b) ((b)->whale_native_only)
+#define whale_has_body(b) ((b)->whale_safe != NULL)
+#else
+#define whale_is_native(b) false
+#define whale_has_body(b) false
+#endif
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -992,10 +1000,12 @@ typedef struct JSFunctionBytecode {
     uint32_t whale_arg_hints;  /* four bits per argument, low nibble first */
     int whale_local_count;
     JSWhaleLocalInfo *whale_locals;
+#ifdef WHALE_AOT_ENABLED
     JSWhaleNumericFn whale_aot;
     JSWhaleConservativeFn whale_safe;
     unsigned whale_self_guard;
     bool whale_native_only;
+#endif
     void *whale_jit_entry;     /* �?NULL 表示已有机器码入�?*/
     uint8_t whale_jit_tried;   /* JIT compile already attempted */
     uint8_t whale_needs_interpreter;
@@ -4099,7 +4109,7 @@ static void whale_function_info(JSFunctionBytecode *b, JSWhaleFuncInfo *info)
     info->loop_count = b->whale_loop_count;
     info->stack_level = b->whale_stack_level;
     info->stack_level_len = b->whale_stack_level_len;
-    info->native_only = b->whale_native_only;
+    info->native_only = whale_is_native(b);
     info->prefer_gcc = b->whale_jit_gcc;
     info->local_types = b->whale_locals;
     info->local_type_count = b->whale_local_count;
@@ -4125,7 +4135,7 @@ int JS_WhaleCpoolFuncInfo(JSContext *ctx, const JSValue *cpool, int idx,
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return 0;
     b = p->u.func.function_bytecode;
-    if (!b || b->whale_native_only)
+    if (!b || whale_is_native(b))
         return 0;
     memset(out, 0, sizeof(*out));
     out->byte_code = b->byte_code_buf;
@@ -4900,7 +4910,7 @@ int JS_WhaleVarRefFuncInfo(JSContext *ctx, int idx,
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return 0;
     b = p->u.func.function_bytecode;
-    if (!b || b->whale_native_only || !b->byte_code_buf)
+    if (!b || whale_is_native(b) || !b->byte_code_buf)
         return 0;
     memset(out, 0, sizeof(*out));
     /* `p` (the function in the closure slot) and `fp` (the one being compiled)
@@ -10172,7 +10182,6 @@ typedef struct WhaleWalk {
     const JSWhaleTypeHint *hints;
     size_t count;
     int matches;
-    JSWhaleFunctionVisitor visit;
     JSWhaleAOTVisitor visit_aot;
     WhaleLocalRow *locals;
     int local_count;
@@ -10185,7 +10194,7 @@ typedef struct WhaleWalk {
    The atoms are borrowed from the parent during this walk only. */
 static void whale_child_names(JSFunctionBytecode *b, JSAtom *names)
 {
-    if (b->whale_native_only)
+    if (whale_is_native(b))
         return;
     const uint8_t *pc = b->byte_code_buf;
     int len = b->byte_code_len;
@@ -10226,17 +10235,15 @@ static int whale_walk_functions(JSContext *ctx, JSFunctionBytecode *b,
             row->target = b;
         }
     }
-    if (walk->visit_aot || (walk->visit && !root)) {
+#ifdef WHALE_AOT_ENABLED
+    if (walk->visit_aot) {
         JSWhaleFuncInfo info;
         whale_function_info(b, &info);
-        if (walk->visit_aot) {
-            if (walk->visit_aot(walk->opaque, ctx, &info, b->whale_arg_hints,
-                                &b->whale_aot, &b->whale_safe, &b->whale_self_guard) < 0)
-                return -1;
-        } else if (walk->visit(walk->opaque, ctx, &info, b->whale_arg_hints,
-                               &b->whale_aot) < 0)
+        if (walk->visit_aot(walk->opaque, ctx, &info, b->whale_arg_hints,
+                            &b->whale_aot, &b->whale_safe, &b->whale_self_guard) < 0)
             return -1;
     }
+#endif
     if (walk->count && owner && !b->whale_jit_tried) {
         const char *name = JS_AtomToCString(ctx, owner);
         uint32_t packed = 0;
@@ -10288,20 +10295,14 @@ static int whale_visit_compiled(JSContext *ctx, JSValueConst code, WhaleWalk *wa
         code = ((JSModuleDef *)JS_VALUE_GET_PTR(code))->func_obj;
     JSFunctionBytecode *b = JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE
         ? JS_VALUE_GET_PTR(code) : JS_GetFunctionBytecode(code);
-    if (!b || !(walk->visit || walk->visit_aot || walk->locals)) {
+    if (!b || !(walk->visit_aot || walk->locals)) {
         JS_ThrowTypeError(ctx, "expected compiled code and visitor");
         return -1;
     }
     return whale_walk_functions(ctx, b, walk, true, JS_ATOM_NULL);
 }
 
-int JS_WhaleVisitFunctions(JSContext *ctx, JSValueConst code,
-                           JSWhaleFunctionVisitor visit, void *opaque)
-{
-    WhaleWalk walk = { .visit = visit, .opaque = opaque };
-    return whale_visit_compiled(ctx, code, &walk);
-}
-
+#ifdef WHALE_AOT_ENABLED
 int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst code,
                               JSWhaleAOTVisitor visit, void *opaque)
 {
@@ -10309,6 +10310,7 @@ int JS_WhaleVisitAOTFunctions(JSContext *ctx, JSValueConst code,
     return whale_visit_compiled(ctx, code, &walk);
 }
 
+#endif
 int JS_WhaleApplyTypeHints(JSContext *ctx, JSValueConst code,
                            const JSWhaleTypeHint *hints, size_t count)
 {
@@ -24065,8 +24067,10 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+#ifdef WHALE_AOT_ENABLED
 #include "whale_conservative.inc"
 
+#endif
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -24123,7 +24127,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf = &s->frame;
             p = JS_VALUE_GET_OBJ(sf->cur_func);
             b = p->u.func.function_bytecode;
-            if (unlikely(b->whale_native_only && !b->whale_safe))
+            if (unlikely(whale_is_native(b) && !whale_has_body(b)))
                 return JS_ThrowInternalError(caller_ctx, "missing resumable AOT body");
             ctx = b->realm;
             var_refs = p->u.func.var_refs;
@@ -24156,7 +24160,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     }
     b = p->u.func.function_bytecode;
 
-    if (unlikely(b->whale_native_only && !b->whale_safe))
+    if (unlikely(whale_is_native(b) && !whale_has_body(b)))
         return JS_ThrowInternalError(caller_ctx, "missing native AOT body");
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -24188,7 +24192,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        a few lines below - "is this the first call of an eager candidate?" - and
        the two agree, which is what makes the reservation line up with the
        compile. */
-    whale_eager_here = (!b->whale_safe && !b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
+    whale_eager_here = (!whale_has_body(b) && !b->whale_needs_interpreter && !b->whale_needs_obj && !b->whale_jit_tried &&
                         b->whale_call_count == 0 && whale_eager_compile(b));
     /* Every compiled entry of this function may park objects in frame slots.
        whale_needs_obj is sticky (set by any compile, never cleared) and a frame
@@ -24204,6 +24208,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
+#ifdef WHALE_AOT_ENABLED
     /* Offline leaves have no frame, side effects or escaping values.
        A type mismatch must run the original JS, including string addition. */
     if (unlikely(b->whale_aot) && !rt->interrupt_handler &&
@@ -24224,6 +24229,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 return JS_NewBool(b->realm, value != 0);
         }
     }
+#endif
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     arg_buf = (JSValue *)argv;
@@ -24320,7 +24326,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
-    if (unlikely(b->whale_safe))
+    if (unlikely(whale_has_body(b)))
         goto restart;
     whale_jit_ready = !whale_on_call(ctx, b, arg_buf, whale_argc);
     /* A compile (or version re-JIT) on this very call can turn whale_needs_obj
@@ -24538,6 +24544,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
 
  restart:
+#ifdef WHALE_AOT_ENABLED
     if (unlikely(b->whale_safe)) {
         WhaleSafeFrame frame = {
             caller_ctx, ctx, b, sf, var_refs, stack_buf, arg_buf, var_buf,
@@ -24553,6 +24560,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             goto done_generator;
         goto done;
     }
+#endif
     for(;;) {
         int call_argc;
         JSValue *call_argv;
@@ -26162,8 +26170,10 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
+#if defined(WHALE_AOT_ENABLED) && !defined(WHALE_AOT_RUNTIME_ONLY)
 #include "whale_conservative_emit.inc"
 
+#endif
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
     switch(token->val) {
@@ -41042,7 +41052,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     /* the memo table holds only numbers, so it is just storage to release */
     whale_memo_discard(rt, b);
 
-    if (b->whale_native_only) {
+    if (whale_is_native(b)) {
         /* Sparse location map. Only the four bytes after a mark own an atom. */
         for (int pos = 0; pos < b->byte_code_len; pos++) {
             if (b->byte_code_buf[pos]) {
@@ -42622,7 +42632,8 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
     uint32_t val;
 
     bc_len = b->byte_code_len;
-    if (b->whale_native_only) {
+#ifdef WHALE_AOT_ENABLED
+    if (whale_is_native(b)) {
         JS_ThrowTypeError(s->ctx, "cannot serialize native code as bytecode");
         return -1;
     }
@@ -42644,6 +42655,7 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
         bc_put_leb128(s, 0);
         return 0;
     }
+#endif
     bc_buf = js_malloc(s->ctx, bc_len);
     if (!bc_buf)
         return -1;
@@ -43246,7 +43258,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
     s->allow_bytecode = ((flags & JS_WRITE_OBJ_BYTECODE) != 0);
+#ifdef WHALE_AOT_ENABLED
     s->native_only = (flags & JS_WHALE_NATIVE_METADATA) != 0;
+#endif
     s->allow_sab = ((flags & JS_WRITE_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
@@ -43557,6 +43571,7 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     uint32_t idx;
 
     bc_buf = (uint8_t*)b + byte_code_offset;
+#ifdef WHALE_AOT_ENABLED
     if (s->native_only) {
         unsigned end = 0;
         b->byte_code_buf = bc_buf;
@@ -43578,6 +43593,7 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
             end = idx + 4;
         }
     }
+#endif
     if (bc_get_buf(s, bc_buf, bc_len))
         return -1;
     b->byte_code_buf = bc_buf;
@@ -44574,7 +44590,9 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->buf_end = buf + buf_len;
     s->ptr = buf;
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
+#ifdef WHALE_AOT_ENABLED
     s->native_only = (flags & JS_WHALE_NATIVE_METADATA) != 0;
+#endif
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
     if (s->allow_bytecode)
@@ -69339,7 +69357,7 @@ int JS_WhaleStepRun(JSContext *ctx, int pc_off, int n_pop, int n_push)
     uint8_t *pc;   /* not const: sf->cur_pc has to point at it */
     int op;
 
-    if (!stack || !b || b->whale_native_only || pc_off < 0 || pc_off >= b->byte_code_len) {
+    if (!stack || !b || whale_is_native(b) || pc_off < 0 || pc_off >= b->byte_code_len) {
         if (whale_step_dbg_on())
             fprintf(stderr, "[step] no frame/range: pc=%d b=%p stack=%p\n",
                     pc_off, (void *)b, (void *)stack);

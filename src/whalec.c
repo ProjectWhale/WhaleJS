@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "quickjs-libc.h"
-#include "whale_aot.h"
+#include "whale_output.h"
 #include "whale_ts.h"
 #ifdef _WIN32
 #include <process.h>
@@ -145,18 +145,12 @@ static int same_file(const char *a, const char *b)
 #endif
 }
 
-static int build(char *c, const char *prefix, char *cc, const char *lib,
-                 const char *bin, const char *target, char *executable)
+static int build(const char *source, char *c, const char *object,
+                 char *cc, const char *lib, const char *target, char *executable)
 {
-    char output[PATH_CAP], driver[PATH_CAP], runtime[PATH_CAP];
-    if (target) {
-        char *args[] = {driver, "-DWHALE_AOT_NO_MAIN=1", "-nostdlib", "-r", "-o", output, c, NULL};
-        int n = snprintf(driver, sizeof(driver), "%swhale-tcc-%s" EXE, bin, target);
-        if (n < 0 || n >= PATH_CAP || !path_join(output, prefix, ".o"))
-            return -1;
-        if (invoke(args))
-            return -1;
-    }
+    char runtime[PATH_CAP];
+    if (target && whale_output_image(source, target, object))
+        return -1;
     if (!executable)
         return 0;
     if (cc) {
@@ -172,10 +166,7 @@ static int build(char *c, const char *prefix, char *cc, const char *lib,
             return -1;
         return invoke(args);
     }
-    char *args[] = {driver, c, executable, NULL};
-    if (!path_join(driver, bin, "whale-link" EXE))
-        return -1;
-    return invoke(args);
+    return whale_output_image(source, NULL, executable);
 }
 
 /* Compile-only module loader. Reserve an index before recursively compiling
@@ -352,7 +343,7 @@ int main(int argc, char **argv)
     JSWhaleAOTStats stats;
     JSRuntime *rt;
     JSContext *ctx;
-    FILE *cf = NULL, *hf = NULL;
+    char *body = NULL, *header = NULL;
     int inputs = 0, module = 0, emit_c = 0, emit_obj = 0, rc = 1;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -452,17 +443,11 @@ int main(int argc, char **argv)
     for (int i = 2; i <= inputs; i++)
         if (include_module(ctx, &graph, argv[i]) < 0)
             goto fail;
-    if (!(cf = fopen(c, "wb")) || !(hf = fopen(h, "wb"))) {
-        perror(prefix);
-        goto done;
-    }
-    if (JS_WhaleAOTEmitProgram(ctx, graph.units, graph.count, cf, hf, &stats) < 0)
+    if (JS_WhaleAOTEmitBuffer(ctx, graph.units, graph.count, &body, &header, &stats) < 0)
         goto fail;
-    int cerror = fclose(cf);
-    cf = NULL;
-    int herror = fclose(hf);
-    hf = NULL;
-    if (cerror || herror || build(c, prefix, cc, lib, bin, target, graph.output)) {
+    if (whale_output_file(c, body, strlen(body), 0) ||
+        whale_output_file(h, header, strlen(header), 0) ||
+        build(body, c, graph.object, cc, lib, target, graph.output)) {
         fprintf(stderr, "whalec: output or compiler failure for %s\n", prefix);
         goto done;
     }
@@ -474,8 +459,8 @@ int main(int argc, char **argv)
 fail:
     js_std_dump_error(ctx);
 done:
-    if (cf) fclose(cf);
-    if (hf) fclose(hf);
+    free(body);
+    free(header);
     for (unsigned i = 0; i < graph.count; i++)
         JS_FreeValue(ctx, graph.units[i]);
     js_free(ctx, graph.units);

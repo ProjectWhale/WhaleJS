@@ -7,8 +7,8 @@ An unsupported syntax can select the bridge in automatic mode. Type failures of
 supported declarations remain errors.
 
 The delivery unit on supported Linux and Windows hosts is an executable.
-The sibling whale-link builds it offline using the bundled TinyCC and a runtime
-already linked for this host. --cc selects a system C driver. Both consume the
+The linked AOT extension builds it in memory using its private TinyCC and an
+embedded host runtime. --cc selects a system C driver. Both consume the
 same self-contained translation unit. This file defines main by default.
 WHALE_AOT_NO_MAIN leaves whale_program for embedding. --emit-c requests only
 C and a header. --target preserves relocatable objects for cross development.

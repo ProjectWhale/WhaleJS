@@ -46,9 +46,9 @@ conservative functions and frames that retain the interpreter.
 The loader pairs entries with their owning function by constant-pool order
 and checks arity. Only load artifacts from the same trusted build, as with
 qjsc. Never read untrusted QuickJS bytecode. The generated C needs no host
-headers for cross compilation. The bundled TinyCC drivers compile and link
-ELF for x86_64 and AArch64. They are separate processes so a foreign object
-cannot enter the live JIT linker. System libraries, CRT and target engine
+headers for cross compilation. The AOT archive contains private TinyCC
+backends for foreign objects. They have no access to the live JIT state.
+System libraries, CRT and target engine
 archives belong to the target toolchain. The external GCC path supplies a
 native executable with the self-contained AOT archive. The [bundled
 linker](aot-link.md) can produce a host executable directly on x86-64 and

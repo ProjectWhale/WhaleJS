@@ -10,7 +10,7 @@
 
 | 调用 | 产物 | 依赖 |
 | --- | --- | --- |
-| `whalec main.js -o app` | `app.c`、`app.h` 和宿主可执行文件 | Windows、Linux 的 x64、ARM64 使用随包的 `whale-link`，其他平台调用系统 GCC |
+| `whalec main.js -o app` | `app.c`、`app.h` 和宿主可执行文件 | Windows、Linux 的 x64、ARM64 使用 AOT 扩展的内存链接接口，其他平台调用系统 GCC |
 | 加 `--emit-c` | 仅 C 和头文件 | 无需目标头文件或 C 编译器 |
 | 加 `--cc gcc` | C、头文件和可执行文件 | 指定外部编译器，使用目标 CRT 和目标静态库 |
 | 加 `--target x86_64` | 另有 ELF 可重定位对象 | 宿主匹配时仍生成可执行文件，跨架构或加 `--emit-obj` 时保留对象供目标工具链链接 |

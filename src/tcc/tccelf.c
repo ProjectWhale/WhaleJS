@@ -1192,6 +1192,7 @@ static void add_init_array_defines(TCCState *s1, const char *section_name)
 }
 #endif
 
+#ifndef WHALE_TCC_JIT_ONLY
 static int tcc_add_support(TCCState *s1, const char *filename)
 {
     char buf[1024];
@@ -1252,6 +1253,8 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
             tcc_add_crt(s1, "crtn.o");
     }
 }
+
+#endif
 
 /* add various standard linker symbols (must be done after the
    sections are filled (for example after allocating common
@@ -1343,6 +1346,7 @@ ST_FUNC void resolve_common_syms(TCCState *s1)
     tcc_add_linker_symbols(s1);
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 static void tcc_output_binary(TCCState *s1, FILE *f,
                               const int *sec_order)
 {
@@ -1365,6 +1369,7 @@ static void tcc_output_binary(TCCState *s1, FILE *f,
     }
 }
 
+#endif
 ST_FUNC void fill_got_entry(TCCState *s1, ElfW_Rel *rel)
 {
     int sym_index = ELFW(R_SYM) (rel->r_info);
@@ -1410,6 +1415,7 @@ ST_FUNC void fill_got(TCCState *s1)
     }
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 /* See put_got_entry for a description.  This is the second stage
    where GOT references to local defined symbols are rewritten.  */
 static void fill_local_got_entries(TCCState *s1)
@@ -1911,8 +1917,23 @@ static int final_sections_reloc(TCCState *s1)
     return 0;
 }
 
-/* Create an ELF file on disk.
-   This function handle ELF specific layout requirements */
+/* Keep one ELF layout for standalone tools and in-memory AOT objects. */
+static void elf_write(TCCState *s, FILE *f, const void *bytes, size_t len)
+{
+    if (!len)
+        return;
+#ifdef WHALE_TCC_OBJECT
+    if (len > s->whale_capacity - s->whale_size) {
+        tcc_error_noabort("ELF section exceeds object buffer");
+        return;
+    }
+    memcpy(s->whale_object + s->whale_size, bytes, len);
+    s->whale_size += len;
+#else
+    fwrite(bytes, 1, len, f);
+#endif
+}
+
 static void tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr,
                            int file_offset, int *sec_order)
 {
@@ -1983,8 +2004,8 @@ static void tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr,
     ehdr.e_shnum = shnum;
     ehdr.e_shstrndx = shnum - 1;
 
-    fwrite(&ehdr, 1, sizeof(ElfW(Ehdr)), f);
-    fwrite(phdr, 1, phnum * sizeof(ElfW(Phdr)), f);
+    elf_write(s1, f, &ehdr, sizeof(ElfW(Ehdr)));
+    elf_write(s1, f, phdr, phnum * sizeof(ElfW(Phdr)));
     offset = sizeof(ElfW(Ehdr)) + phnum * sizeof(ElfW(Phdr));
 
     sort_syms(s1, symtab_section);
@@ -1992,19 +2013,19 @@ static void tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr,
         s = s1->sections[sec_order[i]];
         if (s->sh_type != SHT_NOBITS) {
             while (offset < s->sh_offset) {
-                fputc(0, f);
+                elf_write(s1, f, "", 1);
                 offset++;
             }
             size = s->sh_size;
             if (size)
-                fwrite(s->data, 1, size, f);
+                elf_write(s1, f, s->data, size);
             offset += size;
         }
     }
 
     /* output section headers */
     while (offset < ehdr.e_shoff) {
-        fputc(0, f);
+        elf_write(s1, f, "", 1);
         offset++;
     }
 
@@ -2025,7 +2046,7 @@ static void tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr,
             sh->sh_offset = s->sh_offset;
             sh->sh_size = s->sh_size;
         }
-        fwrite(sh, 1, sizeof(ElfW(Shdr)), f);
+        elf_write(s1, f, sh, sizeof(ElfW(Shdr)));
     }
 }
 
@@ -2033,6 +2054,18 @@ static void tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr,
 static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
                               ElfW(Phdr) *phdr, int file_offset, int *sec_order)
 {
+#ifdef WHALE_TCC_OBJECT
+    /* ET_REL has no program headers. Its section table follows the aligned
+       section data and is the last part of the file. */
+    if (file_offset < 0 || file_offset > INT_MAX - 3 || phnum ||
+        s1->nb_sections > UINT16_MAX)
+        return -1;
+    s1->whale_capacity = ((file_offset + 3) & -4) +
+                         (size_t)s1->nb_sections * sizeof(ElfW(Shdr));
+    s1->whale_object = tcc_malloc(s1->whale_capacity);
+    tcc_output_elf(s1, NULL, phnum, phdr, file_offset, sec_order);
+    return s1->nb_errors || s1->whale_size != s1->whale_capacity ? -1 : 0;
+#else
     int fd, mode, file_type;
     FILE *f;
 
@@ -2063,6 +2096,7 @@ static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
     fclose(f);
 
     return 0;
+#endif
 }
 
 /* Sort section headers by assigned sh_addr, remove sections
@@ -2297,6 +2331,8 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
         ret = elf_output_file(s, filename);
     return ret;
 }
+
+#endif /* !WHALE_TCC_JIT_ONLY */
 
 static void *load_data(int fd, unsigned long file_offset, unsigned long size)
 {
@@ -2623,6 +2659,7 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
     return ret;
 }
 
+#ifndef WHALE_TCC_JIT_ONLY
 typedef struct ArchiveHeader {
     char ar_name[16];           /* name of this member */
     char ar_date[12];           /* file mtime */
@@ -3112,3 +3149,4 @@ ST_FUNC int tcc_load_ldscript(TCCState *s1)
     return 0;
 }
 #endif /* !TCC_TARGET_PE */
+#endif /* !WHALE_TCC_JIT_ONLY */

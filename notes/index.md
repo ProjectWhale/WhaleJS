@@ -3530,3 +3530,11 @@ VAL 路径本身还有既有缺陷（多处 `[object Object]`、SEGV），不是
 <326>(SOLVED): AOT 使用原生函数和独立的元数据格式。见 current.md <326>
 
 <327>(TIPS): 检查脱离工具链的程序和可观察副作用。见 current.md <327>
+
+<328>(SOLVED): 固定嵌入程序的静态引擎依赖。见 current.md <328>
+
+<329>(SOLVED): 隔离主库的令牌 JIT 与可选离线编译器。见 current.md <329>
+
+<330>(SOLVED): 从内存生成独立程序和可重定位对象。见 current.md <330>
+
+<331>(SOLVED): 验证无 JIT 的 RISC-V 与 LoongArch64 GCC AOT。见 current.md <331>

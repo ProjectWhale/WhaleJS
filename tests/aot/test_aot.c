@@ -1,6 +1,7 @@
 #include "whale_aot.h"
 #include "whale_jit.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(v) do { if (!(v)) { fprintf(stderr, "check failed at line %d: %s\n", __LINE__, #v); return 1; } } while (0)
@@ -58,6 +59,31 @@ int main(void)
     CHECK(n == (JS_WhaleGetJitMode(ctx) == JS_JIT_OFF ? 0 : 1));
     CHECK(stats.units == 1 && stats.conservative == 2 && !stats.interpreted);
     CHECK(ftell(c) > 0 && ftell(h) > 0);
+    char *body, *header;
+    CHECK(JS_WhaleAOTEmitBuffer(ctx, &code, 1, &body, &header, NULL) == n);
+    CHECK(strlen(body) == (size_t)ftell(c) && strlen(header) == (size_t)ftell(h));
+    CHECK(strstr(body, "whale_safe_") && strstr(header, "whale_program"));
+    unsigned char *image = (unsigned char *)body;
+    CHECK(JS_WhaleAOTBuild(body, "unknown", &image, &size) < 0 && !image && !size);
+    const char *targets[] = {"x86_64", "arm64", "i386-pe"};
+    const int machines[] = {62, 183, 3};
+    for (unsigned i = 0; i < 3; i++) {
+        CHECK(!JS_WhaleAOTBuild(body, targets[i], &image, &size));
+        CHECK(size > 64 && !memcmp(image, "\177ELF", 4) && image[16] == 1);
+        CHECK(image[18] == machines[i] && !image[19]);
+        free(image);
+    }
+#ifdef WHALE_BUNDLED
+    for (int i = 0; i < 2; i++) {
+        CHECK(!JS_WhaleAOTBuild(body, NULL, &image, &size));
+        CHECK(size > 1024 && (!memcmp(image, "MZ", 2) || !memcmp(image, "\177ELF", 4)));
+        free(image);
+    }
+#else
+    CHECK(JS_WhaleAOTBuild(body, NULL, &image, &size) < 0 && !image && !size);
+#endif
+    free(body);
+    free(header);
     fclose(c);
     fclose(h);
     CHECK(JS_WhaleAOTBind(ctx, code, invalid, 2) == -1);

@@ -18767,8 +18767,7 @@ static int whale_tcc_compile(JSContext *ctx, const char *src, void **entry_out, 
     TCCState *s;
     void *fn;
 
-    /* the lexer must be OFF before anything in TinyCC defines a builtin macro,
-       otherwise tcc_define_symbol() would read our (finished) token stream */
+    /* Never resume a finished token stream on the next compilation. */
     whale_tok_active = 0;
 
     /* One TCCState for the whole process. tcc_new() rebuilds global compiler
@@ -19314,6 +19313,7 @@ done:
     return ok;
 }
 
+#if defined(WHALE_AOT_ENABLED) && !defined(WHALE_AOT_RUNTIME_ONLY)
 /* Offline artifacts may move between processes and CPUs. Never embed
    process-local atom numbers, shapes, dispatch ids or closure references.
    The small allowlist also excludes calls and any observable side effect. */
@@ -19383,8 +19383,10 @@ done:
     return result;
 }
 
+#endif
 #else /* !WHALE_JIT_AVAILABLE ------------------------------------------------ */
 
+#if defined(WHALE_AOT_ENABLED) && !defined(WHALE_AOT_RUNTIME_ONLY)
 int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
                           unsigned index, char **source, int *guard_pc)
 {
@@ -19394,6 +19396,7 @@ int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
     return 0;
 }
 
+#endif
 /* Interpreter-only builds keep the same API. Even unoptimised builds must
    link the per-compilation results referenced by the interpreter. */
 _Thread_local int whale_gen_pure;

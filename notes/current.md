@@ -11984,3 +11984,36 @@ tests/aot/verify_native.py 对照 Node 的 20000 笔跨模块结算结果。
 需要同时检查原始 fib.ts、丢弃表达式的 undefined 返回值、对象转换次数和
 重绑后的递归。verify_programs.py 另以解释器为参照逐个运行两个后端的成品。
 verify_link.py 检查宿主映像的代码与数据权限、地址重定位和错误路径。
+
+# <328>: 固定嵌入程序的静态引擎依赖
+SOLVED
+
+交叉构建曾用 -lwhalejs 搜索同目录下的 .a 与 .so。共享库先生成时会被优先选择，
+正在生成时会暴露尚无符号的文件。用原始 embed.c.o 和空 .so 可以重现
+JS_NewRuntime 未定义，在完整构建后再单独重链也会意外产生动态依赖。
+whalejs_static 现在直接导出静态归档路径。CI 在共享库已经生成后触发一次
+增量重链，预览包必须能脱离开发包运行。
+
+# <329>: 隔离主库的令牌 JIT 与可选离线编译器
+SOLVED
+
+主库只保留针对宿主 CPU 的令牌输入、代码生成、内存重定位及 GCC 对象输入。
+将 C 源码和大栈帧对照测试移到独立测试程序，继续检查栈探针。
+只有 AOT 归档启用离线函数生成及绑定。归档自带匹配版本的引擎，
+每个目标的 TinyCC 状态相互独立。verify_tcc_boundary.py 检查两份归档的符号。
+
+# <330>: 从内存生成独立程序和可重定位对象
+SOLVED
+
+JS_WhaleAOTEmitBuffer 生成头文件和 C，JS_WhaleAOTBuild 接收可信源码并返回成品。
+本机运行时模板只含运行所需的引擎和原生入口。构建时将符号按同一页基址归一，
+保留 ARM64 页内偏移并省去两块预留区的大段零字节。SDK 测试仅用公开头与
+AOT 归档构建调用方，在空 PATH 下取出程序，移除调用方后再运行。
+
+# <331>: 验证无 JIT 的 RISC-V 与 LoongArch64 GCC AOT
+SOLVED
+
+目标 whalec 可在 QEMU 中通过 --cc 调用宿主交叉 GCC，链接目标 SDK 的 AOT 库。
+两种架构均以 3 个保守函数和 0 个解释执行函数完成闭包用例，独立运行输出 42 43。
+LoongArch64 的 xmake 架构名和 Debian 包后缀为 loong64，工具链及 QEMU 使用
+loongarch64，ELF 机器编号为 258。详见 doc-internal/build.md。

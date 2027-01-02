@@ -1,6 +1,20 @@
 -- These two extensions only meet in the command-line tool.
 function whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, tcc_defs, windows)
     local bundled = tcc_defs and (windows or is_plat("linux"))
+    if bundled then
+        target("whale-aot-runtime")
+            set_kind("binary")
+            set_policy("build.fence", true)
+            add_files("src/whale_template.c", "src/whale_aot.c")
+            engine_common(true)
+            link_whale(false)
+            after_build(function (target)
+                local header = path.join(target:targetdir(), "generated", "whale_runtime.inc")
+                os.execv(is_host("windows") and "python" or "python3",
+                         {"tools/embed_runtime.py", target:targetfile(), header})
+            end)
+        target_end()
+    end
     for _, name in ipairs({"ts", "aot"}) do
         target("whalejs-" .. name)
             set_kind("static")
@@ -12,6 +26,15 @@ function whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, t
                 -- Include the actual objects. A static link dependency would
                 -- still require downstream consumers to supply libwhalejs.
                 engine_common()
+                add_defines("WHALE_AOT_ENABLED")
+                add_files("src/whale_image.c", "src/tcc/whale_tcc_x86_64.c",
+                          "src/tcc/whale_tcc_arm64.c", "src/tcc/whale_tcc_i386_pe.c")
+                if bundled then
+                    add_files("src/tcc/whale_tcc_aot.c")
+                    add_defines("WHALE_BUNDLED", tcc_defs)
+                    add_deps("whale-aot-runtime", {inherit = false})
+                    add_includedirs("$(builddir)/$(plat)/$(arch)/$(mode)/generated")
+                end
             else
                 add_defines(qjs_defines)
             end
@@ -23,7 +46,18 @@ function whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, t
             add_files("tests/" .. name .. "/test_" .. name .. ".c")
             add_deps("whalejs-" .. name)
             if name == "ts" then add_deps("whalejs_static") end
+            if name == "aot" and bundled then add_defines("WHALE_BUNDLED") end
             add_defines(qjs_defines)
+            link_whale(false)
+        target_end()
+    end
+
+    if jit_enabled then
+        target("whale_tcc_test")
+            set_kind("binary")
+            add_files("tests/aot/test_tcc.c")
+            add_includedirs("src", "src/tcc", "thirdparty/tcc-runtime")
+            add_defines(qjs_defines, tcc_defs)
             link_whale(false)
         target_end()
     end
@@ -48,16 +82,18 @@ function whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, t
     end
 
     if bundled then
+        target("whale_tcc_boundary_test")
+            set_kind("binary")
+            add_files("tests/aot/test_tcc_boundary.c")
+            add_deps("whalejs-aot")
+            add_defines(qjs_defines)
+            link_whale(false)
+        target_end()
         target("whale-link")
             set_kind("binary")
             add_files("src/whale_link.c")
-            add_includedirs("src/tcc", "thirdparty/tcc-runtime")
             add_deps("whalejs-aot")
-            add_defines(qjs_defines, tcc_defs)
-            if not jit_enabled then
-                add_files("src/tcc/whale_tcc_iface.c", "src/tcc/lib/libtcc1.c")
-                if windows then add_defines("TCC_TARGET_PE") end
-            end
+            add_defines(qjs_defines)
             link_whale(false)
         target_end()
         table.insert(drivers, "whale-link")
@@ -69,7 +105,8 @@ function whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, t
         set_rundir("$(projectdir)")
         add_files("src/whalec.c")
         add_deps("whalejs-ts", "whalejs-aot")
-        -- The drivers are separate processes, never linker inputs.
+        -- Preserve the standalone tools for SDK users. whalec itself calls
+        -- the in-process API, even for foreign objects.
         add_deps(drivers, {inherit = false})
         add_installfiles("tools/whale_ts.cjs", {prefixdir = "bin"})
         after_build(function (target)

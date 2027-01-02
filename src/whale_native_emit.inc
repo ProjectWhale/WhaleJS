@@ -1,14 +1,14 @@
 /* Static temporaries are numbered by QuickJS's verified incoming stack
    depths. At joins the same number always denotes the same live value. */
-static void whale_emit_copy(FILE *out, int dst, const char *src)
+static void whale_emit_copy(DynBuf *out, int dst, const char *src)
 {
-    fprintf(out, "    v[%d] = %s;\n"
+    dbuf_printf(out, "    v[%d] = %s;\n"
                  "    if (IS_REF(v[%d])) whale_retain(&v[%d]);\n", dst, src, dst, dst);
 }
 
-static void whale_emit_error(FILE *out, int next, int depth)
+static void whale_emit_error(DynBuf *out, int next, int depth)
 {
-    fprintf(out, " return whale_raise(f, %d, %d);\n", next, depth);
+    dbuf_printf(out, " return whale_raise(f, %d, %d);\n", next, depth);
 }
 
 static const char *const whale_binary_token[OP_COUNT] = {
@@ -17,30 +17,30 @@ static const char *const whale_binary_token[OP_COUNT] = {
     [OP_eq] = "==", [OP_neq] = "!=", [OP_strict_eq] = "==", [OP_strict_neq] = "!=",
 };
 
-static void whale_emit_binary(FILE *out, int op, int next, int depth)
+static void whale_emit_binary(DynBuf *out, int op, int next, int depth)
 {
     int a = depth - 2, b = depth - 1;
     const char *token = whale_binary_token[op];
     bool compare = op != OP_add && op != OP_sub && op != OP_mul && op != OP_div;
     /* Preserve -0 and non-int32 results, including overflow. Float values
        are kept as doubles. On 32-bit targets let QuickJS box the result. */
-    fputs("#if !defined(__i386__) && !defined(_M_IX86) && __SIZEOF_POINTER__ != 4\n", out);
-    fprintf(out, "    if ((v[%d].tag == T_INT || v[%d].tag == T_DOUBLE) &&\n"
+    dbuf_putstr(out, "#if !defined(__i386__) && !defined(_M_IX86) && __SIZEOF_POINTER__ != 4\n");
+    dbuf_printf(out, "    if ((v[%d].tag == T_INT || v[%d].tag == T_DOUBLE) &&\n"
                  "        (v[%d].tag == T_INT || v[%d].tag == T_DOUBLE)) {\n"
                  "        double a = v[%d].tag == T_INT ? v[%d].u.int32 : v[%d].u.float64;\n"
                  "        double b = v[%d].tag == T_INT ? v[%d].u.int32 : v[%d].u.float64;\n",
             a, a, b, b, a, a, a, b, b, b);
-    fprintf(out, "        v[%d].u.%s = a %s b;\n"
+    dbuf_printf(out, "        v[%d].u.%s = a %s b;\n"
                  "        v[%d].tag = %s;\n"
                  "    } else\n#endif\n", a, compare ? "int32" : "float64", token,
             a, compare ? "T_BOOL" : "T_DOUBLE");
-    fprintf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], a, next);
+    dbuf_printf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], a, next);
     whale_emit_error(out, next, depth);
 }
 
 /* All calls here consume the original slots directly. No opcode, PC
    dispatch, or per-instruction stack pointer update in the generated C. */
-static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d, int after)
+static bool whale_emit_direct(DynBuf *out, int op, WhaleOperand x, int pos, int d, int after)
 {
     int next = pos + x.size, n = (int)x.imm;
     const char *tag = "T_INT";
@@ -53,88 +53,88 @@ static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d,
     case OP_nop:
         break;
     case OP_push_atom_value:
-        fprintf(out, "    if (whale_literal(f, &v[%d], %d))", d, pos);
+        dbuf_printf(out, "    if (whale_literal(f, &v[%d], %d))", d, pos);
         whale_emit_error(out, next, d);
         break;
     case OP_object:
-        fprintf(out, "    if (whale_object(f, &v[%d]))", d);
+        dbuf_printf(out, "    if (whale_object(f, &v[%d]))", d);
         whale_emit_error(out, next, d);
         break;
     case OP_array_from:
-        fprintf(out, "    if (whale_array(f, &v[%d], %d))", d - n, n);
+        dbuf_printf(out, "    if (whale_array(f, &v[%d], %d))", d - n, n);
         whale_emit_error(out, next, d - n);
         break;
     case OP_get_array_el: case OP_get_array_el2:
-        fprintf(out, "    if (whale_element(f, &v[%d], %d, %d))",
+        dbuf_printf(out, "    if (whale_element(f, &v[%d], %d, %d))",
                 d - 2, next, op == OP_get_array_el2);
         whale_emit_error(out, next, d - 1 + (op == OP_get_array_el2));
         break;
     case OP_put_array_el:
-        fprintf(out, "    if (whale_set_element(f, &v[%d], %d))", d - 3, next);
+        dbuf_printf(out, "    if (whale_set_element(f, &v[%d], %d))", d - 3, next);
         whale_emit_error(out, next, d - 3);
         break;
     case OP_get_length:
-        fprintf(out, "    if (whale_length(f, &v[%d], %d))", d - 1, next);
+        dbuf_printf(out, "    if (whale_length(f, &v[%d], %d))", d - 1, next);
         whale_emit_error(out, next, d);
         break;
     case OP_define_method:
         if (x.imm & 3)
             return false; /* getters/setters */
-        fprintf(out, "    if (whale_method(f, &v[%d], %d, %d))", d - 2, pos, !!(x.imm & 4));
+        dbuf_printf(out, "    if (whale_method(f, &v[%d], %d, %d))", d - 2, pos, !!(x.imm & 4));
         whale_emit_error(out, next, d - 1);
         break;
     case OP_call_constructor:
-        fprintf(out, "    if (whale_construct(f, &v[%d], %d, %d))", d - n - 2, n, next);
+        dbuf_printf(out, "    if (whale_construct(f, &v[%d], %d, %d))", d - n - 2, n, next);
         whale_emit_error(out, next, d);
         break;
     case OP_throw:
-        fprintf(out, "    return whale_throw_value(f, &v[%d], %d, %d);\n", d - 1, next, d - 1);
+        dbuf_printf(out, "    return whale_throw_value(f, &v[%d], %d, %d);\n", d - 1, next, d - 1);
         break;
     case OP_mod: case OP_shr: case OP_or: case OP_xor: case OP_and: case OP_instanceof:
-        fprintf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], d - 2, next);
+        dbuf_printf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], d - 2, next);
         whale_emit_error(out, next, d);
         break;
     case OP_neg: case OP_inc: case OP_dec: case OP_post_inc: case OP_post_dec:
-        fprintf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], d - 1, next);
+        dbuf_printf(out, "    if (whale_js_%s(f, &v[%d], %d))", whale_op_names[op], d - 1, next);
         whale_emit_error(out, next, d);
         break;
     case OP_lnot:
-        fprintf(out, "    v[%d].u.int32 = !whale_truth(f, &v[%d]); v[%d].tag = T_BOOL;\n",
+        dbuf_printf(out, "    v[%d].u.int32 = !whale_truth(f, &v[%d]); v[%d].tag = T_BOOL;\n",
                 d - 1, d - 1, d - 1);
         break;
     case OP_for_of_start: case OP_for_await_of_start:
-        fprintf(out, "    if (whale_iterate(f, &v[%d], %d, %d))",
+        dbuf_printf(out, "    if (whale_iterate(f, &v[%d], %d, %d))",
                 d - 1, next, op == OP_for_await_of_start);
         whale_emit_error(out, next, d);
-        fprintf(out, "    v[%d].u.int32 = 0; v[%d].tag = T_CATCH;\n", d + 1, d + 1);
+        dbuf_printf(out, "    v[%d].u.int32 = 0; v[%d].tag = T_CATCH;\n", d + 1, d + 1);
         break;
     case OP_for_of_next:
-        fprintf(out, "    if (whale_advance(f, &v[%d], %d, %d))", d, next, -3 - n);
+        dbuf_printf(out, "    if (whale_advance(f, &v[%d], %d, %d))", d, next, -3 - n);
         whale_emit_error(out, next, d);
         break;
     case OP_iterator_close:
-        fprintf(out, "    whale_release(f, &v[%d]);\n"
+        dbuf_printf(out, "    whale_release(f, &v[%d]);\n"
                      "    if (whale_close_iterator(f, &v[%d], %d))", d - 2, d - 3, next);
         whale_emit_error(out, next, d - 2);
         break;
     case OP_catch:
-        fprintf(out, "    v[%d].u.int32 = %d; v[%d].tag = T_CATCH;\n", d, (int)x.target, d);
+        dbuf_printf(out, "    v[%d].u.int32 = %d; v[%d].tag = T_CATCH;\n", d, (int)x.target, d);
         break;
     case OP_nip_catch:
         if (after < 1 || after >= d)
             return false;
         /* QuickJS has already proved the enclosing catch depth. */
         if (d > after + 1)
-            fprintf(out, "    for (int i = %d; i >= %d; --i) whale_release(f, &v[i]);\n",
+            dbuf_printf(out, "    for (int i = %d; i >= %d; --i) whale_release(f, &v[i]);\n",
                     d - 2, after);
-        fprintf(out, "    v[%d] = v[%d];\n", after - 1, d - 1);
+        dbuf_printf(out, "    v[%d] = v[%d];\n", after - 1, d - 1);
         break;
     case OP_gosub:
-        fprintf(out, "    v[%d].u.int32 = %d; v[%d].tag = T_INT;\n"
+        dbuf_printf(out, "    v[%d].u.int32 = %d; v[%d].tag = T_INT;\n"
                      "    goto L%d;\n", d, next, d, (int)x.target);
         break;
     case OP_ret:
-        fprintf(out, "    continuation = v[%d].u.int32;\n    goto resume;\n", d - 1);
+        dbuf_printf(out, "    continuation = v[%d].u.int32;\n    goto resume;\n", d - 1);
         break;
     case OP_push_minus1: case OP_push_0: case OP_push_1: case OP_push_2:
     case OP_push_3: case OP_push_4: case OP_push_5: case OP_push_6: case OP_push_7:
@@ -148,7 +148,7 @@ static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d,
         if (op == OP_push_i8) n = (int8_t)n;
         if (op == OP_push_i16) n = (int16_t)n;
     constant:
-        fprintf(out, "    v[%d].u.int32 = %d; v[%d].tag = %s;\n", d, n, d, tag);
+        dbuf_printf(out, "    v[%d].u.int32 = %d; v[%d].tag = %s;\n", d, n, d, tag);
         break;
     case OP_get_loc0_loc1:
         whale_emit_copy(out, d, "local[0]");
@@ -159,28 +159,28 @@ static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d,
         whale_emit_copy(out, d, src);
         break;
     case OP_drop:
-        fprintf(out, "    if (IS_REF(v[%d])) whale_release(f, &v[%d]);\n", d - 1, d - 1);
+        dbuf_printf(out, "    if (IS_REF(v[%d])) whale_release(f, &v[%d]);\n", d - 1, d - 1);
         break;
     case OP_push_const: case OP_push_const8:
         snprintf(src, sizeof(src), "pool[%u]", x.imm);
         whale_emit_copy(out, d, src);
         break;
     case OP_set_loc_uninitialized:
-        fprintf(out, "    whale_assign(f, &local[%d], 0, 0);\n", n);
+        dbuf_printf(out, "    whale_assign(f, &local[%d], 0, 0);\n", n);
         break;
     case OP_get_loc_check: case OP_put_loc_check:
     case OP_get_var_ref_check: case OP_put_var_ref_check: {
         bool captured = op == OP_get_var_ref_check || op == OP_put_var_ref_check;
         if (captured)
-            fprintf(out, "    ref = whale_capture(f, %d);\n", n);
+            dbuf_printf(out, "    ref = whale_capture(f, %d);\n", n);
         else
-            fprintf(out, "    ref = &local[%d];\n", n);
-        fprintf(out, "    if (ref->tag == T_UNINITIALIZED && whale_tdz(f, %d, %d))", n, captured);
+            dbuf_printf(out, "    ref = &local[%d];\n", n);
+        dbuf_printf(out, "    if (ref->tag == T_UNINITIALIZED && whale_tdz(f, %d, %d))", n, captured);
         whale_emit_error(out, next, d);
         if (op == OP_get_loc_check || op == OP_get_var_ref_check)
             whale_emit_copy(out, d, "*ref");
         else
-            fprintf(out, "    whale_assign(f, ref, &v[%d], 0);\n", d - 1);
+            dbuf_printf(out, "    whale_assign(f, ref, &v[%d], 0);\n", d - 1);
         break;
     }
 #define WHALE_CELLS(operation)                                              \
@@ -198,61 +198,61 @@ static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d,
         whale_emit_copy(out, d, src);
         break;
     WHALE_CELLS(get_var_ref):
-        fprintf(out, "    ref = whale_capture(f, %d);\n", n);
+        dbuf_printf(out, "    ref = whale_capture(f, %d);\n", n);
         whale_emit_copy(out, d, "*ref");
         break;
     WHALE_CELLS(put_loc): case OP_put_loc8:
-        fprintf(out, "    whale_assign(f, &local[%d], &v[%d], 0);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, &local[%d], &v[%d], 0);\n", n, d - 1);
         break;
     WHALE_CELLS(set_loc): case OP_set_loc8:
-        fprintf(out, "    whale_assign(f, &local[%d], &v[%d], 1);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, &local[%d], &v[%d], 1);\n", n, d - 1);
         break;
     WHALE_CELLS(put_arg):
-        fprintf(out, "    whale_assign(f, &args[%d], &v[%d], 0);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, &args[%d], &v[%d], 0);\n", n, d - 1);
         break;
     WHALE_CELLS(set_arg):
-        fprintf(out, "    whale_assign(f, &args[%d], &v[%d], 1);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, &args[%d], &v[%d], 1);\n", n, d - 1);
         break;
     WHALE_CELLS(put_var_ref):
-        fprintf(out, "    whale_assign(f, whale_capture(f, %d), &v[%d], 0);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, whale_capture(f, %d), &v[%d], 0);\n", n, d - 1);
         break;
     WHALE_CELLS(set_var_ref):
-        fprintf(out, "    whale_assign(f, whale_capture(f, %d), &v[%d], 1);\n", n, d - 1);
+        dbuf_printf(out, "    whale_assign(f, whale_capture(f, %d), &v[%d], 1);\n", n, d - 1);
         break;
 #undef WHALE_CELLS
     case OP_push_this:
-        fprintf(out, "    if (whale_this(f, &v[%d]))", d);
+        dbuf_printf(out, "    if (whale_this(f, &v[%d]))", d);
         whale_emit_error(out, next, d);
         break;
     case OP_fclosure: case OP_fclosure8:
-        fprintf(out, "    if (whale_closure(f, &v[%d], %u))", d, x.imm);
+        dbuf_printf(out, "    if (whale_closure(f, &v[%d], %u))", d, x.imm);
         whale_emit_error(out, next, d);
         break;
     case OP_check_define_var: case OP_define_var:
-        fprintf(out, "    if (whale_%s(f, %d, %u))",
+        dbuf_printf(out, "    if (whale_%s(f, %d, %u))",
                 op == OP_define_var ? "declare" : "check_declaration", pos, x.imm);
         whale_emit_error(out, next, d);
         break;
     case OP_define_func:
-        fprintf(out, "    if (whale_declare_function(f, &v[%d], %d, %u))", d - 1, pos, x.imm);
+        dbuf_printf(out, "    if (whale_declare_function(f, &v[%d], %d, %u))", d - 1, pos, x.imm);
         whale_emit_error(out, next, d);
         break;
     case OP_get_var: case OP_get_var_undef:
-        fprintf(out, "    if (whale_global(f, &v[%d], %d, %d))", d, pos, op == OP_get_var);
+        dbuf_printf(out, "    if (whale_global(f, &v[%d], %d, %d))", d, pos, op == OP_get_var);
         whale_emit_error(out, next, d);
         break;
     case OP_put_var: case OP_put_var_init:
-        fprintf(out, "    if (whale_set_global(f, &v[%d], %d, %d))",
+        dbuf_printf(out, "    if (whale_set_global(f, &v[%d], %d, %d))",
                 d - 1, pos, op == OP_put_var_init);
         whale_emit_error(out, next, d - 1);
         break;
     case OP_get_field: case OP_get_field2:
-        fprintf(out, "    if (whale_property(f, &v[%d], %d, %d))",
+        dbuf_printf(out, "    if (whale_property(f, &v[%d], %d, %d))",
                 d - 1, pos, op == OP_get_field2);
         whale_emit_error(out, next, d);
         break;
     case OP_put_field: case OP_define_field:
-        fprintf(out, "    if (whale_store_property(f, &v[%d], %d, %d))",
+        dbuf_printf(out, "    if (whale_store_property(f, &v[%d], %d, %d))",
                 d - 2, pos, op == OP_define_field);
         whale_emit_error(out, next, d - 2 + (op == OP_define_field));
         break;
@@ -262,30 +262,30 @@ static bool whale_emit_direct(FILE *out, int op, WhaleOperand x, int pos, int d,
     case OP_call: case OP_tail_call: case OP_call_method: case OP_tail_call_method: {
         bool method = op == OP_call_method || op == OP_tail_call_method;
         int base = d - n - 1 - method;
-        fprintf(out, "    if (whale_js_call(f, &v[%d], %d, %d, %d))",
+        dbuf_printf(out, "    if (whale_js_call(f, &v[%d], %d, %d, %d))",
                 base, n, method, next);
         whale_emit_error(out, next, d);
         if (op == OP_tail_call || op == OP_tail_call_method)
-            fprintf(out, "    return whale_finish(f, %d, %d, &v[%d], 0);\n", next, base, base);
+            dbuf_printf(out, "    return whale_finish(f, %d, %d, &v[%d], 0);\n", next, base, base);
         break;
     }
     case OP_goto: case OP_goto8: case OP_goto16:
-        fputs("    if (whale_poll(f))", out);
+        dbuf_putstr(out, "    if (whale_poll(f))");
         whale_emit_error(out, (int)x.target, d);
-        fprintf(out, "    goto L%d;\n", (int)x.target);
+        dbuf_printf(out, "    goto L%d;\n", (int)x.target);
         break;
     case OP_if_true: case OP_if_true8: case OP_if_false: case OP_if_false8:
-        fprintf(out, "    condition = %swhale_truth(f, &v[%d]);\n"
+        dbuf_printf(out, "    condition = %swhale_truth(f, &v[%d]);\n"
                      "    if (whale_poll(f)) return whale_raise(f, condition ? %d : %d, %d);\n"
                      "    if (condition) goto L%d;\n",
                 op == OP_if_false || op == OP_if_false8 ? "!" : "",
                 d - 1, (int)x.target, next, d - 1, (int)x.target);
         break;
     case OP_return:
-        fprintf(out, "    return whale_finish(f, %d, %d, &v[%d], 0);\n", next, d - 1, d - 1);
+        dbuf_printf(out, "    return whale_finish(f, %d, %d, &v[%d], 0);\n", next, d - 1, d - 1);
         break;
     case OP_return_undef: case OP_return_async:
-        fprintf(out, "    return whale_finish(f, %d, %d, 0, %d);\n",
+        dbuf_printf(out, "    return whale_finish(f, %d, %d, 0, %d);\n",
                 next, d, op == OP_return_async);
         break;
     default:

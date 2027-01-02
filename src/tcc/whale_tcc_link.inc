@@ -1,5 +1,4 @@
-/* Offline host link. TinyCC's compiler and relocation writers are shared
-   with the JIT, but there is no runtime loader, dlsym or executable heap. */
+/* Offline host link. Only the AOT compiler owns this image and its symbols. */
 #include "../whale_link.h"
 
 static int whale_link_relocs(Section *sec, uintptr_t text_addr, uintptr_t data_addr,
@@ -55,14 +54,11 @@ int JS_WhaleLinkImage(const char *source, const WhaleLinkSymbol *symbols,
     ElfW(Sym) *sym;
     uint32_t text_used = 0;
     int entry, rc = -1;
-    /* The helper is a one-shot process. Never repurpose an engine's live
-       singleton or relocate code belonging to an earlier JIT compilation. */
-    if (tcc_state || !(s = tcc_new()))
+    if (!source || strlen(source) > INT_MAX || !symbols || !text || !data ||
+        !(s = whale_offline_begin()))
         return -1;
-    s->nostdinc = s->nostdlib = s->nocommon = s->whale_host_image = 1;
-    s->filetype = AFF_TYPE_C;
-    tcc_define_symbol(s, "WHALE_AOT_NO_MAIN", "1");
-    if (tcc_set_output_type(s, TCC_OUTPUT_OBJ) || tcc_add_file(s, source))
+    s->whale_host_image = 1;
+    if (tcc_set_output_type(s, TCC_OUTPUT_OBJ) || tcc_compile_string(s, source))
         goto done;
     /* No object reader or external resolver. All generated calls are direct
        and within branch range of the host runtime in the same template. */
@@ -130,6 +126,6 @@ int JS_WhaleLinkImage(const char *source, const WhaleLinkSymbol *symbols,
     }
     rc = 0;
 done:
-    tcc_delete(s);
+    whale_offline_end(s);
     return rc;
 }

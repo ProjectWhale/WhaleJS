@@ -79,7 +79,8 @@ with tempfile.TemporaryDirectory(dir="temp", prefix="link test ") as tmp:
         }
     """, encoding="ascii")
     run(linker, source, output)
-    check_sections(linker.read_bytes(), output.read_bytes())
+    template = tool.with_name("whale-aot-runtime" + suffix)
+    check_sections(template.read_bytes(), output.read_bytes())
     app = output.rename(run_dir / ("standalone" + suffix))
     source.unlink()
     linker.unlink()

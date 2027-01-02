@@ -87,9 +87,10 @@ elseif is_arch("arm64", "arm64-v8a", "aarch64") then
     tcc_defs = {"TCC_TARGET_ARM64"}
 end
 local jit_enabled = has_config("jit") and tcc_defs ~= nil
-if jit_enabled and is_win() then
+if tcc_defs and is_win() then
     table.insert(tcc_defs, "TCC_TARGET_PE")
-elseif not jit_enabled then
+end
+if not jit_enabled then
     table.insert(qjs_defines, "WHALE_JIT_OFF")
 end
 
@@ -104,15 +105,16 @@ local engine_sources = {
     SRC .. "/quickjs.c", SRC .. "/whale_jit.c", SRC .. "/dtoa.c", SRC .. "/libregexp.c",
     SRC .. "/libunicode.c", SRC .. "/quickjs-libc.c",
 }
+local jit_sources = {}
 -- x86-64 直发机器码后端（route B）：只在 x86_64 编译，与 TCC 后端共存
 -- （wrapper 仍走 TCC，只有 numeric core 走这里）。
 --   whale_wwx64.c  —— 新后端：单遍字节码走一遍建成语句缓存，def/use 位置直接
 --                     来自它，再做扩展线性扫描分配寄存器，直接发机器码。
 if jit_enabled and is_arch("x86_64", "x64") then
     if is_win() then
-        table.insert(engine_sources, SRC .. "/whale_emit_x64.c")
+        table.insert(jit_sources, SRC .. "/whale_emit_x64.c")
     end
-    table.insert(engine_sources, SRC .. "/whale_wwx64.c")
+    table.insert(jit_sources, SRC .. "/whale_wwx64.c")
 end
 
 -- Windows/MinGW 链接参数对齐 quickjs-ng 的 cmake MINGW 分支。
@@ -139,9 +141,12 @@ end
 -- enumerators (TOK_VOID, TOK_IF, ...). To use TinyCC's internals from the JIT
 -- codegen, add thin exported wrappers on the TinyCC side (the same pattern the
 -- libtcc API itself uses) and declare them here.
-local function engine_common()
+local function engine_common(runtime_only)
     add_files(engine_sources)
-    if jit_enabled then
+    if runtime_only then
+        add_defines("WHALE_JIT_OFF", "WHALE_AOT_ENABLED", "WHALE_AOT_RUNTIME_ONLY")
+    elseif jit_enabled then
+        if #jit_sources > 0 then add_files(jit_sources) end
         add_files(TCC .. "/whale_tcc_iface.c")
         -- TinyCC's runtime helpers (__divdi3/__fixunsdfdi/...), compiled into
         -- the library so the JIT needs no libtcc1-64.a at run time: they are
@@ -169,6 +174,12 @@ target("whalejs_static")
     set_basename("whalejs")
     engine_common()
     add_includedirs(SRC, { public = true })
+    -- The shared target has the same basename. Export the exact static
+    -- artifact so a parallel build can never resolve -lwhalejs to a .so.
+    on_load(function (target)
+        target:data_set("inherit.links.deplink", false)
+        target:add("links", path.absolute(target:targetfile()), {interface = true})
+    end)
     link_whale(false)
 
 -- WebAssembly 扩展：独立的静态库 libwhalejs-wasm.a，基于 wasm3。

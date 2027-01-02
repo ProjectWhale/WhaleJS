@@ -42,6 +42,16 @@ typedef struct JSWhaleAOTStats {
 int JS_WhaleAOTEmitProgram(JSContext *ctx, const JSValue *compiled, unsigned count,
                            FILE *c, FILE *h, JSWhaleAOTStats *stats);
 int JS_WhaleAOTEmit(JSContext *ctx, JSValueConst compiled, FILE *c, FILE *h);
+/* As above, with two NUL-terminated in-memory outputs. Release each with
+   free(). No streams, compiler processes or runtime files are required. */
+int JS_WhaleAOTEmitBuffer(JSContext *ctx, const JSValue *compiled, unsigned count,
+                          char **c, char **h, JSWhaleAOTStats *stats);
+/* Compile trusted, header-free source. NULL target produces a native
+   executable on bundled hosts. "x86_64", "arm64" and "i386-pe" produce
+   relocatable objects. Returns 0 and a buffer owned by the caller (free),
+   or -1 and no image. Serialize calls into the offline TinyCC backends. */
+int JS_WhaleAOTBuild(const char *source, const char *target,
+                     unsigned char **image, size_t *size);
 /* Trusted entries, in depth-first constant pool order, starting at root 0.
    The functions must outlive the JS context. */
 int JS_WhaleAOTBind(JSContext *ctx, JSValueConst compiled,

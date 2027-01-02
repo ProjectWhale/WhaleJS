@@ -35,7 +35,9 @@ void JS_WhalePinDrop(int reg);
 /* number of available registers */
 #define NB_REGS         25
 #define NB_ASM_REGS     16
+#ifndef WHALE_TCC_JIT_ONLY
 #define CONFIG_TCC_ASM
+#endif
 
 /* a register can belong to several classes. The classes must be
    sorted from more general to more precise (see gv2() code which does

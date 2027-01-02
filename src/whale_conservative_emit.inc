@@ -72,7 +72,7 @@ static WhaleOperand whale_decode_operand(const uint8_t *code, int pos)
 #include "whale_native_emit.inc"
 
 int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
-                                unsigned index, FILE *out)
+                                unsigned index, DynBuf *out)
 {
     const uint8_t *code = info->byte_code;
     int len = info->byte_code_len;
@@ -127,29 +127,29 @@ int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
             goto finish;
     }
 
-    fprintf(out, "static int whale_safe_%u(void *f) {\n", index);
-    fputs("    extern unsigned whale_safe_position(void *);\n"
+    dbuf_printf(out, "static int whale_safe_%u(void *f) {\n", index);
+    dbuf_putstr(out, "    extern unsigned whale_safe_position(void *);\n"
           "    extern int whale_safe_invalid(void *);\n"
           "    int status, condition;\n"
           "    void *slots[4];\n"
           "    whale_slots(f, slots);\n"
-          "    Cell *v = slots[0], *args = slots[1], *local = slots[2], *pool = slots[3], *ref;\n", out);
+          "    Cell *v = slots[0], *args = slots[1], *local = slots[2], *pool = slots[3], *ref;\n");
     if (resume) {
-        fputs("    unsigned continuation = whale_safe_position(f);\n", out);
+        dbuf_putstr(out, "    unsigned continuation = whale_safe_position(f);\n");
         if (used[OP_ret])
-            fputs("resume:\n", out);
-        fputs("    switch (continuation) {\n    case 0: break;\n", out);
+            dbuf_putstr(out, "resume:\n");
+        dbuf_putstr(out, "    switch (continuation) {\n    case 0: break;\n");
         for (pos = 1; pos < len; pos++) {
             if (marks[pos] & WHALE_PC_RESUME)
-                fprintf(out, "    case %d: goto L%d;\n", pos, pos);
+                dbuf_printf(out, "    case %d: goto L%d;\n", pos, pos);
         }
-        fputs("    default: return whale_safe_invalid(f);\n    }\n", out);
+        dbuf_putstr(out, "    default: return whale_safe_invalid(f);\n    }\n");
     }
     for (pos = 0; pos < len; ) {
         int op = code[pos];
         WhaleOperand x = whale_decode_operand(code, pos);
         if (marks[pos] & WHALE_PC_LABEL)
-            fprintf(out, "L%d:\n", pos);
+            dbuf_printf(out, "L%d:\n", pos);
         int depth = info->stack_level && pos < info->stack_level_len
                   ? info->stack_level[pos] : UINT16_MAX;
         if (depth != UINT16_MAX) {
@@ -159,27 +159,27 @@ int JS_WhaleRenderConservative(JSContext *ctx, const JSWhaleFuncInfo *info,
                 pos += x.size;
                 continue;
             }
-            fprintf(out, "    whale_live(f, %d);\n", depth);
+            dbuf_printf(out, "    whale_live(f, %d);\n", depth);
         }
         /* Complex language primitives still share the engine's C bodies,
            e.g. iterator closing, eval or the generator suspension protocol. */
-        fprintf(out, "    { extern int whale_op_%s(void *, unsigned, unsigned, unsigned);\n"
+        dbuf_printf(out, "    { extern int whale_op_%s(void *, unsigned, unsigned, unsigned);\n"
                      "      status = whale_op_%s(f, %d, %uu, %uu);\n"
                      "      if (status) return status; }\n",
                 whale_op_names[op], whale_op_names[op], pos, x.imm, x.extra);
         if (op == OP_ret) {
-            fputs("    continuation = whale_safe_position(f);\n    goto resume;\n", out);
+            dbuf_putstr(out, "    continuation = whale_safe_position(f);\n    goto resume;\n");
         } else if (op == OP_goto || op == OP_goto8 || op == OP_goto16 ||
                    op == OP_gosub) {
-            fprintf(out, "    goto L%d;\n", (int)x.target);
+            dbuf_printf(out, "    goto L%d;\n", (int)x.target);
         } else if (x.target >= 0 && op != OP_catch) {
-            fprintf(out, "    if (whale_safe_position(f) == %d) goto L%d;\n",
+            dbuf_printf(out, "    if (whale_safe_position(f) == %d) goto L%d;\n",
                     (int)x.target, (int)x.target);
         }
         pos += x.size;
     }
-    fputs("    return whale_safe_invalid(f);\n}\n", out);
-    if (ferror(out)) {
+    dbuf_putstr(out, "    return whale_safe_invalid(f);\n}\n");
+    if (dbuf_error(out)) {
         JS_ThrowInternalError(ctx, "cannot write conservative AOT function");
         result = -1;
     } else {

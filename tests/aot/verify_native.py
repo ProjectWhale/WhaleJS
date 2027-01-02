@@ -38,6 +38,16 @@ def check(root, name, expected):
 
 
 def verify(root):
+    # The executable and all three object backends must work in a directory
+    # with no SDK, runtime template, external compiler or sibling tools.
+    compiler = Path(shutil.copy2(WH, root))
+    (root / "solo.js").write_text("console.log(42)")
+    run(compiler, "solo.js", cwd=root, isolated=True)
+    check(root, "solo", "42")
+    for target in ("x86_64", "arm64", "i386-pe"):
+        run(compiler, "solo.js", "--target", target, "--emit-obj", cwd=root, isolated=True)
+        assert (root / "solo.o").read_bytes()[:4] == b"\x7fELF"
+        (root / "solo.o").unlink()
     (root / "fib.ts").write_text(FIB)
     report, _ = run(WH, "fib.ts", cwd=root, isolated=True)
     assert "1 native," in report and "0 interpreted" in report, report
