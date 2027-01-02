@@ -1,13 +1,15 @@
-/* In-process checker for small, strictly typed scripts. Parse the supported
-   grammar rather than guessing whether a colon is a type annotation. The
-   input stays immutable so bindings can point directly at their names. */
+/* QuickJS owns JS parsing. At declaration sites it calls this checker to
+   consume type syntax and collect hints. Expression inference never drives
+   the JS token stream. Bindings point into the immutable input. */
+#include "whale_ts_parser.h"
 enum { TS_BINDINGS = 256, TS_PARAMS = 32, TS_DEPTH = 64, TS_MEMBERS = 1024 };
 enum { TS_END, TS_WORD, TS_STRING, TS_NUMBER, TS_BIGINT, TS_PUNCT };
 enum { TS_VALUE, TS_CONST_VALUE, TS_FUNCTION, TS_ALIAS, TS_CLASS };
 /* Primitive types share the public enum. Keep object structure until the
    hint boundary. Fresh literals additionally get excess property checks. */
-enum { TS_VOID = JS_WHALE_BIGINT + 1, TS_RECORD, TS_FRESH = 0x10000 };
+enum { TS_VOID = JS_WHALE_BIGINT + 1, TS_ANY, TS_RECORD, TS_FRESH = 0x10000 };
 enum { TS_UNSET, TS_FIELD_INIT, TS_CTOR_INIT };
+enum { TS_CLOSED, TS_EXTENSIBLE, TS_DYNAMIC };
 
 typedef struct {
     const char *text;
@@ -21,7 +23,7 @@ typedef struct {
 } TSBinding;
 
 typedef struct {
-    int argc, args[TS_PARAMS];
+    int argc, args[TS_PARAMS], flexible;
 } TSSignature;
 
 typedef struct {
@@ -30,16 +32,29 @@ typedef struct {
 } TSMember;
 
 typedef struct {
-    int first, constructor;
+    int first, constructor, shape;
 } TSObject;
+
+typedef struct {
+    TSBinding unnamed, *binding;
+    const char *owner;
+    int count, scope, receiver, phase;
+    int result, inferred, constructor;
+} TSFunction;
+
+typedef struct {
+    TSBinding unnamed, *binding, *method;
+    int interfaces[TS_BINDINGS], count, receiver;
+} TSClass;
 
 typedef struct {
     JSContext *ctx;
     JSWhaleTSResult *out;
-    const char *source, *cursor, *end;
+    const char *source, *cursor, *end, *erased;
     char *body;
     TSToken tok;
-    int newline, count, scope;
+    int newline, count, scope, lexical, probing, typed;
+    int scopes[TS_BINDINGS];
     TSBinding bindings[TS_BINDINGS];
     const char *owner;
     int receiver, phase, type_depth;
@@ -47,11 +62,14 @@ typedef struct {
     TSObject objects[TS_BINDINGS];
     TSMember members[TS_MEMBERS];
     TSSignature signatures[TS_BINDINGS];
+    TSFunction functions[TS_DEPTH];
+    TSClass classes[TS_DEPTH];
+    int function_depth, class_depth, needs_module;
 } TSParser;
 
 static int simple_error(TSParser *p, const char *reason)
 {
-    if (!JS_HasException(p->ctx))
+    if (!p->probing && !JS_HasException(p->ctx))
         JS_ThrowSyntaxError(p->ctx, "Simple TypeScript at byte %zu: %s",
                             (size_t)(p->tok.text - p->source), reason);
     return -1;
@@ -124,7 +142,10 @@ static void simple_next(TSParser *p)
     } else if (first == '\'' || first == '"') {
         p->tok.kind = TS_STRING;
         while (s < end && *s != first && *s != '\r' && *s != '\n') {
-            if (*s == '\\' && s + 1 < end) s++;
+            if (*s == '\\' && s + 1 < end) {
+                s++;
+                if (*s == '\r' && s + 1 < end && s[1] == '\n') s++;
+            }
             s++;
         }
         if (s == end || *s != first)
@@ -195,10 +216,12 @@ static TSBinding *simple_declare(TSParser *p, int kind)
 {
     TSBinding *old = simple_find(p);
     if (p->tok.kind != TS_WORD || p->count == TS_BINDINGS ||
-        (old && old >= p->bindings + p->scope)) {
+        (kind == TS_ALIAS && old && old >= p->bindings + p->scope &&
+         p->scopes[old - p->bindings] == p->lexical)) {
         simple_error(p, "invalid, duplicate or excessive declarations");
         return NULL;
     }
+    p->scopes[p->count] = p->lexical;
     TSBinding *b = &p->bindings[p->count++];
     *b = (TSBinding){p->tok, kind, JS_WHALE_UNKNOWN, -1};
     simple_next(p);
@@ -208,6 +231,8 @@ static TSBinding *simple_declare(TSParser *p, int kind)
 /* Preserve line breaks for ASI and source locations. */
 static void simple_erase(TSParser *p, const char *start, const char *end)
 {
+    p->erased = end;
+    p->typed = 1;
     for (; start < end; start++) {
         if (simple_separator(start, end)) start += 2;
         else if (*start != '\n' && *start != '\r') p->body[start - p->source] = ' ';
@@ -220,7 +245,7 @@ static int simple_new_object(TSParser *p)
 {
     if (p->object_count == TS_BINDINGS)
         return simple_error(p, "too many object types");
-    p->objects[p->object_count] = (TSObject){-1, -1};
+    p->objects[p->object_count] = (TSObject){-1, -1, 0};
     return TS_RECORD + p->object_count++;
 }
 
@@ -231,6 +256,7 @@ static TSObject *simple_object(TSParser *p, int type)
 
 static JSWhaleType simple_category(int type)
 {
+    if (type == TS_ANY) return JS_WHALE_UNKNOWN;
     return type >= TS_RECORD ? JS_WHALE_OBJECT : (JSWhaleType)type;
 }
 
@@ -243,6 +269,18 @@ static TSMember *simple_member(TSParser *p, int type, TSToken key)
             return &p->members[n];
     }
     return NULL;
+}
+
+/* JS constructor properties, empty dictionaries and prototype methods
+   need not have an own field in the structural description. */
+static int simple_dynamic_member(TSParser *p, int type)
+{
+    return type == TS_ANY || type == JS_WHALE_STRING ||
+           (type >= TS_RECORD && simple_object(p, type)->shape == TS_DYNAMIC) ||
+           simple_is(p, "toString") || simple_is(p, "valueOf") ||
+           simple_is(p, "hasOwnProperty") ||
+           (type == JS_WHALE_NUMBER && (simple_is(p, "toFixed") ||
+             simple_is(p, "toPrecision") || simple_is(p, "toExponential")));
 }
 
 static TSMember *simple_add_member(TSParser *p, int type)
@@ -274,7 +312,7 @@ static int simple_readable(TSParser *p, TSMember *m)
    Bound work even for deeply shared subgraphs of previously declared types. */
 static int simple_compatible(TSParser *p, int expected, int actual, int depth, int *budget)
 {
-    if (expected == actual) return 1;
+    if (expected == actual || expected == TS_ANY || actual == TS_ANY) return 1;
     if (expected < TS_RECORD || actual < TS_RECORD || depth >= TS_DEPTH) return 0;
     if (actual & TS_FRESH) {
         for (int n = simple_object(p, actual)->first; n >= 0; n = p->members[n].next)
@@ -321,6 +359,7 @@ static int simple_type(TSParser *p, const char *start)
         p->type_depth--;
         if (type < 0) return -1;
     } else if (simple_is(p, "number")) type = JS_WHALE_NUMBER;
+    else if (simple_is(p, "any")) type = TS_ANY;
     else if (simple_is(p, "string")) type = JS_WHALE_STRING;
     else if (simple_is(p, "boolean")) type = JS_WHALE_BOOLEAN;
     else if (simple_is(p, "bigint")) type = JS_WHALE_BIGINT;
@@ -338,7 +377,7 @@ static int simple_annotation(TSParser *p)
     return simple_take(p, ":") ? simple_type(p, start) : JS_WHALE_UNKNOWN;
 }
 
-static int simple_parameters(TSParser *p, int declare)
+static int simple_parameters(TSParser *p)
 {
     if (p->signature_count == TS_BINDINGS || !simple_take(p, "("))
         return simple_error(p, "expected parameter list or too many signatures");
@@ -347,16 +386,13 @@ static int simple_parameters(TSParser *p, int declare)
     while (!simple_is(p, ")")) {
         if (sig->argc == TS_PARAMS || p->tok.kind != TS_WORD)
             return simple_error(p, "invalid parameter list");
-        TSBinding *param = NULL;
-        if (declare) {
-            param = simple_declare(p, TS_VALUE);
-            if (!param) return -1;
-        } else {
-            simple_next(p);
-        }
+        simple_next(p);
         int type = simple_annotation(p);
-        if (type <= 0) return simple_error(p, "parameter requires a type");
-        if (param) param->type = type;
+        if (type < 0) return -1;
+        if (!type) {
+            type = TS_ANY;
+            p->out->implicit_any_count++;
+        }
         sig->args[sig->argc++] = type;
         if (!simple_take(p, ",")) break;
     }
@@ -386,7 +422,7 @@ static int simple_object_type(TSParser *p)
         if (!m) return -1;
         if (simple_is(p, "(")) {
             m->field.kind = TS_FUNCTION;
-            m->field.signature = simple_parameters(p, 0);
+            m->field.signature = simple_parameters(p);
             if (m->field.signature < 0) return -1;
             m->field.type = simple_result_type(p);
         } else {
@@ -403,6 +439,7 @@ static int simple_literal(TSParser *p, int depth)
 {
     int type = simple_new_object(p);
     if (type < 0) return -1;
+    simple_object(p, type)->shape = simple_is(p, "}") ? TS_DYNAMIC : TS_EXTENSIBLE;
     while (!simple_is(p, "}")) {
         TSBinding *shorthand = simple_find(p);
         TSMember *m = simple_add_member(p, type);
@@ -433,13 +470,14 @@ static int simple_call(TSParser *p, const TSSignature *sig, int depth)
         do {
             int arg = simple_expr(p, 0, depth + 1);
             if (arg < 0) return -1;
-            if (sig && (n >= (size_t)sig->argc || !simple_matches(p, sig->args[n], arg)))
+            if (sig && ((!sig->flexible && n >= (size_t)sig->argc) ||
+                        (n < (size_t)sig->argc && !simple_matches(p, sig->args[n], arg))))
                 return simple_mismatch(p, "argument type or count mismatch");
             n++;
         } while (simple_take(p, ","));
     }
     if (!simple_take(p, ")")) return simple_error(p, "expected ')'");
-    if (sig && n != (size_t)sig->argc)
+    if (sig && !sig->flexible && n != (size_t)sig->argc)
         return simple_mismatch(p, "argument count mismatch");
     return 0;
 }
@@ -457,7 +495,7 @@ static int simple_primary(TSParser *p, int depth)
         int type = simple_expr(p, 5, depth + 1);
         if (type < 0) return -1;
         if (op == '!') return JS_WHALE_BOOLEAN;
-        if (type == JS_WHALE_NUMBER || (op == '-' && type == JS_WHALE_BIGINT))
+        if (type == TS_ANY || type == JS_WHALE_NUMBER || (op == '-' && type == JS_WHALE_BIGINT))
             return type;
         return simple_mismatch(p, "invalid numeric operand");
     }
@@ -471,8 +509,10 @@ static int simple_primary(TSParser *p, int depth)
         TSBinding *cls = simple_find(p);
         if (!cls || cls->kind != TS_CLASS || cls->type == p->receiver)
             return simple_error(p, "expected a previously defined class");
-        int id = simple_object(p, cls->type)->constructor;
-        const TSSignature empty = {0};
+        TSObject *obj = simple_object(p, cls->type);
+        int id = obj->constructor;
+        /* Unannotated classes can forward arguments to a base constructor. */
+        const TSSignature empty = { .flexible = obj->shape == TS_DYNAMIC };
         simple_next(p);
         if (simple_call(p, id < 0 ? &empty : &p->signatures[id], depth) < 0)
             return -1;
@@ -513,6 +553,7 @@ static int simple_expr(TSParser *p, int min_prec, int depth)
     if (lhs < 0) return -1;
     while (simple_take(p, ".")) {
         TSMember *m = simple_member(p, lhs, p->tok);
+        if (!m && simple_dynamic_member(p, lhs)) return TS_ANY;
         if (!m) return simple_mismatch(p, "unknown member");
         if (!simple_readable(p, m))
             return simple_mismatch(p, "member read before initialization");
@@ -530,7 +571,9 @@ static int simple_expr(TSParser *p, int min_prec, int depth)
         if (rhs < 0) return -1;
         if (lhs == TS_VOID || rhs == TS_VOID)
             return simple_mismatch(p, "void expression has no value");
-        if (add && (lhs == JS_WHALE_STRING || rhs == JS_WHALE_STRING))
+        if (lhs == TS_ANY || rhs == TS_ANY)
+            lhs = prec <= 2 ? JS_WHALE_BOOLEAN : TS_ANY;
+        else if (add && (lhs == JS_WHALE_STRING || rhs == JS_WHALE_STRING))
             lhs = JS_WHALE_STRING;
         else if (lhs != rhs || (prec > 2 && lhs != JS_WHALE_NUMBER && lhs != JS_WHALE_BIGINT))
             return simple_mismatch(p, "incompatible binary operands");
@@ -542,28 +585,10 @@ static int simple_expr(TSParser *p, int min_prec, int depth)
         if (yes < 0 || !simple_take(p, ":")) return simple_error(p, "expected ':'");
         int no = simple_expr(p, 0, depth + 1);
         if (no < 0) return -1;
-        if (yes != no) return simple_error(p, "mixed conditional result needs full TypeScript");
+        if (yes != no) return TS_ANY;
         return yes;
     }
     return lhs;
-}
-
-static int simple_variable(TSParser *p)
-{
-    int kind = simple_is(p, "const") ? TS_CONST_VALUE : TS_VALUE;
-    simple_next(p);
-    TSBinding *b = simple_declare(p, kind);
-    if (!b) return -1;
-    int type = simple_annotation(p);
-    if (type < 0 || !simple_take(p, "=")) return simple_error(p, "expected initializer");
-    int value = simple_expr(p, 0, 0);
-    if (value < 0) return -1;
-    if (value == TS_VOID || (type && !simple_matches(p, type, value)))
-        return simple_mismatch(p, "initializer type mismatch");
-    b->type = type ? type : value & ~TS_FRESH;
-    if (simple_end(p) < 0) return -1;
-    return ts_add_local(p->ctx, p->out, p->owner, b->name.text, b->name.size,
-                        simple_category(b->type));
 }
 
 /* Look ahead through a dotted path. Expressions such as obj.method()
@@ -582,6 +607,18 @@ static int simple_assignment(TSParser *p)
         if (field && !simple_readable(p, field))
             return simple_mismatch(p, "member read before initialization");
         field = simple_member(p, type, p->tok);
+        if (!field && simple_dynamic_member(p, type)) return 1;
+        if (!field && type >= TS_RECORD && simple_object(p, type)->shape == TS_EXTENSIBLE) {
+            /* A JS object literal can acquire additional own properties.
+               Explicit interface and object annotations stay closed. */
+            TSToken name = p->tok;
+            simple_next(p);
+            if (simple_is(p, "=")) {
+                simple_object(p, type)->shape = TS_DYNAMIC;
+                return 1;
+            }
+            p->tok = name;
+        }
         if (!field) return simple_mismatch(p, "unknown member");
         type = field->field.type;
         simple_next(p);
@@ -602,11 +639,6 @@ static int simple_assignment(TSParser *p)
     if (field && self && p->phase == TS_CTOR_INIT && !field->initialized)
         field->initialized = TS_CTOR_INIT;
     return simple_end(p) < 0 ? -1 : 1;
-}
-
-static int simple_is_variable(TSParser *p)
-{
-    return simple_is(p, "const") || simple_is(p, "let") || simple_is(p, "var");
 }
 
 static int simple_hint(TSParser *p, TSBinding *fn)
@@ -634,107 +666,6 @@ static int simple_hint(TSParser *p, TSBinding *fn)
     return 0;
 }
 
-static int simple_function(TSParser *p, TSBinding *fn, int constructor)
-{
-    if (!fn) return -1;
-    p->scope = p->count;
-    fn->signature = simple_parameters(p, 1);
-    if (fn->signature < 0) return -1;
-    fn->type = constructor ? TS_VOID : simple_result_type(p);
-    if (fn->type < 0 || !simple_take(p, "{")) return simple_error(p, "expected function body");
-    if (simple_hint(p, fn) < 0) return -1;
-    p->phase = constructor ? TS_CTOR_INIT : TS_UNSET;
-
-    while (!simple_is(p, "return") && !simple_is(p, "}")) {
-        if (simple_take(p, ";")) continue;
-        if (simple_is_variable(p)) {
-            if (simple_variable(p) < 0) return -1;
-        } else {
-            int assigned = simple_assignment(p);
-            if (assigned < 0) return -1;
-            if (!assigned && (simple_expr(p, 0, 0) < 0 || simple_end(p) < 0))
-                return -1;
-        }
-    }
-    int result = TS_VOID;
-    if (!constructor && simple_take(p, "return")) {
-        if (p->newline) return simple_error(p, "expected return expression on the same line");
-        result = simple_expr(p, 0, 0);
-        if (result < 0 || simple_end(p) < 0) return -1;
-    }
-    if (fn->type && !simple_matches(p, fn->type, result))
-        return simple_mismatch(p, "return type mismatch");
-    if (!fn->type) fn->type = result & ~TS_FRESH;
-    if (!simple_take(p, "}")) return simple_error(p, "expected '}'");
-    p->count = p->scope;
-    p->scope = p->phase = 0;
-    p->owner = NULL;
-    return 0;
-}
-
-static int simple_class(TSParser *p)
-{
-    TSBinding *cls = simple_declare(p, TS_CLASS);
-    if (!cls || (cls->type = simple_new_object(p)) < 0) return -1;
-    int interfaces[TS_BINDINGS], count = 0;
-    const char *start = p->tok.text;
-    if (simple_take(p, "implements")) {
-        do {
-            TSBinding *alias = simple_find(p);
-            if (!alias || alias->kind != TS_ALIAS || alias->type < TS_RECORD ||
-                count == TS_BINDINGS)
-                return simple_error(p, "expected a named interface");
-            interfaces[count++] = alias->type;
-            simple_next(p);
-        } while (simple_take(p, ","));
-        simple_erase(p, start, p->tok.text);
-    }
-    if (!simple_take(p, "{")) return simple_error(p, "expected class body");
-    TSObject *obj = simple_object(p, cls->type);
-    p->receiver = cls->type;
-    while (!simple_take(p, "}")) {
-        if (simple_take(p, ";")) continue;
-        if (simple_take(p, "constructor")) {
-            TSBinding ctor = { .name = cls->name, .kind = TS_FUNCTION };
-            if (obj->constructor >= 0) return simple_error(p, "duplicate constructor");
-            if (simple_function(p, &ctor, 1) < 0) return -1;
-            obj->constructor = ctor.signature;
-            continue;
-        }
-        TSMember *m = simple_add_member(p, cls->type);
-        if (!m) return -1;
-        if (simple_is(p, "(")) {
-            m->field.kind = TS_FUNCTION;
-            if (simple_function(p, &m->field, 0) < 0) return -1;
-            m->initialized = TS_FIELD_INIT;
-        } else {
-            int declared = simple_annotation(p);
-            if (declared < 0) return -1;
-            if (simple_take(p, "=")) {
-                p->phase = TS_FIELD_INIT;
-                int init = simple_expr(p, 0, 0);
-                p->phase = TS_UNSET;
-                if (init < 0) return -1;
-                if (init == TS_VOID || (declared && !simple_matches(p, declared, init)))
-                    return simple_mismatch(p, "field type mismatch");
-                if (!declared) declared = init & ~TS_FRESH;
-                m->initialized = TS_FIELD_INIT;
-            }
-            if (!declared) return simple_error(p, "field requires a type or initializer");
-            m->field.type = declared;
-            if (simple_end(p) < 0) return -1;
-        }
-    }
-    p->receiver = 0;
-    for (int n = obj->first; n >= 0; n = p->members[n].next)
-        if (!p->members[n].initialized)
-            return simple_mismatch(p, "class field not initialized");
-    for (int i = 0; i < count; i++)
-        if (!simple_matches(p, interfaces[i], cls->type))
-            return simple_mismatch(p, "class does not implement interface");
-    return 0;
-}
-
 /* Erased alias names cannot be checked by the JS parser. */
 static int simple_reserved_alias(TSParser *p)
 {
@@ -753,52 +684,10 @@ static int simple_reserved_alias(TSParser *p)
     return 0;
 }
 
-static int simple_script(TSParser *p)
-{
-    simple_next(p);
-    while (p->tok.kind != TS_END && !JS_HasException(p->ctx)) {
-        const char *start = p->tok.text;
-        if (simple_take(p, ";")) continue;
-        if (simple_take(p, "interface")) {
-            if (p->newline || simple_reserved_alias(p)) return simple_error(p, "invalid interface name");
-            TSBinding *alias = simple_declare(p, TS_ALIAS);
-            if (!alias || !simple_is(p, "{")) return simple_error(p, "expected interface body");
-            alias->type = simple_type(p, start);
-            if (alias->type < 0) return -1;
-            p->body[start - p->source] = ';';
-        } else if (simple_take(p, "class")) {
-            if (simple_class(p) < 0) return -1;
-        } else if (simple_take(p, "type")) {
-            if (p->newline || simple_reserved_alias(p)) return simple_error(p, "invalid alias name");
-            TSBinding *alias = simple_declare(p, TS_ALIAS);
-            if (!alias || !simple_take(p, "=")) return simple_error(p, "expected alias");
-            alias->type = simple_type(p, start);
-            if (alias->type < 0 || simple_end(p) < 0) return -1;
-            /* Keep adjacent expressions separate even without explicit semicolons. */
-            p->body[start - p->source] = ';';
-        } else if (simple_take(p, "function")) {
-            if (simple_function(p, simple_declare(p, TS_FUNCTION), 0) < 0) return -1;
-        } else if (simple_is_variable(p)) {
-            if (simple_variable(p) < 0) return -1;
-        } else {
-            int assigned = simple_assignment(p);
-            if (assigned < 0) return -1;
-            if (assigned) continue;
-            if (!simple_find(p) && simple_take(p, "console")) {
-                if (!simple_take(p, ".") || !simple_take(p, "log"))
-                    return simple_error(p, "expected console.log");
-                if (simple_call(p, NULL, 0) < 0) return -1;
-            } else if (simple_expr(p, 0, 0) < 0) {
-                return -1;
-            }
-            if (simple_end(p) < 0) return -1;
-        }
-    }
-    return JS_HasException(p->ctx) ? -1 : 0;
-}
+#include "whale_ts_visit.inc"
 
 static int simple_analyze(JSContext *ctx, const char *source, size_t len,
-                          JSWhaleTSResult *out)
+                          JSWhaleTSResult *out, int source_only)
 {
     static const char strict[] = "\"use strict\";\n";
     *out = (JSWhaleTSResult){0};
@@ -810,24 +699,48 @@ static int simple_analyze(JSContext *ctx, const char *source, size_t len,
     if (!p) return -1;
     char *js = js_malloc(ctx, len + sizeof(strict));
     int rc = -1;
-    if (!js) goto done;
+    char *input = js_strndup(ctx, source, len);
+    if (!js || !input) goto done;
+    int eval_type = JS_EVAL_TYPE_GLOBAL;
+retry:
     p->ctx = ctx;
     p->out = out;
-    p->cursor = p->source = source;
-    p->end = source + len;
+    p->cursor = p->source = input;
+    p->end = input + len;
     p->body = js + sizeof(strict) - 1;
     memcpy(js, strict, sizeof(strict) - 1);
     memcpy(p->body, source, len);
     p->body[len] = 0;
-    if (len >= 3 && !memcmp(source, "\xef\xbb\xbf", 3)) p->cursor += 3;
-    if (simple_script(p) < 0) goto done;
+    const WhaleTypeParser parser = {p, simple_visit};
+    if (JS_WhaleParseTypes(ctx, input, len, &parser, eval_type) < 0 || JS_HasException(ctx)) {
+        if (p->needs_module && eval_type == JS_EVAL_TYPE_GLOBAL && !JS_HasException(ctx)) {
+            JS_WhaleTSFree(ctx, out);
+            memset(p, 0, sizeof(*p));
+            eval_type = JS_EVAL_TYPE_MODULE;
+            goto retry;
+        }
+        goto done;
+    }
+    /* A shebang is only recognized at offset zero, before our directive. */
+    if (len >= 2 && input[0] == '#' && input[1] == '!')
+        p->body[0] = p->body[1] = '/';
 
-    JSValue text = JS_NewStringLen(ctx, js, len + sizeof(strict) - 1);
+    if (source_only && p->typed && eval_type == JS_EVAL_TYPE_GLOBAL) {
+        /* The original may have been a non-strict script. Check the
+           emitted strict source as well, without executing user code. */
+        JSValue code = JS_Eval(ctx, js, len + sizeof(strict) - 1, "<simple.ts>",
+                               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(code)) goto done;
+        JS_FreeValue(ctx, code);
+    }
+    JSValue text = p->typed ? JS_NewStringLen(ctx, js, len + sizeof(strict) - 1)
+                            : JS_NewStringLen(ctx, source, len);
     if (JS_IsException(text)) goto done;
     out->js = JS_ToCStringLen(ctx, &out->len, text);
     JS_FreeValue(ctx, text);
     if (out->js) rc = 0;
 done:
+    js_free(ctx, input);
     js_free(ctx, js);
     js_free(ctx, p);
     if (rc) JS_WhaleTSFree(ctx, out);
@@ -837,17 +750,7 @@ done:
 int JS_WhaleTSCompileSimple(JSContext *ctx, const char *source, size_t len,
                             JSWhaleTSResult *out)
 {
-    if (simple_analyze(ctx, source, len, out) < 0)
-        return -1;
-    /* The source-only API must still reject JS syntax errors. */
-    JSValue code = JS_Eval(ctx, out->js, out->len, "<simple.ts>",
-                           JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (JS_IsException(code)) {
-        JS_WhaleTSFree(ctx, out);
-        return -1;
-    }
-    JS_FreeValue(ctx, code);
-    return 0;
+    return simple_analyze(ctx, source, len, out, 1);
 }
 
 int JS_WhaleTSCompileSimpleFile(JSContext *ctx, const char *path, JSWhaleTSResult *out)

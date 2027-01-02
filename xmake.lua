@@ -324,4 +324,4 @@ target("whale_demo")
 -- xmake build whalejs-ts whalejs-aot 只构建两个独立静态库。
 -- xmake build whalec 还构建引擎和交叉工具，解释器模式同样可用。
 includes("extensions.lua")
-whale_extensions(link_whale, qjs_defines)
+whale_extensions(link_whale, qjs_defines, engine_common, jit_enabled, tcc_defs, is_win())

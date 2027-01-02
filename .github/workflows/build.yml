@@ -134,6 +134,14 @@ jobs:
       - name: Verify AOT native execution and cross-compilation
         if: matrix.arch == 'x86_64' || runner.os == 'Linux'
         run: python tests/aot/verify.py "${{ env.OUT }}"
+      - name: Verify offline native images and guarded arithmetic
+        if: runner.os != 'macOS' && matrix.arch != 'i386'
+        shell: python
+        run: |
+          import os, subprocess, sys
+          for test in ("verify_link", "verify_numeric", "verify_native"):
+              subprocess.run([sys.executable, f"tests/aot/{test}.py", os.environ["OUT"]],
+                             check=True, timeout=300)
       - name: Compare complete AOT programs with the interpreter
         if: runner.os == 'Linux' && matrix.arch == 'x86_64'
         run: python tests/aot/verify_programs.py "${{ env.OUT }}"

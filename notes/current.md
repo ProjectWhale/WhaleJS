@@ -11949,3 +11949,38 @@ SDK 和生成的 C 使用同一份 AOT 声明。生成 C 时无需目标头文�
 产生的可重定位对象也不包含启动代码。最终链接必须选择同架构、同 libc
 的引擎和 AOT 运行库。tests/aot/verify_libc.py 分别核对 glibc 和 musl
 的 ELF 加载器、静态依赖及程序输出。见 doc-internal/aot-libc.md。
+
+# <324>: 内建 TypeScript 在 QuickJS 的声明位置解析类型
+SOLVED
+
+#5 的 fib.ts 在 if 和递归调用处失败，原因是旧前端单独识别 JS 语句。
+现在只有 TS 编译开启声明回调，JS 语法、作用域、换行和控制流由 QuickJS 处理。
+未标注的参数按 any 处理并计数。解析模块声明时不加载依赖，由编译驱动统一解析。
+见 doc-internal/typescript.md 和 tests/ts/control-flow.ts。
+
+# <325>: 宿主原生链接和单一 AOT 静态库
+SOLVED
+
+Windows 与 Linux 的 x64、ARM64 使用随 SDK 发布的 whale-link。
+TinyCC 在编译时写入机器码，启动时只重定位数据指针。代码和数据各预留
+4 MiB。超过上限可用 --cc 指定外部编译器。libwhalejs-aot.a 直接包含
+引擎对象，避免 MinGW 误选导入库。生成 C 默认提供 main，嵌入时定义
+WHALE_AOT_NO_MAIN。见 doc-internal/aot-link.md 和 doc-internal/aot-libc.md。
+
+# <326>: AOT 使用原生函数和独立的元数据格式
+SOLVED
+
+数值入口复用 JIT 叶子和可移植数值生成器。递归入口必须无副作用地核对绑定
+仍是同一个函数对象。对象实参或保护条件不成立时进入保守 C 函数。
+程序元数据用位置与 atom 的映射取代指令流，保留闭包、常量和调试信息。
+缺少原生入口时拒绝执行。普通 QuickJS 字节码格式保持不变。
+见 doc-internal/aot-native.md 和 doc-internal/aot-numeric.md。
+
+# <327>: 检查脱离工具链的程序和可观察副作用
+TIPS
+
+tests/aot/verify_native.py 对照 Node 的 20000 笔跨模块结算结果。
+分别用空 PATH 和 GCC 构建，再将单个成品复制到空目录执行。
+需要同时检查原始 fib.ts、丢弃表达式的 undefined 返回值、对象转换次数和
+重绑后的递归。verify_programs.py 另以解释器为参照逐个运行两个后端的成品。
+verify_link.py 检查宿主映像的代码与数据权限、地址重定位和错误路径。

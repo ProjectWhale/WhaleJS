@@ -425,7 +425,9 @@ static void arm64_sym(int r, Sym *sym, unsigned long addend)
     // results in "R_AARCH64_ADR_PREL_PG_HI21 relocation failed" when
     // a program refers to stdin. A workaround is to avoid that
     // relocation and use only relocations with unlimited range.
-    int avoid_adrp = 1;
+    /* The WhaleJS offline linker binds every symbol inside the executable.
+       Use ADRP+ADD there so instructions stay valid when the OS slides it. */
+    int avoid_adrp = !tcc_state->whale_host_image;
 
     if (avoid_adrp || sym->a.weak) {
         // (GCC uses a R_AARCH64_ABS64 in this case.)

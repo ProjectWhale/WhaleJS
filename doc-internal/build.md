@@ -14,9 +14,11 @@ xmake whale_pack
 ## 扩展的构建入口
 
 根目录的 `xmake.lua` 加载 `extensions.lua`。两个静态库均为默认目标，
-各自仅包含本扩展的 C 源文件和公开头文件。单独构建时不依赖另一扩展。
-`whale_ts_test` 和 `whale_aot_test` 分别链接对应扩展和引擎。只有
-`whalec` 同时链接两者，并构建同目录下的三个 TinyCC 交叉工具。
+单独构建时不依赖另一扩展。`whalejs-aot` 直接复用引擎的源文件和编译选项，
+把运行时对象放入同一归档。`whale_ts_test` 链接 TS 扩展和引擎，
+`whale_aot_test` 只链接 AOT 归档。`whalec` 同时链接两个扩展，并构建
+同目录下的三个 TinyCC 交叉工具。Windows 和 Linux 的 x64、ARM64 开发包还
+包含 [whale-link](aot-link.md)，用于在没有外部编译工具的环境下生成宿主程序。
 
 ```sh
 xmake build -y whalejs-ts whalejs-aot
@@ -56,6 +58,8 @@ CI 对所有发布目标检查两个压缩包的 CRC、文件清单、可执行�
 从包中取出示例单独运行，分别用开发包的静态库、动态库重新编译嵌入示例。
 再从临时目录调用开发包的 `bin/whalec` 读取 TS，使用 `--cc` 指定本机
 C 编译器，自动查找同一开发包内的 `lib/`，执行生成的程序并核对输出。
+支持内建链接的目标还要清空 PATH、禁用外部 TS、重新编译修改后的输入，
+删除源文件后再验证独立程序的新输出。
 
 Linux RISC-V 任务使用 `gcc-riscv64-linux-gnu` 和 `qemu-user`。无 JIT 目标
 也分成 `*-cross-riscv64-devel.zip` 和 `*-cross-riscv64-preview.zip`。

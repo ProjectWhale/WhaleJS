@@ -1,4 +1,4 @@
-/* Optional offline compiler and runtime. Link whalejs-aot before whalejs. */
+/* Optional offline compiler and runtime. Link whalejs-aot on its own. */
 #ifndef WHALE_AOT_H
 #define WHALE_AOT_H
 #include <stdio.h>
@@ -13,6 +13,7 @@
         int argc;                                                           \
         double (*run)(double *args, int *deopt);                            \
         int (*safe)(void *frame);                                           \
+        unsigned self_guard; /* global offset + 1, ~closure slot, or 0 */    \
     } JSWhaleAOTEntry;)                                                     \
     DECL(typedef struct JSWhaleAOTUnit {                                    \
         const char *name;                                                   \

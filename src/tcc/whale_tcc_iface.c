@@ -6,7 +6,17 @@
 #include <string.h>
 #include "../whale_jit_lock.h"
 #include "libtcc.c"
+#include "whale_tcc_link.inc"
 
+#ifdef WHALE_JIT_OFF
+/* The standalone linker needs only TinyCC's normal C lexer. The engine
+   already supplies the interpreter-only generator state in whale_jit.c. */
+_Thread_local int whale_tok_active;
+void whale_next_token(void)
+{
+    abort();
+}
+#else
 /* ========================================================================
  * WhaleJS: TinyCC internal interface
  *
@@ -1329,3 +1339,4 @@ void JS_WhaleTokDump(void)
             fprintf(stderr, "T%d\n", t);
     }
 }
+#endif /* !WHALE_JIT_OFF */

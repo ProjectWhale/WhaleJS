@@ -11,6 +11,7 @@ typedef struct JSWhaleTSResult {
     size_t count;
     JSWhaleLocalType *locals;
     size_t local_count;
+    size_t implicit_any_count; /* unannotated parameters in built-in mode */
 } JSWhaleTSResult;
 
 /* All entry points take an unused result. Success: 0, owned by ctx until
@@ -18,9 +19,9 @@ typedef struct JSWhaleTSResult {
 int JS_WhaleTSRead(JSContext *ctx, const char *json, size_t len,
                    JSWhaleTSResult *out);
 
-/* Built-in C11 subset, with no external compiler or subprocess. Checks
+/* QuickJS script grammar with built-in C11 type parsing. Checks known
    primitives, object shapes, interfaces, simple classes and functions.
-   Unsupported syntax fails explicitly. Source need not be NUL terminated.
+   Unsupported types fail explicitly. Source need not be NUL terminated.
    File paths are UTF-8. */
 int JS_WhaleTSCompileSimple(JSContext *ctx, const char *source, size_t len,
                             JSWhaleTSResult *out);

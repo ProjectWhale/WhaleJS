@@ -3522,3 +3522,11 @@ VAL 路径本身还有既有缺陷（多处 `[object Object]`、SEGV），不是
 <322>(TIPS): 内建 TS 的对象结构只用于静态检查，运行时保留 JS 属性语义。见 current.md <322>
 
 <323>(TIPS): 同一份 AOT C 源码用目标工具链和对应的 libc 运行库链接。见 current.md <323>
+
+<324>(SOLVED): 内建 TypeScript 在 QuickJS 的声明位置解析类型。见 current.md <324>
+
+<325>(SOLVED): 宿主原生链接和单一 AOT 静态库。见 current.md <325>
+
+<326>(SOLVED): AOT 使用原生函数和独立的元数据格式。见 current.md <326>
+
+<327>(TIPS): 检查脱离工具链的程序和可观察副作用。见 current.md <327>

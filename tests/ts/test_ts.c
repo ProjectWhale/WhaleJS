@@ -262,6 +262,87 @@ static void object_tests(JSContext *ctx)
         reject_simple(ctx, bad[i], strlen(bad[i]), "TypeError");
 }
 
+static void control_flow_tests(JSContext *ctx)
+{
+    JSWhaleTSResult ts;
+    const char *entry = "tests/ts/control-flow.ts";
+    if (JS_WhaleTSCompileSimpleFile(ctx, entry, &ts) < 0) {
+        check_error(ctx, "expected valid control-flow.ts");
+        return;
+    }
+    CHECK(ts.implicit_any_count == 4);
+    signature(&ts, "fib", 1, (JSWhaleType[]){ JS_WHALE_NUMBER });
+    signature(&ts, "apply", 1, (JSWhaleType[]){ JS_WHALE_NUMBER });
+    signature(&ts, "unpack", 1, (JSWhaleType[]){ JS_WHALE_OBJECT });
+    signature(&ts, "plainAdd", 2, (JSWhaleType[]){ JS_WHALE_UNKNOWN, JS_WHALE_UNKNOWN });
+    CHECK(strstr(ts.js, "/name: number/") && strstr(ts.js, "`x: string "));
+    JSValue code = JS_WhaleTSCompileBytecode(ctx, &ts, entry, JS_EVAL_TYPE_GLOBAL);
+    JS_WhaleTSFree(ctx, &ts);
+    CHECK(!ts.implicit_any_count);
+    if (JS_IsException(code)) {
+        check_error(ctx, "expected valid bytecode");
+        return;
+    }
+    JSValue result = JS_EvalFunction(ctx, code);
+    if (JS_IsException(result))
+        check_error(ctx, "expected control-flow execution");
+    JS_FreeValue(ctx, result);
+    result = JS_Eval(ctx, "flowResult", 10, "<flow>", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+    JS_FreeValue(ctx, result);
+
+    const char issue[] = "function fib(n: number) {\n  if (n < 2) return 1;\n"
+                         "  return fib(n-1) + fib(n-2)\n}\n\nconsole.log(fib(40))";
+    code = JS_WhaleTSParseSimple(ctx, issue, sizeof(issue)-1, "fib.ts");
+    CHECK(!JS_IsException(code)); /* compile-only, no console on this context */
+    JS_FreeValue(ctx, code);
+    const char plain[] = "function add(n) { n+1 }";
+    CHECK(JS_WhaleTSCompileSimple(ctx, plain, sizeof(plain)-1, &ts) == 0);
+    CHECK(ts.implicit_any_count == 1);
+    JS_WhaleTSFree(ctx, &ts);
+    const char untyped[] =
+        "function discard(n) { n+1 }"
+        "function first() { return arguments[0] }"
+        "const discarded = discard(1); const actual = first(42);"
+        "discarded === undefined && actual === 42;";
+    code = JS_WhaleTSParseSimple(ctx, untyped, sizeof(untyped)-1, "untyped.ts");
+    CHECK(!JS_IsException(code));
+    if (!JS_IsException(code)) {
+        result = JS_EvalFunction(ctx, code);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+    }
+    /* The source API must not try to resolve the host's module graph. */
+    const char module[] = "import { external } from './unavailable.mjs';"
+                          "export function run(n: number) { return external(n) }";
+    CHECK(JS_WhaleTSCompileSimple(ctx, module, sizeof(module)-1, &ts) == 0);
+    CHECK(ts.js && strstr(ts.js, "./unavailable.mjs") && !strstr(ts.js, ": number"));
+    JS_WhaleTSFree(ctx, &ts);
+    const char asi[] = "function asi(n: number) { return /*\xe2\x80\xa8*/ n }"
+                       "const call = 1\n(2);";
+    CHECK(JS_WhaleTSCompileSimple(ctx, asi, sizeof(asi)-1, &ts) == 0);
+    JS_WhaleTSFree(ctx, &ts);
+    const char script[] =
+        "function hostWrap(eval) { return eval('ok') }"
+        "class Base { constructor(x) { this.x = x; } }"
+        "class Sub extends Base { get size() { return this.x.length } }"
+        "const dynamic = {}; dynamic.run = s => new Sub(s).size;"
+        "const copy = { ...dynamic, __proto__: {} };"
+        "const label = 'ok'; copy.run(hostWrap(x => x)) === label.length";
+    code = JS_WhaleTSParseSimple(ctx, script, sizeof(script)-1, "script.ts");
+    if (JS_IsException(code)) {
+        check_error(ctx, "expected valid JS");
+    } else {
+        result = JS_EvalFunction(ctx, code);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+    }
+    /* TS parsing must never leak into the host's normal JS entry point. */
+    CHECK(JS_IsException(JS_Eval(ctx, issue, sizeof(issue)-1, "fib.js",
+                                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)));
+    check_error(ctx, "SyntaxError");
+}
+
 static void simple_tests(JSContext *ctx)
 {
     JSWhaleTSResult ts;
@@ -324,29 +405,28 @@ static void simple_tests(JSContext *ctx)
         "let n = 0; n = true;",
         "const fixed = 1; fixed = 2;",
         "function f(n: number) { n = 'bad'; return n }",
+        "function f(x: number): number { if (x > 1) return 'bad'; return x }",
+        "for (let i: number = 0; i < 2; i++) { const x: boolean = i; }",
+        "function f(n: number) { if (n < 2) return 1; return f('x'); }",
         "// comment\xe2\x80\xa8" "let n: number = false;",
         "// comment\xe2\x80\xa9" "let n: number = false;",
     };
     static const char *unsupported[] = {
         "function f<T>(x: T) { return x }",
-        "function f(x: number) { return\n x; }",
-        "const obj = { ...other };",
-        "const obj = { __proto__: {} };",
+        "function f(x: Missing) { if (x) return x }",
+        "function f(eval: number) { return eval }",
+        "const x = (n: number): number => ;",
+        "function f(x: number) { if (x) return x; else }",
         "interface I { value?: number }",
         "interface I { value: number; value: string }",
-        "class A {} class B extends A {}",
         "class A { constructor(public x: number) {} }",
-        "const pattern = /name: number/;",
         "enum X { Y }",
-        "const s = `x: string`;",
         "type A = string | number;",
         "function bad(x: number) { return x } /* unclosed",
         "let y = 'unclosed",
         "type number = string;",
         "type switch = number;",
         "type\nFoo = number;",
-        "const a = 1\n(2);",
-        "function f(n: number) { return /*\xe2\x80\xa8*/ n }",
         "const s = 1; const s = 2;",
     };
     for (size_t i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++)
@@ -357,7 +437,7 @@ static void simple_tests(JSContext *ctx)
     reject_simple(ctx, nul, sizeof(nul)-1, "TypeError");
     char nested[160];
     memset(nested, '(', sizeof(nested));
-    reject_simple(ctx, nested, sizeof(nested), "expression too deep");
+    reject_simple(ctx, nested, sizeof(nested), "SyntaxError");
     CHECK(JS_WhaleTSCompileSimpleFile(ctx, "tests/ts/no-such-file.ts", &ts) < 0);
     check_error(ctx, "no-such-file.ts");
     CHECK(JS_WhaleTSCompileSimpleFile(ctx, "tests/ts", &ts) < 0);
@@ -376,6 +456,7 @@ int main(int argc, char **argv)
     read_tests(ctx);
     simple_tests(ctx);
     object_tests(ctx);
+    control_flow_tests(ctx);
     local_type_tests(ctx, argc == 1);
     if (argc == 1) {
         compile_tests(ctx);

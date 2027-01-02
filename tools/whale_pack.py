@@ -33,6 +33,8 @@ def pack(build, plat, arch, mode, version):
         devel["lib/" + name] = directory / name
     for name in ("whalec", "whale-tcc-x86_64", "whale-tcc-arm64", "whale-tcc-i386-pe"):
         devel[f"bin/{name}{ext}"] = directory / (name + ext)
+    if (windows or plat == "linux") and arch in ("x86_64", "arm64", "aarch64"):
+        devel["bin/whale-link" + ext] = directory / ("whale-link" + ext)
     devel["bin/whale_ts.cjs"] = ROOT / "tools/whale_ts.cjs"
     preview = dict(licenses)
     for name in ("whalejs", "whale_demo", "whale_wasm_demo"):

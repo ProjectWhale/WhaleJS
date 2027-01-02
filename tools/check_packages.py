@@ -57,6 +57,9 @@ def verify(plat, arch, cc):
             assert (devel / "lib" / f"lib{name}.a").is_file()
         for name in ("whalec", "whale-tcc-arm64", "whale-tcc-x86_64", "whale-tcc-i386-pe"):
             check_machine(devel / "bin" / (name + suffix), plat, arch)
+        bundled = plat in ("mingw", "linux") and arch in ("x86_64", "arm64", "aarch64")
+        if bundled:
+            check_machine(devel / "bin" / ("whale-link" + suffix), plat, arch)
         assert (devel / "bin/whale_ts.cjs").is_file()
         for path in (preview / "bin").iterdir():
             check_machine(path, plat, arch)
@@ -91,9 +94,18 @@ def verify(plat, arch, cc):
         source = root / "answer.ts"
         source.write_text("function twice(x: number) { return 2 * x } console.log(twice(21))")
         subprocess.run([devel / "bin" / ("whalec" + suffix), source, "-o", root / "answer",
-                        "--cc", cc], cwd=root, check=True, timeout=90)
+                        "--ts", "external", "--cc", cc], cwd=root, check=True, timeout=90)
         answer = subprocess.check_output([root / ("answer" + suffix)], cwd=root, timeout=60)
         assert answer.strip() == b"42", answer
+        if bundled:
+            env = {**os.environ, "PATH": "", "WHALE_TYPESCRIPT": "missing"}
+            source.write_text("function inc(n: number) { return n + 1 } console.log(inc(42))")
+            subprocess.run([devel / "bin" / ("whalec" + suffix), source],
+                           cwd=root, env=env, check=True, timeout=90)
+            source.unlink()
+            answer = subprocess.check_output([root / ("answer" + suffix)], cwd=root,
+                                             env=env, timeout=60)
+            assert answer.strip() == b"43", answer
 
 
 if __name__ == "__main__":

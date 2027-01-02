@@ -19104,7 +19104,7 @@ int JS_WhaleJitCompileFunction(JSContext *ctx, const JSWhaleFuncInfo *info,
     void *entry = NULL, *handle = NULL;
     int ok = 0;
 
-    if (!entry_out || !handle_out)
+    if (!entry_out || !handle_out || !info || info->native_only)
         return 0;
     if (!JS_WhaleJitCompileEnter())
         return 0;
@@ -19344,14 +19344,21 @@ static int whale_numeric_leaf(const JSWhaleFuncInfo *info)
     return 0;
 }
 
+#include "whale_numeric.inc"
+
 int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
-                          unsigned index, char **source)
+                          unsigned index, char **source, int *guard_pc)
 {
     JSWhaleFuncInfo local = *info;
     int start, n, result = 0;
     char *text = NULL;
     *source = NULL;
-    if (!whale_numeric_leaf(info) || !JS_WhaleJitCompileEnter())
+    *guard_pc = -1;
+    if (info->native_only)
+        return 0;
+    if (!whale_numeric_leaf(info))
+        return whale_numeric_render(ctx, info, index, source, guard_pc);
+    if (!JS_WhaleJitCompileEnter())
         return 0;
     if (!whale_jit_state_ensure())
         goto done;
@@ -19379,10 +19386,11 @@ done:
 #else /* !WHALE_JIT_AVAILABLE ------------------------------------------------ */
 
 int JS_WhaleRenderNumeric(JSContext *ctx, const JSWhaleFuncInfo *info,
-                          unsigned index, char **source)
+                          unsigned index, char **source, int *guard_pc)
 {
     (void)ctx; (void)info; (void)index;
     *source = NULL;
+    *guard_pc = -1;
     return 0;
 }
 

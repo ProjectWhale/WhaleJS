@@ -275,7 +275,7 @@ JSValue JS_WhaleTSParseSimple(JSContext *ctx, const char *source, size_t len,
                               const char *filename)
 {
     JSWhaleTSResult ts;
-    if (simple_analyze(ctx, source, len, &ts) < 0)
+    if (simple_analyze(ctx, source, len, &ts, 0) < 0)
         return JS_EXCEPTION;
     JSValue code = JS_WhaleTSCompileBytecode(ctx, &ts, filename, JS_EVAL_TYPE_GLOBAL);
     JS_WhaleTSFree(ctx, &ts);

@@ -1,4 +1,5 @@
 #include "whale_aot.h"
+#include "whale_jit.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -27,13 +28,30 @@ int main(void)
     /* Index zero belongs to the entry script. JS_JIT_OFF must not disable
        trusted functions compiled offline. A failed table validation must
        not attach the first record. */
-    JSWhaleAOTEntry entry = {1, 2, test_native, NULL};
-    JSWhaleAOTEntry invalid[] = {entry, {2, 0, test_native, NULL}};
+    JSWhaleAOTEntry entry = {1, 2, test_native, NULL, 0};
+    JSWhaleAOTEntry invalid[] = {entry, {2, 0, test_native, NULL, 0}};
     JSWhaleAOTStats stats;
     JSValue result;
     FILE *c = tmpfile(), *h = tmpfile();
     int n;
     CHECK(!JS_IsException(code) && c && h);
+    /* A metadata-only unit cannot be dispatched by the interpreter, even
+       if a caller passes a partial native table or omits binding entirely. */
+    size_t size;
+    uint8_t *metadata = JS_WriteObject(ctx, &size, code,
+                                       JS_WRITE_OBJ_BYTECODE | JS_WHALE_NATIVE_METADATA);
+    CHECK(metadata && size && (metadata[0] & 128));
+    result = JS_ReadObject(ctx, metadata, size, JS_READ_OBJ_BYTECODE);
+    CHECK(JS_IsException(result));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    result = JS_ReadObject(ctx, metadata, size, JS_READ_OBJ_BYTECODE | JS_WHALE_NATIVE_METADATA);
+    js_free(ctx, metadata);
+    CHECK(!JS_IsException(result));
+    CHECK(JS_WhaleAOTBind(ctx, result, &entry, 1) == -1);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    CHECK(JS_IsException(JS_EvalFunction(ctx, result)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    CHECK(!calls);
     CHECK(JS_WhaleApplyTypeHints(ctx, code, duplicates, 2) == 0);
     CHECK(JS_WhaleApplyTypeHints(ctx, code, &hint, 1) == 1);
     n = JS_WhaleAOTEmitProgram(ctx, &code, 1, c, h, &stats);

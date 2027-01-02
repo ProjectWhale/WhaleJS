@@ -3,19 +3,20 @@
 `whalec` 对每个程序只生成一种 C11 源文件。SDK 中的
 `JSWhaleAOTEntry`、`JSWhaleAOTUnit` 和 `JS_WhaleAOTRunProgram`
 与 C 输出使用同一份声明。生成器在自身的构建阶段把这几条声明展开为文本。
-生成的文件保留 `WHALE_AOT_MAIN` 开关，可以交给不同的目标编译器。
+生成的文件默认提供 `main`。由宿主提供入口时定义 `WHALE_AOT_NO_MAIN`。
 它没有 `#include`，无需宿主的系统头文件、QuickJS 头文件或 Node。
 数值函数中的私有 JSValue 临时量不会通过离线调用接口传给引擎。
 两个回调仅传递数字、指针和状态，保守入口借用引擎的不透明帧。
 
 | 调用 | 产物 | 依赖 |
 | --- | --- | --- |
-| `whalec main.js -o app` | `app.c` 和 `app.h` | 生成阶段无需外部 C 编译器 |
-| 加 `--cc gcc` | 另有可执行文件 | 通过指定的外部编译器、目标 CRT 和目标静态库完成编译与链接 |
-| 加 `--target x86_64` | 另有 ELF 可重定位对象 | 随包的 TinyCC 用 `-nostdlib -r` 处理同一份 C，目标工具链负责最终链接 |
+| `whalec main.js -o app` | `app.c`、`app.h` 和宿主可执行文件 | Windows、Linux 的 x64、ARM64 使用随包的 `whale-link`，其他平台调用系统 GCC |
+| 加 `--emit-c` | 仅 C 和头文件 | 无需目标头文件或 C 编译器 |
+| 加 `--cc gcc` | C、头文件和可执行文件 | 指定外部编译器，使用目标 CRT 和目标静态库 |
+| 加 `--target x86_64` | 另有 ELF 可重定位对象 | 宿主匹配时仍生成可执行文件，跨架构或加 `--emit-obj` 时保留对象供目标工具链链接 |
 
 在 Linux x86-64 上，先选择目标 libc，再用对应的工具链构建
-`libwhalejs-aot.a` 和 `libwhalejs.a`。目标库、启动文件、动态加载器、
+`libwhalejs-aot.a`，该归档已包含引擎。目标库、启动文件、动态加载器、
 系统库和最终链接器必须匹配。已有的 glibc 开发包不能当作 musl 开发包。
 `--libdir` 指定目标库目录。未指定时 `whalec` 在自身目录和开发包的
 `../lib` 下寻找库，无法据此判断目标 libc。离线运行时可以关闭 JIT。
@@ -32,9 +33,9 @@
 `host.c` 包含 `app.h` 并在 main 内返回 `whale_program(argc, argv)`。
 
 ```sh
-"$bin/whalec" main.js -o app --target x86_64
+"$bin/whalec" main.js -o app --target x86_64 --emit-obj
 musl-gcc -std=c11 -no-pie host.c app.o "$musl_lib/libwhalejs-aot.a" \
-    "$musl_lib/libwhalejs.a" -lm -lpthread -ldl -o app
+    -lm -lpthread -ldl -o app
 ```
 
 ## 验证
